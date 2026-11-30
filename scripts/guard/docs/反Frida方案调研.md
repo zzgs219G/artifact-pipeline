@@ -63,6 +63,7 @@
 | `xposed_maps_probe` | `.ncx` | maps 里的 Xposed/LSPosed/Riru |
 | `xposed_file_probe` | `.ncx` | LSPosed/zygisk/riru/XBridge 文件路径 |
 | `tracer_probe` | `.ncx` | `/proc/self/status` 的 `TracerPid` |
+| `lr_probe` | `.ncx`（2026-11-28） | 调用者的返回地址是否在本 so 内（Frida 跳板在模块外） |
 | `libc_hook_probe` | `.ncx`（见 §1.2） | 8 个 libc 符号序言打分，**≥2 才判** |
 | `libc_text_crc_probe` | `.ncx` | libc `.text` 内存 vs 磁盘 CRC |
 | `self_text_crc_probe` | `.ncx` | 本 so `.text` 内存 vs 磁盘 CRC |
@@ -90,14 +91,14 @@
 | **LSGS 字符串密文化** | 59 个 `/*LSG(S):` 标记，构建期加密，`strings` 零命中 |
 | **kill 链三变体独立函数体** | 参数化/表驱动仍是控制流单点，改一处比较即全废 |
 
-#### ❌ 真正缺的 4 项
+#### ❌ 真正缺的 4 项（2026-11-28 复核：四项已全部补齐，下表为历史记录）
 
-| 项 | 来源 | 成本 | 为什么值得补 |
-|---|---|---|---|
-| **LR 返回地址检测** | sentry `hook_detector.cpp:92` | ~60 行 | 唯一**不依赖读字节**的 hook 检测，XOM 机型也能用 |
-| **全线程 TracerPid** | NativeShield `AntiDebug.cpp:52` | ~40 行 | 我们只读 `/proc/self/status`（主线程） |
-| **`/proc/self/stat` 的 state 字段** | XopProtector `risk.cpp:345` | ~15 行 | `state == 't'/'T'` = traced/stopped，比 `TracerPid` 难伪造 |
-| **SIGTRAP 陷阱** | sentry `trap_detector.cpp` | ~70 行 | 零误报风险，抓 signal chaining 被劫持 |
+| 项 | 来源 | 成本 | 为什么值得补 | 现状 |
+|---|---|---|---|---|
+| **LR 返回地址检测** | sentry `hook_detector.cpp:92` | ~60 行 | 唯一**不依赖读字节**的 hook 检测，XOM 机型也能用 | ✅ 2026-11-28 补齐（`lr_probe`，真机 clean + 零误报） |
+| **全线程 TracerPid** | NativeShield `AntiDebug.cpp:52` | ~40 行 | 我们只读 `/proc/self/status`（主线程） | ✅ 2026-11-08 补齐（`tracer_all_threads_probe`） |
+| **`/proc/self/stat` 的 state 字段** | XopProtector `risk.cpp:345` | ~15 行 | `state == 't'/'T'` = traced/stopped，比 `TracerPid` 难伪造 | ✅ 2026-11-08 补齐（`stat_state_probe`） |
+| **SIGTRAP 陷阱** | sentry `trap_detector.cpp` | ~70 行 | 零误报风险，抓 signal chaining 被劫持 | ✅ 2026-11-08 补齐（`trap_probe`） |
 
 #### ⚠️ 已有但可加强的 3 项
 
