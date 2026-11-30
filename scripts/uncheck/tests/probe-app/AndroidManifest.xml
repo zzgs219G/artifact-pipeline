@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  探针 App 的 Manifest（红绿测试专用，不是产品包）。
+  extractNativeLibs=false 必须【写】：run.py 的 patch-extractnativelibs.py
+  只改写已有属性，遇到字符串池里没有该属性的精简 Manifest 会 fail-fast
+  （"暂不支持新增属性"）。现代 AGP 产物默认 false，真实目标包普遍带它，
+  探针保持同形态。run.py 会把它改成 true（libusign.so 需要解压）。
+  debuggable=true 让测试脚本能用 run-as 读 files/probe_result.txt 兜底文件。
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.nc.probe">
+
+    <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="34" />
+
+    <application
+        android:name=".ProbeApp"
+        android:label="Probe"
+        android:debuggable="true"
+        android:extractNativeLibs="false">
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
