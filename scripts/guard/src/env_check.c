@@ -556,6 +556,11 @@ static void *env_watchdog(void *arg) {
         /* 2026-11-08 追加：SIGTRAP 陷阱。返回三态 —— 只有 ==1 才判命中，
          * -1（skip）必须当"未检出"，绝不因"建不起线程"误报。 */
         if (!hit && trap_probe() == 1)          { hit = 1; hit_name = "sigtrap"; }
+        /* 2026-11-28 追加：LR 返回地址检测。三态语义同 trap_probe：
+         * 只有 ==1 才判命中，-1（拿不到模块范围/PAC mask 后为 0）当未检出。
+         * 位置挨着 sigtrap —— 两项都是"信号/返回地址级"的主动探测，
+         * 放在被动特征扫描（maps/port/thread）之后，省前面那些 I/O。 */
+        if (!hit && lr_probe() == 1)          { hit = 1; hit_name = "lr"; }
         /* CRC 全量比对降频(2026-10):Inline hook 是"装完长期驻留"型攻击,
          * 100s 检出延迟对效果无损,换来 80% 轮次的毫秒级开销归零
          *
@@ -695,6 +700,12 @@ static void env_check_run(void) {
     r = trap_probe();
     /*LSG:ENV_TRAP|【数据】SIGTRAP 信号链探测结果*/
     envlog_c(0, LSG_ENV_TRAP, r < 0 ? "skip" : (r ? "hit" : "clean"));
+    if (!hit && r == 1) hit = 1;
+
+    /* LR 返回地址检测（2026-11-28）：三态同 trap，-1 = skip 不算命中 */
+    r = lr_probe();
+    /*LSG:ENV_LR|【数据】LR 返回地址（调用者是否在本 so 内）探测结果*/
+    envlog_c(0, LSG_ENV_LR, r < 0 ? "skip" : (r ? "hit" : "clean"));
     if (!hit && r == 1) hit = 1;
 
     /* ── 2026-12 追加探测(只追加,不改上方逻辑) ── */
