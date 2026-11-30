@@ -576,6 +576,91 @@ int trap_probe(void) {
     return result;                       /* 0 / 1 / -1 */
 }
 
+/* ═══════════════════════════════════════════════════════════════════════
+ * 2026-11-28 追加:LR 返回地址检测 —— 反 Frida/反 hook 四项缺口的最后一项
+ *   （调研结论见 scripts/guard/docs/ 反Frida方案调研.md §3.1，参考实现
+ *     sentry detector/hook_detector.cpp:92，Apache-2.0）
+ *
+ * ── 原理 ──────────────────────────────────────────────────────
+ *   不看函数体有没有被改，看【调用者的返回地址】在哪。
+ *   Frida Interceptor hook 一个函数，必然在模块外的匿名内存建跳板：
+ *   我们的函数被调用时，LR（x30）里放的是跳板地址而非原调用点。
+ *
+ *   为什么这条"改不掉"：攻击者可以 Memory.patchCode 改完再还原字节，
+ *   但改不了"我调你的时候 LR 在哪" —— 除非连调用点的 return address
+ *   一起伪造（PAC 机型上还要过指针认证）。
+ *
+ * ── 与其它探针的分工 ──────────────────────────────────────────
+ *   libc_hook_probe / text_crc_probe 看【字节】有没有变（能 patch 回去）；
+ *   本条看【调用关系】有没有被截（截一次就得永久维护跳板）。
+ *
+ * ── 误报兜底（宁漏勿误伤，铁律）──────────────────────────────
+ *   ① 拿不到本 so 的加载范围 → return -1（skip，绝不判命中）
+ *   ② LR 恰好等于 0（编译器优化掉 / 无帧）→ 不判
+ *   ③ PAC 签名位：Android 15+ arm64 的 LR 高 16 位可能带 PAC 签名，
+ *      比较前 mask 到用户空间 48 位，否则正常包也可能误判
+ *   ④ 调用者是本 so（正常路径）→ LR 在 [start,end) → 0。
+ *      本版按 sentry 口径"模块外即判"；真机回归若有误报（例如被外部
+ *      so 合法 hook 自家调用方的组合）再收紧为"排除已知库白名单"。
+ *
+ * ⚠️ noinline 是硬约束：本函数若被内联进调用方，__builtin_return_address(0)
+ *    拿到的是调用方的调用者 —— 语义漂移且判定失效。GCC/Clang 对小 static
+ *    函数默认激进内联，属性不可省（与 nc_fnv1a 的性能白名单同一个教训：
+ *    列表里漏一个被调函数 = 等于没豁免）。
+ * ═══════════════════════════════════════════════════════════════════════ */
+
+/* 本 so 的加载范围（PT_LOAD 段的并集）。回调在明文 .text（它是被 libc
+ * 调的工具函数，不是探针逻辑）—— 与 "调用方在 .text、实现进 .ncx" 的
+ * 拆分纪律同构。 */
+static uintptr_t g_lr_bounds[2];   /* [start, end) */
+
+static int lr_phdr_cb(struct dl_phdr_info *info, size_t size, void *data)
+{
+    uintptr_t target = (uintptr_t)data;
+    uintptr_t lo = (uintptr_t)-1, hi = 0;
+    size_t i;
+    (void)size;
+    for (i = 0; i < (size_t)info->dlpi_phnum; i++) {
+        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+        uintptr_t s, e;
+        if (ph->p_type != PT_LOAD) continue;
+        s = (uintptr_t)info->dlpi_addr + (uintptr_t)ph->p_vaddr;
+        e = s + (uintptr_t)ph->p_memsz;
+        if (s < lo) lo = s;
+        if (e > hi) hi = e;
+    }
+    if (lo == (uintptr_t)-1 || hi <= lo) return 0;   /* 无 PT_LOAD，继续找 */
+    if (target >= lo && target < hi) {
+        g_lr_bounds[0] = lo;
+        g_lr_bounds[1] = hi;
+        return 1;                                    /* 命中，停止遍历 */
+    }
+    return 0;
+}
+
+/* .ncx(2026-11-28):本探针进加密段,IDA 读到密文。 */
+__attribute__((section(NC_SEC_CODE), retain, noinline))
+int lr_probe(void) {
+    uintptr_t lr, start, end;
+    uintptr_t anchor;
+
+    /* 锚点取一个本 so 内函数的地址（noinline 保证 &lr_probe 唯一）。 */
+    anchor = (uintptr_t)(void *)&lr_probe;
+    g_lr_bounds[0] = 0;
+    g_lr_bounds[1] = 0;
+    (void)dl_iterate_phdr(lr_phdr_cb, (void *)anchor);
+    start = g_lr_bounds[0];
+    end   = g_lr_bounds[1];
+    if (start == 0 || end <= start) return -1;       /* skip：拿不到范围 */
+
+    lr = (uintptr_t)__builtin_return_address(0);
+    if (lr == 0) return -1;                          /* skip：无帧/优化掉 */
+    /* PAC 签名位 mask：用户空间地址低 48 位有效（Android 15+ arm64） */
+    lr &= (uintptr_t)0x0000FFFFFFFFFFFFULL;
+    if (lr < start || lr >= end) return 1;           /* 模块外 = 疑似跳板 */
+    return 0;
+}
+
 
 
 /* d1. CRC32(标准多项式 0xEDB88320,与 zlib/CRC-32 一致) */

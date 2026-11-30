@@ -81,6 +81,7 @@ int tracer_probe(void);
 int tracer_all_threads_probe(void);
 int stat_state_probe(void);
 int trap_probe(void);            /* 0=NORMAL 1=DANGER -1=SKIPPED */
+int lr_probe(void);             /* LR 返回地址检测 0/1/-1（2026-11-28） */
 int libc_hook_probe(void);
 int libc_text_crc_probe(void);
 int self_text_crc_probe(void);
