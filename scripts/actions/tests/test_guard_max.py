@@ -4,7 +4,7 @@
 断言（读源码，不执行构建——build_config 依赖完整 argparse 命名空间）：
 ① elif 链中 guard_max 位于 all 之后（重防护优先级最高）
 ② guard_max 的预填含 vmp=True（与 --all 的关键差异：all 不含 vmp）
-③ --std 的预填不含 vmp（2026-11-10 用户决定不变）
+③ --so（原 --std）的预填不含 vmp（2026-11-10 用户决定不变）
 ④ help 文案含两层 VMP 的区分（【消费方层 VMP】+ 两个独立层）
 ⑤ 防护清单函数存在且被 main 调用（_print_guard_sheet）
 反向验证：删掉 guard_max 分支的 vmp=True → ② 红。
@@ -30,7 +30,7 @@ def main():
         fails.append(m)
         print(f"  ❌ {m}")
 
-    m = re.search(r"if args\.all:.*?elif args\.guard_max:(.*?)elif args\.std:",
+    m = re.search(r"if args\.all:.*?elif args\.guard_max:(.*?)elif args\.so:",
                   s, re.S)
     if not m:
         bad("guard_max 分支不存在或位置错误（应在 all 之后、std 之前）")
@@ -40,8 +40,8 @@ def main():
     (ok if "vmp=True" in blk else bad)("guard_max 预填含 vmp=True（与 --all 的关键差异）")
     (ok if "packer=False" in blk else bad)("guard_max 不含 packer（加壳仍需显式）")
 
-    std_blk = s[s.index("elif args.std:"):s.index("elif not any_switch:")]
-    (ok if "vmp=False" in std_blk else bad)("--std 不含 vmp（2026-11-10 决定不变）")
+    so_blk = s[s.index("elif args.so:"):s.index("elif not any_switch:")]
+    (ok if "vmp=False" in so_blk else bad)("--so 不含 vmp（2026-11-10 决定不变）")
 
     (ok if "【消费方层 VMP】" in s and "两个独立层" in s
      else bad)("help 文案区分两层 VMP")
@@ -53,7 +53,7 @@ def main():
     # ── 防护清单必须读【展开后的 config】，不能读 args 原始参数 ──────────
     #
     # 2026-11-25 实测 bug：清单原来写 getattr(args,'vmp'/'sigcheck')，而预设
-    # 档位（--guard-max / --std / --all）是在 build_config 里把模块展开到
+    # 档位（--guard-max / --so / --all）是在 build_config 里把模块展开到
     # config 里的，args 上仍是 False → 用 --guard-max 出包时清单固定显示
     # "消费方层 VMP ❌ / 两道签名防线 —（未勾）"，**与实际产物相反**。
     # 这是"会撒谎的清单"，比没有清单更糟：它存在的唯一目的就是让人核对。
