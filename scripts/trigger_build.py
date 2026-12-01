@@ -128,7 +128,7 @@ def _read_rules_file(path: str) -> str:
 def build_config(args) -> str:
     """按开关拼 protect_config JSON。结构见 configs/v1/config-schema.json。
 
-    预设优先级：--all > --std > --fast > 逐个开关。
+    预设优先级：--all > --guard-max > --so > --fast > 逐个开关。
     --fast 是默认：没给任何模块开关时只跑 sigcheck（最快，约 1-2 分钟）。
 
     为什么默认不含 packer / antidiff（用户 2026-10-31 明确要求）：
@@ -163,7 +163,15 @@ def build_config(args) -> str:
         for k in ("dex2c", "stringenc", "antidiff", "envcheck", "packer", "vmp"):
             if getattr(args, k, False):
                 on[k] = True
-    elif args.std:
+    elif args.so:
+        # --so（原 --std，2026-12-01 改名）：so 层【基础】档。
+        # 名字要能自解释：看见 --so 至少知道是 so 层的活，而 --std
+        # 完全看不出边界（用户原话："这个 std 我根本就看不懂"）。
+        #
+        # ⚠️ 它【不含】VMP / antidiff / envcheck。要全开用 --guard-max。
+        #    此前连续几个包用 --std 出，结果 so 层增强项全没开，
+        #    而日志里"锁箱 ✅ 一直在"又让人误以为开全了 —— 名字有歧义
+        #    是直接原因。
         on = dict(sigcheck=True, dex2c=True, stringenc=True,
                   antidiff=False, envcheck=False, packer=False, vmp=False)
     elif not any_switch:
@@ -850,10 +858,19 @@ def main() -> int:
     p = ap.add_argument_group("预设（互斥，优先于逐个开关）")
     p.add_argument("--fast", action="store_true",
                    help="快速档：只 sigcheck（默认，约 1-2 分钟）")
-    p.add_argument("--std", action="store_true",
-                   help="标准档：sigcheck + dex2c + stringenc（约 5-10 分钟）")
+    p.add_argument("--so", dest="so", action="store_true",
+                   help="so 层基础档：sigcheck + dex2c + stringenc（约 5-10 分钟）。"
+                        "⚠️ 不含 so 层增强项（VMP / antidiff / envcheck）—— "
+                        "要 so 层防御全开用 --guard-max。")
+    # --std 保留为隐藏别名（2026-12-01 改名 --std → --so）。
+    # 理由：老文档、老脚本、肌肉记忆里全是 --std，直接删会让它们
+    # 从"能跑但档位不对"变成"报错退出"。报错比静默错档安全，
+    # 但这里两者都要：新名清晰，老名不炸。
+    # help=argparse.SUPPRESS → 不出现在 --help 里（新人只看得到 --so）。
+    p.add_argument("--std", dest="so", action="store_true",
+                   help=argparse.SUPPRESS)
     p.add_argument("--guard-max", action="store_true",
-                   help="重防护档：std + vmp + envcheck + antidiff（预设【起点】，"
+                   help="重防护档：--so 全量 + vmp + envcheck + antidiff（预设【起点】，"
                         "仍可用后面的逐个开关覆写——例如再 --no-vm 关掉消费方 "
                         "VMP。⚠️ 这是快捷预填不是互斥档位：自由选配永远是王）")
 
@@ -999,7 +1016,7 @@ def _print_guard_sheet(args, config=None) -> None:
     nox_vmp = "✅" if _nox_vmp_present() else "❌（nox.zip 无 .ncq —— T34 会拦）"
 
     # ⚠️ 2026-11-25 修 bug：原读 getattr(args, 'vmp'/'sigcheck')，那是
-    #    【命令行原始参数】。用预设档位（--guard-max / --std / --all）时
+    #    【命令行原始参数】。用预设档位（--guard-max / --so / --all）时
     #    模块由预设展开、args 上仍是 False → 清单固定显示"未开"，
     #    即使实际全开了。这比没有清单更糟：它是【会撒谎的清单】，
     #    而清单存在的唯一目的就是让人核对产物。

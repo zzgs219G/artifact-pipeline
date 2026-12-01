@@ -139,7 +139,7 @@ artifact-pipeline/scripts/样本.apk        ← 就是它，直接 git 跟踪了
 cd /data/data/com.termux/files/home/克隆仓库x/artifact-pipeline
 
 # 最常用：标准档 + 自动签名（签名用仓库 Secrets 里的 keystore）
-RELAY_TOKEN='zzgs219' python3 scripts/trigger_build.py scripts/样本.apk --std --sign
+RELAY_TOKEN='zzgs219' python3 scripts/trigger_build.py scripts/样本.apk --so --sign
 
 # 全模块（含 packer/antidiff/envcheck，慢）
 RELAY_TOKEN='zzgs219' python3 scripts/trigger_build.py scripts/样本.apk --all
@@ -217,7 +217,7 @@ adb logcat -d | grep -iE "SIGILL|FATAL"   # 崩溃？
 ### 远程 CI 自动签（推荐）
 
 ```bash
-python3 scripts/trigger_build.py scripts/样本.apk --std --sign
+python3 scripts/trigger_build.py scripts/样本.apk --so --sign
 ```
 
 流程（`.github/workflows/protect-modules.yml`）：
@@ -311,7 +311,7 @@ gh secret set KEY_PASSWORD      --repo "$REPO"
 | 配置 | 耗时 | 备注 |
 |---|---|---|
 | `--sigcheck`（默认档） | ~54s | so 约 78KB |
-| `--std`（sigcheck+dex2c+stringenc） | ~90s | 本轮实测 89s |
+| `--so`（sigcheck+dex2c+stringenc） | ~90s | 本轮实测 89s |
 | `--all`（6 模块） | ~115s | so 约 328KB |
 
 **耗时分布**（`--all` 的 87s 模块编排内）：
@@ -480,7 +480,7 @@ python3 scripts/actions/tests/test-docs-paths.py
 bash scripts/lib/tests/test-so-lock.sh   # T34 会断言 .a 混淆在位（无混淆必红）
 
 # 端到端
-RELAY_TOKEN='zzgs219' python3 scripts/trigger_build.py scripts/样本.apk --std --sign
+RELAY_TOKEN='zzgs219' python3 scripts/trigger_build.py scripts/样本.apk --so --sign
 # → 装真机验证（记得先 uninstall + pm clear）
 ```
 
