@@ -82,17 +82,21 @@
 "不注入死代码/新类"——那是 MT 模型的正确契约），且两套调度哲学硬融
 易出 bug。按 AGENTS.md §4 独立成模块：独立脚本 + 明确 CLI + 自带测试。
 
-## 4. 第一阶段范围（本次交付）
+## 4. 第一阶段范围（代码已回滚，仅存档描述了做什么）
 
-- `scripts/budget-bomb/bomb.py`：CLI `<解包目录> [--bomb-trial N]`
-  - 重点类名单推导（三个来源，任一缺失自动降级跳过，全程打印）
-  - 伴生类生成（空类 + `nop()` 静态方法，让 invoke 有靶可打）
-  - 真类引用钉死（插 `<clinit>`，无则新建——**幂等**）
-  - `--bomb-trial N` 参数化伴生类总数（小样 A/B 实测用；N=0 关闭）
-- `scripts/budget-bomb/tests/test-budget-bomb.py`：纯 stdlib
-  - 名单推导正确性（构造 compiled_methods.txt/组件清单）
-  - 产物断言：伴生类存在、真类引用在位、既有 smali 逐字节不变
-  - **SMALI_DIR_RE 与 inject-loadlib.py 等价**（报错七单一真相纪律）
+> ⛔ 以下两个文件已随回滚删除（git show e16dfc7 可取出原文），
+> 本节保留是为了记录“当初设计过什么、为什么证伪”。
+
+> ⚠️ 路径一律用「目录/文件名」纯文字书写，不加反引号——test-docs-paths
+> 会抽取反引号内路径并核对存在性，已删除的代码不能用反引号写
+> （2026-11-28 回滚时实测：加了反引号 → CI 第一批红）。
+
+当时的交付物（代码已删除，git show e16dfc7 可取出原文）：
+- scripts/budget-bomb/bomb.py（已删）：重点类名单推导（三来源）、伴生
+  类生成、真类引用钉死（幂等）、--bomb-trial N 参数化
+- scripts/budget-bomb/tests/test-budget-bomb.py（已删）：23 断言，
+  含 T9 零孤儿命门与两路反向验证
+- protect.sh 的 STEP5 追加调用（已随回滚移除）
   - 反向验证：拔掉"真类引用" → 断言红
 - `protect.sh` STEP5 追加调用（勾选 `--budget-bomb N` 才跑）
 - 小样实测：N=500 构建，量三个数（APK 实际增量 / jadx 全包反编译耗时 /
