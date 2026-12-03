@@ -92,7 +92,7 @@ SigFixApp.attachBaseContext() → SigFix.install()   ← 装「去校验」的 n
           → 此时 libusign 的 hook 还没装 → 六路全读真 base.apk → 诱饵失效
 ```
 
-真机实测（`--guard-max`）：`sig_verify` 六路在 `06:47:04.292` 跑完，
+真机实测（`--so-max --antidiff --envcheck`，原 `--guard-max`）：`sig_verify` 六路在 `06:47:04.292` 跑完，
 而 `SigFix.install()` 在 `06:47:04.300` 才开始 —— 早 9 毫秒。
 
 **做法**：`protect.sh` 的 STEP5 在调用 `encrypt-strings.py` 前，先跑

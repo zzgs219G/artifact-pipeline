@@ -128,8 +128,14 @@ def _read_rules_file(path: str) -> str:
 def build_config(args) -> str:
     """按开关拼 protect_config JSON。结构见 configs/v1/config-schema.json。
 
-    预设优先级：--all > --guard-max > --so > --fast > 逐个开关。
+    预设优先级：--all > --so-max > --fast > 逐个开关。
     --fast 是默认：没给任何模块开关时只跑 sigcheck（最快，约 1-2 分钟）。
+
+    ⚠️ 名字分两层，别混（详见 docs/流程文档.md §3.16.1b）：
+      本地网关 CLI（本文件）  --so-max / --so（隐藏别名）/ --std（隐藏别名）
+      JSON 配置（schema）     soguard.arg = --so，soguard.vm.arg_on = --vmp
+    两层不在同一名字空间：本文件的参数由人手敲，schema 的参数由
+    resolve-config.py 生成给 protect.sh。
 
     为什么默认不含 packer / antidiff（用户 2026-10-31 明确要求）：
       · packer（dpt 加壳）本身要跑 1-2 分钟且最容易出兼容问题
@@ -141,8 +147,28 @@ def build_config(args) -> str:
     if args.stringenc_chacha20:
         args.stringenc_native = True
         args.stringenc = True
+    # ── --so-max / --obf 的展开（2026-12-03 用户定调）──
+    #
+    #   --so-max → VMP + 三层混淆全开（so 层全部工作）
+    #   --obf     → 只有三层混淆，vm 子项显式关掉（不装 VMP pass，省 ~470KB）
+    #
+    # ⚠️ --obf 仍要把 args.vmp 置 True —— 那不是"开 VMP"，是打开 soguard
+    #    模块本身（resolve-config.py:170-174 对 enabled=false 的模块整体
+    #    continue，子项就拼不进 args.txt，静默白开）。
+    #    enabled=true + vm=false 才是「只混淆」。
+    if getattr(args, "so_max", False):
+        args.vmp = True
+        args.obf_mba = True
+        args.obf_param_aggregate = True
+        args.obf_vm_flatten = True
+    elif getattr(args, "obf", False):
+        args.vmp = True          # 打开 soguard 模块（否则子项被跳过）
+        args.no_vm = True        # 但关掉 VMP 虚拟化本身
+        args.obf_mba = True
+        args.obf_param_aggregate = True
+        args.obf_vm_flatten = True
     any_switch = any([args.sigcheck, args.dex2c, args.stringenc,
-                      args.antidiff, args.envcheck, args.packer])
+                      args.antidiff, args.envcheck, args.packer, args.vmp])
     if args.all:
         # 「全量」= 所有保护强度项全开，含 --dex2c-stub（桩内核也抽进 so）。
         # 2026-11-01 用户定：全模块就该勾满；+30~60s 的代价不该写进「全量」预设。
@@ -151,29 +177,25 @@ def build_config(args) -> str:
         #    误以为默认强度就该这样，且体积代价不透明）。要 VMP 请显式 --vmp。
         on = dict(sigcheck=True, dex2c=True, stringenc=True,
                   antidiff=True, envcheck=True, packer=True, vmp=False)
-    elif args.guard_max:
-        # --guard-max（2026-11-25，方案四）：重防护预设【起点】——
-        # 预填 std 全集 + envcheck + 消费方 VMP，随后用户可用逐个开关
-        # 【覆写】（store_true 的缺省 False 不覆写；显式给的模块在本组
-        # only_explicit 里为 True 才覆盖预填——"预设起点+自由覆写"，
-        # 不是互斥档位，2026-11-25 用户定调）。
-        # 含 vmp 是与 --all 的关键差异（--all 不含 vmp 是 2026-11-10 用户决定）。
+    elif args.so_max:
+        # --so-max（2026-12-03 由 --so 改名）：【so 层全开】档。
+        #
+        #   --so-max = sigcheck + dex2c + stringenc + soguard 四子项全开
+        #               （VMP 虚拟化 + mba + 参数聚合 + 动态控制流）
+        #
+        # 加 -max 后缀是为了与 JSON 配置层的 soguard(arg=--so) 区分 ——
+        # 一个是你手敲的档位、一个是 resolve-config 生成的模块开关。
+        # 改名历史（共 5 版）见 docs/流程文档.md §3.16.1。
+        #
+        # 不含 antidiff / packer：它们不在 so 层（一个改 dex 结构、一个是
+        # 外层加壳），要就显式加（--so-max --antidiff 等）。
         on = dict(sigcheck=True, dex2c=True, stringenc=True,
-                  antidiff=True, envcheck=True, packer=False, vmp=True)
-        for k in ("dex2c", "stringenc", "antidiff", "envcheck", "packer", "vmp"):
+                  antidiff=False, envcheck=False, packer=False, vmp=True)
+        # 显式给的模块开关【增补】（store_true 缺省 False 不覆写预填）。
+        # 这是「预设起点 + 自由覆写」：不传 = 用预填，传了 = 以你为准。
+        for k in ("antidiff", "envcheck", "packer"):
             if getattr(args, k, False):
                 on[k] = True
-    elif args.so:
-        # --so（原 --std，2026-12-01 改名）：so 层【基础】档。
-        # 名字要能自解释：看见 --so 至少知道是 so 层的活，而 --std
-        # 完全看不出边界（用户原话："这个 std 我根本就看不懂"）。
-        #
-        # ⚠️ 它【不含】VMP / antidiff / envcheck。要全开用 --guard-max。
-        #    此前连续几个包用 --std 出，结果 so 层增强项全没开，
-        #    而日志里"锁箱 ✅ 一直在"又让人误以为开全了 —— 名字有歧义
-        #    是直接原因。
-        on = dict(sigcheck=True, dex2c=True, stringenc=True,
-                  antidiff=False, envcheck=False, packer=False, vmp=False)
     elif not any_switch:
         # 默认 = 快速档，只 sigcheck
         on = dict(sigcheck=True, dex2c=False, stringenc=False,
@@ -182,6 +204,13 @@ def build_config(args) -> str:
         on = dict(sigcheck=args.sigcheck, dex2c=args.dex2c,
                   stringenc=args.stringenc, antidiff=args.antidiff,
                   envcheck=args.envcheck, packer=args.packer, vmp=args.vmp)
+
+    # soguard 总开关的最终判定（2026-12-02）：`enabled` 与子项必须同源。
+    # 任一开启理由成立 → 打开；三个混淆开关单独存在也算（混淆不依赖 VM 运行时）。
+    soguard_on = bool(on["vmp"]
+                      or getattr(args, "obf_mba", False)
+                      or getattr(args, "obf_param_aggregate", False)
+                      or getattr(args, "obf_vm_flatten", False))
 
     cfg = {
         "schema_version": 1,
@@ -210,9 +239,14 @@ def build_config(args) -> str:
         #   python3 -c "import json;d=json.load(open('configs/v1/config-schema.json'))
         #                print([c['key'] for m in d['modules']
         #                       if m.get('key')=='soguard' for c in m.get('children',[])])"
+        # ⚠️⚠️ enabled 与子项必须同源（2026-12-02 修）：
+        #    曾用 `enabled = on["vmp"]` + `vm = not args.no_vm`，两者不同条件 →
+        #    发出过 {"enabled": false, "vm": true} 这种自相矛盾的字段，
+        #    看上去像"VMP 开着"。现统一由 soguard_on 决定，子项跟随它。
+        #    --obf-* 是独立开关（混淆不依赖 VM 运行时），也计入 soguard_on。
         "soguard": {
-            "enabled": on["vmp"],
-            "vm": not getattr(args, "no_vm", False),
+            "enabled": soguard_on,
+            "vm": soguard_on and not getattr(args, "no_vm", False),
             "mba": bool(getattr(args, "obf_mba", False)),
             "param_aggregate": bool(getattr(args, "obf_param_aggregate", False)),
             "vm_flatten": bool(getattr(args, "obf_vm_flatten", False)),
@@ -329,7 +363,7 @@ def describe_plan(cfg_json: str) -> str:
     现在：已开的打 ✅、未开的打 ⬜，最后一行给数量小结。
     """
     c = json.loads(cfg_json)
-
+    sg = c.get("soguard") or {}
     # (显示名, 是否启用, 补充说明)
     # 顺序刻意与 APP 端面板一致，便于两边对照
     rows = [
@@ -349,12 +383,18 @@ def describe_plan(cfg_json: str) -> str:
          bool(c.get("packer", {}).get("enabled")),
          ("体积优化%s" % ("，排除模拟器架构" if c["packer"].get("exclude_x86") else ""))
          if c.get("packer", {}).get("enabled") else ""),
-        # ⚠️ obfuscate 不在 protect_config 的 schema 里（它是独立 input），
-        #    这里显式列出来并说明"本脚本无法设置"，避免用户以为 --all 包含了它。
+        # "代码混淆(Amice)" 这一行 2026-12-02 修正：它原读 c["obfuscate"]，
+        # 而 build_config 从来不发 obfuscate 键（schema 里没有它）→ 永远显示 ⬜，
+        # 哪怕 --obf 已把三层混淆全开。清单撒谎比没清单更糟（本项目多次踩过）。
+        # 现在改读 soguard 的三个子项 —— 那才是真正生效的位置。
         ("代码混淆(Amice)",
-         bool(c.get("obfuscate", {}).get("enabled")),
-         "本脚本不控制，VMP 在 libnox.a 里"
-         if not c.get("obfuscate", {}).get("enabled") else ""),
+         bool(sg.get("mba") or sg.get("param_aggregate") or sg.get("vm_flatten")),
+         "mba%s + 参数聚合%s + 动态控制流%s" % (
+             "✓" if sg.get("mba") else "✗",
+             "✓" if sg.get("param_aggregate") else "✗",
+             "✓" if sg.get("vm_flatten") else "✗")
+         if (sg.get("mba") or sg.get("param_aggregate") or sg.get("vm_flatten"))
+         else "未开（--obf 可加，只作用于明文函数）"),
         # vmp（2026-11-10）：指令级虚拟化。自动联动关掉动态注册
         # （动态注册的 JNINativeMethod 表取函数地址 → Amice 静默跳过）。
         ("指令级VMP",
@@ -833,10 +873,24 @@ def main() -> int:
                    help="【消费方层 VMP】把签名校验判定逻辑虚拟化（默认不开；"
                         "开了 so 大 200KB+）。⚠️ 与 --nox-obf 是两个独立层："
                         "nox 层的锁箱+VMP 一直在，不靠本参数")
-    # 附加混淆（vmp 的子项）。不指定时只做 VMP —— 与 schema 的
+    # ── --obf（2026-12-03）：只开混淆，不开 VMP ────────────────────────
+    # 用户定调（原话）：「--obf 代表只开混淆不开 vmp」。
+    #
+    #   --obf   → mba + 参数聚合 + 动态控制流，vm 子项【关】
+    #   --so-max → 上面三层 + VMP 虚拟化（so 层全开）
+    #
+    # 为什么 --obf 仍要把 args.vmp 置 True（展开逻辑在 build_config 里）：
+    # 那不是"开 VMP"，是打开 soguard 模块本身。见该处注释 ——
+    # 子项挂在 soguard 下，enabled=false 时 resolve-config.py 直接跳过。
+    g.add_argument("--obf", action="store_true",
+                   help="【只开混淆，不开 VMP】三层全开：mba + 参数聚合 + "
+                        "动态控制流(vm_flatten)。省掉 VMP 的 ~470KB。"
+                        "改的是【明文函数】——被 VMP 的函数和密文段本来就不吃混淆。"
+                        "⚠️ 要连 VMP 一起用 --so")
+    # 附加混淆（soguard 的子项）。不指定时只做 VMP —— 与 schema 的
     # 「结构性混淆默认开」不同，CLI 走显式路径，避免 --vmp 意外带来体积变化。
     g.add_argument("--obf-mba", action="store_true",
-                   help="算术混淆（MBA）：表达式改写成难读形式。可被 souper 类工具还原")
+                   help="只开算术混淆（MBA）：表达式改写成难读形式。可被 souper 类工具还原")
     g.add_argument("--obf-flatten", action="store_true",
                    help="控制流扁平化：状态码明文，配表可还原（已被 --obf-bcf 取代，保留兼容）")
     g.add_argument("--obf-bcf", action="store_true",
@@ -858,21 +912,21 @@ def main() -> int:
     p = ap.add_argument_group("预设（互斥，优先于逐个开关）")
     p.add_argument("--fast", action="store_true",
                    help="快速档：只 sigcheck（默认，约 1-2 分钟）")
-    p.add_argument("--so", dest="so", action="store_true",
-                   help="so 层基础档：sigcheck + dex2c + stringenc（约 5-10 分钟）。"
-                        "⚠️ 不含 so 层增强项（VMP / antidiff / envcheck）—— "
-                        "要 so 层防御全开用 --guard-max。")
-    # --std 保留为隐藏别名（2026-12-01 改名 --std → --so）。
-    # 理由：老文档、老脚本、肌肉记忆里全是 --std，直接删会让它们
+    p.add_argument("--so-max", dest="so_max", action="store_true",
+                   help="【so 层全开】sigcheck + dex2c + stringenc + "
+                        "VMP 虚拟化 + 三层混淆（mba / 参数聚合 / 动态控制流），"
+                        "约 5-15 分钟。⚠️ 只要混淆不要 VMP 用 --obf。"
+                        "⚠️ 不含 antidiff / packer（不属于 so 层，一个改 dex "
+                        "结构、一个是外层加壳），要就显式加。"
+                        "⚠️ 预设是【起点】：--so-max --envcheck 会增补，不是被吞掉")
+    # --std 保留为隐藏别名（2026-12-01 改名 --std → --so，12-03 再改名 --so-max）。
+    # 理由：老文档、老脚本、肌肉记忆里全是 --std / --so，直接删会让它们
     # 从"能跑但档位不对"变成"报错退出"。报错比静默错档安全，
-    # 但这里两者都要：新名清晰，老名不炸。
-    # help=argparse.SUPPRESS → 不出现在 --help 里（新人只看得到 --so）。
-    p.add_argument("--std", dest="so", action="store_true",
+    # 但这里两者都要：新名清晰，老名不炸。三个名字指向同一个 dest。
+    p.add_argument("--std", dest="so_max", action="store_true",
                    help=argparse.SUPPRESS)
-    p.add_argument("--guard-max", action="store_true",
-                   help="重防护档：--so 全量 + vmp + envcheck + antidiff（预设【起点】，"
-                        "仍可用后面的逐个开关覆写——例如再 --no-vm 关掉消费方 "
-                        "VMP。⚠️ 这是快捷预填不是互斥档位：自由选配永远是王）")
+    p.add_argument("--so", dest="so_max", action="store_true",
+                   help=argparse.SUPPRESS)
 
     r = ap.add_argument_group("规则文件（不给则用默认）")
     r.add_argument("--dex2c-rules", default="",
@@ -1016,7 +1070,7 @@ def _print_guard_sheet(args, config=None) -> None:
     nox_vmp = "✅" if _nox_vmp_present() else "❌（nox.zip 无 .ncq —— T34 会拦）"
 
     # ⚠️ 2026-11-25 修 bug：原读 getattr(args, 'vmp'/'sigcheck')，那是
-    #    【命令行原始参数】。用预设档位（--guard-max / --so / --all）时
+    #    【命令行原始参数】。用预设档位（--so-max / --all）时
     #    模块由预设展开、args 上仍是 False → 清单固定显示"未开"，
     #    即使实际全开了。这比没有清单更糟：它是【会撒谎的清单】，
     #    而清单存在的唯一目的就是让人核对产物。
@@ -1090,7 +1144,7 @@ def _do_build(args, config, token, key, base_name):
 
     症状：trigger_build.py 退出码 0、防护清单打得漂漂亮亮，
     但网关侧没有任何新任务 —— 这是最坏的一类 bug：它假装成功。
-    e6e4cb4 的 test_guard_max.py 只检查源码里"有没有这段文字"，
+    e6e4cb4 的旧契约测试只检查源码里"有没有这段文字"，
     没检查"它是否可达"，所以 5 条断言全绿。
 
     修法：把这段原样抽成 _do_build()，由 main() 在打完清单后调用。
