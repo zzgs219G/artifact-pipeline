@@ -292,11 +292,11 @@ WANT_DEX2C_STATIC_REG=0
 # 依赖：必须配 --dex2c-static-register（动态注册的 JNINativeMethod 表取了
 #   函数地址，Amice 会静默跳过，见该变量处注释）。
 WANT_VMP=0
-# VMP 虚拟化本体是否启用（--vmp-vm）。与 WANT_VMP 分开：
-#   WANT_VMP=1, WANT_VMP_VM=0 → 只做附加混淆，不做虚拟化（省约 470KB）
-#   WANT_VMP=1, WANT_VMP_VM=1 → 虚拟化 + （可选）混淆
-# ⚠️ 命令行直调 --vmp 而不带 --vmp-vm 时按「只要混淆」处理；
-#    resolve-config 走 schema 时会显式产出 --vmp-vm（vm 子项默认 true）。
+# VMP 虚拟化本体是否启用（--vmp）。与 WANT_VMP（父模块 --so）分开：
+#   --so               → 只做附加混淆，不做虚拟化（省约 470KB）
+#   --so --vmp         → 虚拟化 +（可选）混淆
+# ⚠️ 只给 --so 不给 --vmp 时按「只要混淆」处理；resolve-config 走 schema
+#    时 vm 子项默认 true，会显式产出 --vmp。
 WANT_VMP_VM=0
 # NC_VMP_CSTUB（2026-11-11）：是否给 stringenc 的【密钥流函数】打 VMP 注解。
 # 默认 1 = 打（只打 3 个最值钱的，不是全部 6 个 —— 见下）。
@@ -371,20 +371,15 @@ while [[ $# -gt 0 ]]; do
     # Amice 混淆（2026-11-05）。子复选框隐含父模块开启（与 --packer-smaller 同惯例）。
     # 值为空时由 lib-ndk.sh 按"父模块开、子项默认"取默认组合（MBA on / flatten off）。
     --obfuscate) WANT_OBFUSCATE=1; shift ;;
-    # --vmp-vm（2026-11-14）：VMP 虚拟化本体（默认开，可关）。
-    # 与 --vmp 的关系：--vmp 是「so层保护」父模块，--vmp-vm 是它的
-    # 第一个子项。只勾 --vmp 而不勾 --vmp-vm = 只做附加混淆、不做虚拟化
-    # （省约 470KB，但签名校验就只剩弱混淆保护）。
-    --vmp-vm) WANT_VMP=1; WANT_VMP_VM=1; shift ;;
+    # so 层保护三层参数（2026-12-03 改名，schema 与本文件现已同名）：
+    #   --so    父模块总开关（soguard.arg）
+    #   --vmp   子项：VMP 虚拟化（soguard.vm.arg_on）。只在 --so 之上追加虚拟化
+    #   --vmp-vm  旧名，等价于 --vmp，保留兼容
+    --vmp)      WANT_VMP_VM=1; WANT_VMP=1; shift ;;
+    --so)       WANT_VMP=1; shift ;;
+    --vmp-vm)   WANT_VMP=1; WANT_VMP_VM=1; shift ;;   # 旧名，等价于 --vmp
     --dex2c-static-register) WANT_DEX2C_STATIC_REG=1; shift ;;
-    --vmp) WANT_VMP=1; shift
-           # ⚠️ 2026-11-11 调整：不再自动联动 --dex2c-static-register。
-           #   原因：dex2c 产物已确认 100% 被 Amice 跳过（寄存器预算），
-           #   不给它打注解了。而静态注册的代价是业务方法名进 .dynsym，
-           #   既然不再需要它的"让路"效果，就不该无谓付出这个代价。
-           #   --vmp 现在保护的是 sigcheck / stringenc 自己的小函数。
-           ;;
-    --vmp-keep-dynamic-register) WANT_VMP=1; shift ;;   # 历史参数，保留兼容（现等价于 --vmp）
+    --vmp-keep-dynamic-register) WANT_VMP=1; shift ;;   # 历史参数，保留兼容
     --obfuscate-mba) WANT_OBFUSCATE=1; OBF_MBA=1; shift ;;
     --obfuscate-flatten) WANT_OBFUSCATE=1; OBF_FLATTEN=1; shift ;;
     --obfuscate-param-aggregate) WANT_OBFUSCATE=1; OBF_PAGG=1; shift ;;
@@ -1342,8 +1337,8 @@ if [[ $WANT_VMP -eq 1 ]]; then
   #       AMICE_VM_VIRTUALIZE=true AMICE_VM_PROFILE_PATH="$prof" "$CC" ...
   #   两个变量必须成对出现。
   #
-  # ⚠️ 2026-11-14：VMP 现在是可关的子项（--vmp-vm）。关掉时不设这两个
-  #    变量 = 不装 pass = 不做虚拟化，只留附加混淆。省约 470KB。
+  # ⚠️ VMP 是可关的子项（--vmp）。关掉时不设这两个变量 = 不装 pass =
+  #    不做虚拟化，只留附加混淆。省约 470KB。
   if [[ $WANT_VMP_VM -eq 1 ]]; then
     export AMICE_VM_VIRTUALIZE=true
   else
@@ -2346,12 +2341,6 @@ if [[ "${TMP_NOLOCK:-0}" != "1" && "${TMP_NONOX:-0}" != "1" && -d "$WORK/project
     # ⚠️ 二级失败必须 fail-fast：stub 见 slot 无 magic 会静默放行，
     #    head 段保持明文 → 自解谜没发生 → 静态攻击者照旧读 unlock 本体。
     #    那种"以为防了其实没防"的静默降级正是本机制最该避免的。
-    # ⚠️ 必须传 --from-apk（2026-11-27 加）：诱饵 .ncx 要用【真证书 + 真包名】
-    #    派生 k_so。不传的话诱饵只能用全零证书加密 → 攻击者拿真证书解出
-    #    乱码 → 立刻排除诱饵组 → 诱饵完全失效。
-    #    云端实测证据（v0.9.65，run 09tu0ozl9yz）：诱饵 .ncx 解出
-    #    5a92292a...（非法指令），而真段是 ff0301d1（sub sp,sp,#0x40）。
-    #    这种"一眼假"的诱饵比不做更糟 —— 它反过来成了真段的路标。
     # ── 字符串段（.ncxs）加密（2026-11-28）─────────────────────────
     # 只加密【显式标记】的字符串，不碰 .rodata —— 用户约束：
     # 「不能大量加密（否则无法利用压缩）」。

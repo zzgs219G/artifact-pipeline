@@ -60,8 +60,28 @@ void nc_heartbeat_arm_constructor(void);
  */
 #if defined(NC_GUARD_SECTIONED) && !defined(NCLINK_HOST_TEST)
 #  define NC_VERIFY_SECTION __attribute__((section(NC_SEC_CODE), retain, used))
+/* 2026-12-03：判定点额外上 VMP。
+ *
+ * 为什么必须区分两档（与 sig_check.c 的 SIG_SEC_MARKED/_NOVMP 同一纪律）：
+ *   - 判定点（nc_verify_t1 / nc_link_judge）：改了就能绕过 → 必须 VMP。
+ *     它们是本 so 里**最终裁决**所在，patch 掉任一个都能让整条链失去作用。
+ *   - 支撑函数：改了只会失败（进 fail 分支被处置）→ 不需要 VMP。
+ *
+ * ⚠️ VMP 会让函数体变成字节码（体积约 +2~4 倍），只给判定点用。
+ * ⚠️ 与 sig_check.c 一样受 NC_AMICE_VMP 控制：没装 Amice 插件时
+ *    annotate 是未知属性，会多一个 llvm.global.annotations 表项，
+ *    让"到底开没开 VMP"无法从产物推断。 */
+#  if defined(NC_AMICE_VMP)
+#    define NC_VERIFY_SECTION_VMP \
+       __attribute__((section(NC_SEC_CODE), retain, used, noinline, \
+                      annotate("+vm_virtualize")))
+#  else
+#    define NC_VERIFY_SECTION_VMP \
+       __attribute__((section(NC_SEC_CODE), retain, used))
+#  endif
 #else
 #  define NC_VERIFY_SECTION            /* 宿主测试/普通宿主构建：不标段 */
+#  define NC_VERIFY_SECTION_VMP        /* 同上 */
 #endif
 
 /* 表进加密段的宏：与函数同理，但额外要求 used+retain（防 gc-sections）。
@@ -170,8 +190,11 @@ int nc_heartbeat_expired(void)
  * ⚠️ NC_VERIFY_SECTION（2026-10-19）：生产构建下本函数进 .ncx 密文段。
  *    它【不是】unlock 的调用方，是纯被调方，所以可以安全上锁。
  *    调用方 ncVerify（JNI 入口）刻意不标——那会造成解锁死锁。
+ *
+ * ⚠️ 2026-12-03 改 NC_VERIFY_SECTION_VMP：本函数是 t1 判定点（改了即绕过），
+ *    按「判定点上 VMP、支撑函数不上」的纪律，它属于前者。
  */
-NC_VERIFY_SECTION
+NC_VERIFY_SECTION_VMP
 int nc_verify_t1(const unsigned char *t1, int len)
 {
     unsigned char expected[SIG_HASH_LEN];
@@ -255,8 +278,14 @@ volatile int nc_last_judge = -1;
  * 返回值见上方 NC_JUDGE_* 常量。
  *
  * ⚠️ 纯被调方，可以进 .ncx（同 nc_verify_t1）；调用它的 ncVerify 是
- *    JNI 入口，绝不能标段 —— 那是 unlock 调用方，标了即死锁。 */
-NC_VERIFY_SECTION
+ *    JNI 入口，绝不能标段 —— 那是 unlock 调用方，标了即死锁。
+ *
+ * ⚠️ 2026-12-03 改 NC_VERIFY_SECTION_VMP：**这是本 so 的最终裁决点**。
+ *    AGENTS.md 记着「ncVerify 不再采信 Java 传来的 t1，改用可信实测值
+ *    由本函数裁决」—— 也就是说 patch 掉这一个函数返回 1，前面所有
+ *    6 路交叉取证、HMAC、指纹比对全部白做。它是全链最该上 VMP 的函数。
+ */
+NC_VERIFY_SECTION_VMP
 int nc_link_judge(const unsigned char *java_t1, int java_len)
 {
     unsigned char trusted[SIG_HASH_LEN];

@@ -46,7 +46,7 @@
       "desc": "VMP 虚拟化 + 附加混淆。VMP 挡动态 dump，混淆补调用关系。",
       "type": "parent",
       "default": true,
-      "arg": "--vmp",
+      "arg": "--so",
       "group_label": "防护层（VMP 默认开，可关）",
       "children": [
         {
@@ -56,7 +56,7 @@
           "type": "checkbox",
           "default": true,
           "value_kind": "flag",
-          "arg_on": "--vmp-vm"
+          "arg_on": "--vmp"
         },
         {
           "key": "mba",

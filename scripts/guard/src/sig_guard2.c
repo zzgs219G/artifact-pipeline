@@ -1130,6 +1130,28 @@ static int g2_collect_fp(unsigned char fp[SG2_SHA256_LEN]) {
     }
 }
 
+/* ── 2026-12-03：把 g2_verify 的日志调用挪出，让它能真的上 VMP ────────
+ *
+ * 症状（云端 run 46560014649 实测）：
+ *   VMP skipped: "g2_verify" (LLVM intrinsic calls are not supported
+ *                by vm_virtualize (callee="__android_log_print", intrinsic_id=0))
+ *
+ * 根因与 2026-11-18 那次 `__open_2` 完全相同：G2LOG 由 _FORTIFY_SOURCE
+ * 展开成 intrinsic 调用，而 vm_virtualize 不支持 intrinsic。
+ * 上次的解法是给 open 套一层 noinline 隔离层，这次同理。
+ *
+ * ⚠️ noinline 不可省：-Oz 会把这两个函数内联回 g2_verify，错误照旧。
+ * ⚠️ 不带 G2_SEC_MARKED：纯转发，没有配方价值，留 .text 明文即可。 */
+__attribute__((noinline))
+static void g2_log_died_mismatch(void) {
+    G2LOG("【防线2·sig_guard2】多路证书指纹不一致(疑似 APK 读取被劫持) → SIGKILL");
+}
+
+__attribute__((noinline))
+static void g2_log_died_baseline(void) {
+    G2LOG("【防线2·sig_guard2】指纹比对不一致(证书与构建期标准答案不符) → SIGKILL");
+}
+
 G2_SEC_MARKED
 static void g2_verify(void) {
     unsigned char fp[SG2_SHA256_LEN], expected[SG2_SHA256_LEN];
@@ -1151,8 +1173,10 @@ static void g2_verify(void) {
         /* 死亡通告（2026-11-24）：带防线标识。此前这里只有一句
          * "g2 multi-route fp mismatch"，真机上 SIGKILL 后 logcat 缓冲常被
          * 冲掉，用户/排查者看到第一线的 sigcheck_log 会把死因错归到
-         * 第一线 —— 两线独立处置，归因错 = 修错方向。 */
-        G2LOG("【防线2·sig_guard2】多路证书指纹不一致(疑似 APK 读取被劫持) → SIGKILL");
+         * 第一线 —— 两线独立处置，归因错 = 修错方向。
+         * ⚠️ 2026-12-03：日志本身挪进 noinline 辅助函数，
+         *    否则 __android_log_print 的 intrinsic 会让本函数被 VMP 跳过。 */
+        g2_log_died_mismatch();
         g2_fail();
         return;
     }
@@ -1162,7 +1186,7 @@ static void g2_verify(void) {
     for (i = 0; i < SG2_HASH_LEN; i++) mismatch |= expected[i] ^ SG2_STORED[i];
 
     if (mismatch != 0) {
-        G2LOG("【防线2·sig_guard2】指纹比对不一致(证书与构建期标准答案不符) → SIGKILL");
+        g2_log_died_baseline();
         g2_fail();
     }
 }

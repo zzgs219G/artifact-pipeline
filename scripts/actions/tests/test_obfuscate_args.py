@@ -100,7 +100,8 @@ def main():
     check("obfuscate 已并入 vmp（不再有独立顶层项）", 'obfuscate' not in mods)
     ob = mods.get('soguard', {})
     check("vmp 是 parent（有子项）", ob.get('type') == 'parent', ob.get('type'))
-    check("arg 是 --vmp", ob.get('arg') == '--vmp', ob.get('arg'))
+    check("arg 是 --so（2026-12-03 由 --vmp 改名：父模块叫 so 层保护）",
+          ob.get('arg') == '--so', ob.get('arg'))
     check("默认开启（so 层保护是核心防护）", ob.get('default') is True,
           str(ob.get('default')))
     kids = {c['key']: c for c in ob.get('children', [])}
@@ -117,8 +118,9 @@ def main():
     # 「可关」不是随手加的 —— 它占约 470KB，小包或压测时需要能关掉。
     check("vm（VMP 虚拟化）默认开启",
           kids.get('vm', {}).get('default') is True)
-    check("vm 的 arg_on == --vmp-vm",
-          kids.get('vm', {}).get('arg_on') == '--vmp-vm',
+    check("vm 的 arg_on == --vmp（2026-12-03：父模块改叫 --so 后，子项直接叫 --vmp，"
+          "不再叫 --vmp-vm——那样从父到子读起来是 so→vmp→vmp-vm，重复且绕）",
+          kids.get('vm', {}).get('arg_on') == '--vmp',
           str(kids.get('vm', {}).get('arg_on')))
     check("mba 默认开启（低风险）", kids.get('mba', {}).get('default') is True)
     # 2026-11-18：bcf 换成 param_aggregate。

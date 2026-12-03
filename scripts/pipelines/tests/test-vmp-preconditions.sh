@@ -222,7 +222,21 @@ if grep -q -- '--vmp)' "$ROOT/scripts/pipelines/protect.sh"; then
 else
   bad "T11a protect.sh 没有 --vmp 分支"
 fi
-# T11b：dex2c 产物【必须不】打 VMP 注解
+# T11a2（2026-12-03）：protect.sh 必须同时认 --so（schema 父模块）与 --vmp（其子项）。
+#
+# 分层：JSON 配置层的 soguard(arg=--so) → resolve-config → protect.sh 收到 --so；
+#       子项 vm(arg_on=--vmp) 勾上时再追加 --vmp。
+#       两个都认不到 = App 勾了 so 层保护但 protect.sh 报 unknown option。
+if grep -q -- '^    --so) ' "$ROOT/scripts/pipelines/protect.sh"; then
+  ok "T11a2 protect.sh 认 --so（schema 父模块名）"
+else
+  bad "T11a2 protect.sh 不认 --so —— resolve-config 生成的参数会被当未知选项"
+fi
+if grep -q -- '^    --vmp) ' "$ROOT/scripts/pipelines/protect.sh"; then
+  ok "T11a3 protect.sh 认 --vmp（soguard 的 vm 子项名，2026-12-03 起）"
+else
+  bad "T11a3 protect.sh 不认 --vmp —— 只开 VMP 不开混淆的包会报未知选项"
+fi
 # 实测（真构建 RUST_LOG=amice=debug）：4 个业务方法 4/4 因寄存器预算
 # 被跳过（values=27 vregs=32 free=0），留着注解只会让 .so 白涨 674KB
 # 而 .ncx 一个字节不变。所以必须确认 annotate 没被加回 dex2c 标记路径。
@@ -243,6 +257,47 @@ if grep -q -- '-DNC_AMICE_VMP' "$ROOT/scripts/lib/lib-ndk.sh"; then
   ok "T11f lib-ndk.sh 在 vmp 规格下注入 -DNC_AMICE_VMP"
 else
   bad "T11f lib-ndk.sh 未注入 -DNC_AMICE_VMP —— sigcheck 的 annotate 永远不生效"
+fi
+
+# T11g（2026-12-03）：nc_link.c 的【最终裁决点】必须在 VMP 里。
+#
+# 为什么单独立一条：nc_link_judge 是全链最后一关 —— ncVerify 不再采信
+# Java 传来的 t1，改由它裁决。patch 掉这一个函数返回 1，前面 6 路交叉
+# 取证 / HMAC / 指纹比对全部白做。而它此前只有段标记（进 .ncx 加密）
+# 没有 annotate("+vm_virtualize")，等于加密了但没虚拟化。
+#
+# 反向验证：把 nc_link.c 里的 NC_VERIFY_SECTION_VMP 改回 NC_VERIFY_SECTION
+# → 本项转红。
+if grep -q 'NC_VERIFY_SECTION_VMP' "$ROOT/scripts/guard/src/nc_link.c"; then
+  ok "T11g nc_link.c 有 NC_VERIFY_SECTION_VMP（判定点可上 VMP）"
+else
+  bad "T11g nc_link.c 缺 NC_VERIFY_SECTION_VMP —— 最终裁决点没有 VMP，patch 即绕过"
+fi
+for _fn in nc_link_judge nc_verify_t1; do
+  if awk "/^NC_VERIFY_SECTION_VMP\$/{f=1;next} f&&/$_fn\\(/{found=1;exit} /^[A-Za-z_].*\\(/{f=0}" \
+       "$ROOT/scripts/guard/src/nc_link.c" | grep -q .; then
+    ok "T11g2 $_fn 用的是 NC_VERIFY_SECTION_VMP"
+  elif grep -B1 "^int $_fn" "$ROOT/scripts/guard/src/nc_link.c" | grep -q 'NC_VERIFY_SECTION_VMP'; then
+    ok "T11g2 $_fn 用的是 NC_VERIFY_SECTION_VMP"
+  else
+    bad "T11g2 $_fn 没标 NC_VERIFY_SECTION_VMP —— 判定点裸在明文里"
+  fi
+done
+
+# T11h（2026-12-03）：g2_verify 里不得直接调 __android_log_print 系宏。
+#
+# 云端 run 46560014649 实测：G2LOG 展开成 __android_log_print 的
+# intrinsic 调用，vm_virtualize 不支持 → VMP skipped: "g2_verify"。
+# 修法是挪进 noinline 辅助函数。若有人把日志写回 g2_verify 体内，
+# VMP 会再次静默跳过（构建仍全绿）。
+#
+# ⚠️ 判据必须锚到 g2_verify【本身】：G2_SEC_MARKED 也标了 g2_derive，
+#    按"第一个 G2_SEC_MARKED 到下一个 }"取会取错函数（实测过）。
+if awk '/^static void g2_verify\(void\)/{f=1} f{print} f&&/^}/{exit}' \
+     "$ROOT/scripts/guard/src/sig_guard2.c" | grep -qE '\bG2LOG\s*\('; then
+  bad "T11h g2_verify 体内又出现 G2LOG —— intrinsic 会让 VMP 静默跳过它"
+else
+  ok "T11h g2_verify 体内无 G2LOG（日志已挪进 noinline 辅助函数）"
 fi
 
 # T11c AMICE_VM_VIRTUALIZE 必须 export
@@ -283,7 +338,11 @@ else
   bad "T12a schema 缺 soguard 模块"
 fi
 
-# T12b：VMP 是 soguard 的第一等子项，默认开、可关（--vmp-vm）
+# T12b：VMP 是 soguard 的第一等子项，默认开、可关（--vmp / --so）
+#
+# 2026-12-03 改名：父模块 arg 从 --vmp 改成 --so，子项 arg_on 从
+# --vmp-vm 改成 --vmp。旧命名是反的 —— 父模块叫 --vmp、子项叫 --vmp-vm，
+# 读起来像"--vmp 的 vm 子项"，但"VMP 虚拟化"其实是 so 层保护里的子项。
 if python3 -c "
 import json,sys
 d=json.load(open('$ROOT/configs/v1/config-schema.json'))
@@ -292,10 +351,11 @@ if not m: sys.exit(1)
 kids={c['key']:c for c in m[0].get('children',[])}
 v=kids.get('vm')
 sys.exit(0 if (v and v.get('default') is True
-               and v.get('arg_on')=='--vmp-vm') else 1)"; then
-  ok "T12b VMP 是 soguard 子项且默认开、可关（--vmp-vm）"
+               and v.get('arg_on')=='--vmp'
+               and m[0].get('arg')=='--so') else 1)"; then
+  ok "T12b VMP 是 soguard 子项（父 --so / 子 --vmp）且默认开、可关"
 else
-  bad "T12b VMP 子项缺失或默认值/参数不对"
+  bad "T12b VMP 子项缺失或默认值/参数不对（期望 父 arg=--so, 子 arg_on=--vmp）"
 fi
 
 # T13 --vmp + 保留动态注册 必须 fail-fast

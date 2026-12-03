@@ -204,9 +204,10 @@ jobs:
         if: steps.scope.outputs.code == 'true'
         run: python3 scripts/repack/tests/test_mark_native.py
 
-      - name: guard-max 预设契约（5 断言，含反向验证回归）
+      - name: 预设档位与 --obf 语义（25 断言，含反向验证回归）
         if: steps.scope.outputs.code == 'true'
-        run: python3 scripts/actions/tests/test_guard_max.py
+        run: python3 scripts/actions/tests/test_guard_presets.py
+
 
       # 签名块保留（2026-11-25）：加固产物曾「未签名」→ 去校验提不到证书。
       # 本项含与 uncheck 实现的逐字节对拍 + zipalign 丢块行为钉住。
