@@ -279,15 +279,108 @@ def _is_label_token(tok: str) -> bool:
     普通分支标签统一视为可重命名。"""
     return tok.startswith(':')
 
+# .local/.end local/.restart local 调试行:引号外是类型描述符,永远不含真标签。
+# (与 _rename_labels 内部同名局部变量同源,提到模块级只为让 _collect_method_labels 复用)
+_LOCAL_DEBUG_RE = re.compile(r'^\s*\.(?:end local|restart local|local)\b')
+
+
+def _collect_method_labels(method_lines):
+    """收集一个方法体内出现的全部标签名(定义 + 引用)。
+
+    用途:方法内标签名字空间的**单一真相源**。变换 A(_rename_labels)与
+    变换 E(_invert_conditionals)都会新造 `:nc<6hex>` 名字,历史上各自
+    持有一个私有的 `used` 集合 → A 造出的名字 E 看不见,E 可能再造一个
+    同名的 → 同一方法内出现两个同名标签定义,apktool 回编报
+      `<文件>[行,4] There is already a label with that name.`
+    并给出"Could not smali file",且**只报行号不报方法名**,排障成本极高。
+
+    ⚠️ 归因现状(2026-12-05):上述碰撞**理论上成立且已用受控 rng 复现**
+    (旧代码必红、新代码必绿),但用真实包整树复跑并扫描,真重复定义 0 个
+    —— **尚未证实**它就是那次 CI 失败的原因。此修正按"消除真实缺陷"
+    落地,不作为该次失败的定因。
+
+    现在两个生成器共用本函数算出的集合(见 `_process_method_block`),
+    从结构上保证名字唯一。
+    """
+    names = set()
+    for ln in method_lines:
+        m = _LABEL_DEF_RE.match(ln)
+        if m:
+            names.add(m.group(1))
+        if _LOCAL_DEBUG_RE.match(ln):
+            continue          # 调试行:冒号后是类型描述符,不是标签
+        prot, _restore = _strip_field_types(ln)
+        for m2 in _LABEL_REF_RE.finditer(prot):
+            tok = m2.group(1)
+            if _is_label_token(tok):
+                names.add(tok)
+    return names
+
+
+def _new_label(rng, used, prefix=':nc'):
+    """在 used 池中生成一个未被占用的标签名(就地占用)。
+
+    ⚠️ 必须有上界:旧的 `while True` 在池子撞名时依赖 rng 能摇出别的值,
+    一旦 rng 退化(固定桩/池子接近饱和)就死循环。这里 32 次摇不中就把
+    后缀加长 2 位继续摇 —— 6 位 hex 空间的碰撞概率极低,加长只是兜底。
+    """
+    while True:
+        for _ in range(32):
+            name = prefix + ''.join(rng.choice('0123456789abcdef') for _ in range(6))
+            if name not in used:
+                used.add(name)
+                return name
+        # 兜底:加长后缀(逐轮 +1 位),保证有界退出
+        name = prefix + ''.join(rng.choice('0123456789abcdef') for _ in range(8))
+        if name not in used:
+            used.add(name)
+            return name
+        for k in range(10, 17):
+            name = prefix + ''.join(rng.choice('0123456789abcdef') for _ in range(k))
+            if name not in used:
+                used.add(name)
+                return name
+        raise RuntimeError('anti-diff: 标签名空间耗尽(used=%d),无法生成唯一标签名'
+                           % len(used))
+
+
+def _find_duplicate_label_defs(method_lines):
+    """返回本方法内出现了两次及以上的标签定义名列表(应为空)。
+
+    ⚠️ `.packed-switch` / `.sparse-switch` / `.array-data` 块内的 `:pswitch_0`
+    是**引用**不是定义,必须整块跳过,否则大量误报。"""
+    in_block = False
+    defs = {}
+    for ln in method_lines:
+        s = ln.strip()
+        if s.startswith('.packed-switch') or s.startswith('.sparse-switch') \
+           or s.startswith('.array-data'):
+            in_block = True
+            continue
+        if s.startswith('.end packed-switch') or s.startswith('.end sparse-switch') \
+           or s.startswith('.end array-data'):
+            in_block = False
+            continue
+        if in_block:
+            continue
+        m = _LABEL_DEF_RE.match(ln)
+        if m:
+            defs[m.group(1)] = defs.get(m.group(1), 0) + 1
+    return [k for k, v in defs.items() if v > 1]
+
 
 # ── 标签重命名(变换 A)──────────────────────────────────────────────
 
-def _rename_labels(method_lines, rng):
+def _rename_labels(method_lines, rng, taken=None):
     """对单个方法的行列表做标签重命名;返回新行列表。
 
     只处理方法体内的行(不含 .method/.end method 边界),不碰
     packed-switch-data / sparse-switch-data 里引用的 label 引用行
-    (这些引用行里的 :label 必须与新名同步,所以统一重命名映射)。"""
+    (这些引用行里的 :label 必须与新名同步,所以统一重命名映射)。
+
+    taken: 方法级共享名字池(含方法内已有标签 + 其它变换已占用的名字)。
+    ⚠️ 必须与变换 E 共用同一个集合 —— 各自私有会让两个生成器撞名(见
+    `_collect_method_labels` 的说明)。传 None 时退化为私有集合(仅测试/直调)。"""
     # 收集本方法内所有被"引用"的标签名(goto/if-* / packed-switch 等)
     # 报错三十二之二(重放实证):.local/.end local/.restart local 调试行里
     # 引号外的类型描述符形如 `"$scope":Lkotlinx/coroutines/...;`,冒号后的
@@ -321,17 +414,13 @@ def _rename_labels(method_lines, rng):
     if not all_labels:
         return method_lines, 0
     # 确定性随机名:nc 前缀 + 种子驱动短 hash,保证全方法内唯一
-    used = set()
+    # taken 由调用方传入(含本方法已有标签 + 变换 E 已占用的名字);
+    # 直调时退化为私有集合。
+    used = taken if taken is not None else set()
     mapping = {}
     for old in all_labels:
-        # 生成 6 位 hex,冲突时加长(极小概率)
-        while True:
-            suffix = ''.join(rng.choice('0123456789abcdef') for _ in range(6))
-            new = ':nc' + suffix
-            if new not in used:
-                used.add(new)
-                break
-        mapping[old] = new
+        # 有界重摇(见 _new_label):共享池下可能撞到方法原有标签
+        mapping[old] = _new_label(rng, used)
     out = []
     for ln in method_lines:
         def _sub(m):
@@ -666,7 +755,7 @@ _2_INVERSE = {
 _RETURN_RE = re.compile(r'^\s*return(?:-void|-wide|-object)?(?:\s+(v\d+|p\d+))?\s*$')
 
 
-def _invert_conditionals(method_lines, rng, max_per_method):
+def _invert_conditionals(method_lines, rng, max_per_method, taken=None):
     """变换 E:方法内条件分支反折(确定性选择,非全量)。
 
     改写:
@@ -692,7 +781,9 @@ def _invert_conditionals(method_lines, rng, max_per_method):
         return method_lines, 0
     n_flip = min(len(candidates), rng.randint(1, max_per_method))
     picks = set(rng.sample(candidates, n_flip))
-    used_names = set()
+    # 名字池必须与变换 A 共享(否则两个生成器会造出同名标签定义 →
+    # apktool 回编报 "There is already a label with that name")。
+    used_names = taken if taken is not None else set()
     out = []
     flips = 0
     for i, ln in enumerate(method_lines):
@@ -705,11 +796,7 @@ def _invert_conditionals(method_lines, rng, max_per_method):
             continue
         groups = m.groups()
         op = groups[1]
-        while True:
-            new_lab = ':nc' + ''.join(rng.choice('0123456789abcdef') for _ in range(6))
-            if new_lab not in used_names:
-                used_names.add(new_lab)
-                break
+        new_lab = _new_label(rng, used_names)
         if op in _2_INVERSE:
             indent, op2, a, b, target = groups
             inverse = _2_INVERSE[op2]
@@ -1386,6 +1473,9 @@ def _process_method_block(block_lines, rng, max_per_method, max_cond_flip,
     lines = block_lines
     # 变换 A:标签重命名(<init>/<clinit> 跳过)
     name = _method_name(lines)
+    # 方法级标签名字池:变换 A / 变换 E 共用同一份(见 _collect_method_labels)。
+    # 池内预置本方法全部已有标签,保证新造名字不会与原文撞名。
+    label_pool = _collect_method_labels(lines[1:-1])
     if name not in _PIN_METHOD_NAMES:
         # 只处理方法体(去掉 .method 行与 .end method 行)
         body = lines[1:-1]
@@ -1393,7 +1483,7 @@ def _process_method_block(block_lines, rng, max_per_method, max_cond_flip,
         # 仍做,它不增删指令、不改偏移)。真实包抽样:含 try 方法占相当
         # 比例,R8 优化后的 catch 块边界与寄存器状态耦合,保守跳过。
         has_try = bool(_TRY_RE.search('\n'.join(body)))
-        new_body, n = _rename_labels(body, rng)
+        new_body, n = _rename_labels(body, rng, label_pool)
         if n:
             lines = [lines[0]] + new_body + [lines[-1]]
             changes += n
@@ -1507,6 +1597,29 @@ def process_file(path, rng, max_per_method, max_cond_flip=3, enable_f=False):
     new_text = '\n'.join(out)
     if text.endswith('\n'):
         new_text += '\n'
+    # ── 写盘前自检:方法内标签定义必须唯一 ──────────────────────────
+    # 2026-12-05 CI 失败:apktool 回编报
+    #   `<文件>[183,4] There is already a label with that name.`
+    # 只给行号不给方法名,归因极慢 —— 本次至今**未能确认**是否由 anti-diff
+    # 引起(用真实包整树复跑并用排除 switch 表的判据统计,真重复定义 0 个)。
+    # 但在审查中确认了一个**真实缺陷**:变换 A 与变换 E 各自持有私有的名字池
+    # (`used` / `used_names`),互不可见,都会生成 `:nc<6hex>` 形态的名字,
+    # 因此**理论上可能**产出同名定义(已用受控 rng 构造复现,旧代码必红、
+    # 新代码必绿)。该缺陷已在生成侧用共享 `label_pool` 修掉。
+    #
+    # 这里再加一道**产物侧断言**:一旦生成逻辑再被改坏,就地报出文件+方法+
+    # 标签名,而不是把坏 smali 交给 apktool 去报一行天书。
+    for kind, blk in reordered:
+        if kind != 'method':
+            continue
+        dups = _find_duplicate_label_defs(blk)
+        if dups:
+            raise RuntimeError(
+                'anti-diff 内部错误:方法内出现重复标签定义 %s\n'
+                '  文件: %s\n  方法: %s\n'
+                '（应当在生成侧保证唯一,见 _collect_method_labels）'
+                % (', '.join(sorted(dups)), path,
+                   _method_name(blk) or blk[0].strip()))
     if new_text != text:
         with open(path, 'w', encoding='utf-8') as f:
             f.write(new_text)
