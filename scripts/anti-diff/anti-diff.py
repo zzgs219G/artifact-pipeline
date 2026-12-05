@@ -1614,12 +1614,23 @@ def process_file(path, rng, max_per_method, max_cond_flip=3, enable_f=False):
             continue
         dups = _find_duplicate_label_defs(blk)
         if dups:
+            # 详细现场:把重复标签出现的每一行都打出来(诊断用,
+            # 2026-12-05 CI 只报 "重复 :ncb238fb" 却无法在本机复现)
+            ctx = []
+            for i, ln in enumerate(blk, 1):
+                if ln.strip() in dups:
+                    ctx.append('    L%-5d %s' % (i, ln.strip()))
             raise RuntimeError(
                 'anti-diff 内部错误:方法内出现重复标签定义 %s\n'
                 '  文件: %s\n  方法: %s\n'
+                '  块行数: %d\n'
+                '  重复出现位置:\n%s\n'
+                '  ── 方法块全文(诊断)──\n%s\n'
                 '（应当在生成侧保证唯一,见 _collect_method_labels）'
                 % (', '.join(sorted(dups)), path,
-                   _method_name(blk) or blk[0].strip()))
+                   _method_name(blk) or blk[0].strip(), len(blk),
+                   '\n'.join(ctx),
+                   '\n'.join('    %4d| %s' % (i, l) for i, l in enumerate(blk, 1))))
     if new_text != text:
         with open(path, 'w', encoding='utf-8') as f:
             f.write(new_text)
