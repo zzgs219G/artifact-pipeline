@@ -1538,7 +1538,8 @@ def _process_method_block(block_lines, rng, max_per_method, max_cond_flip,
             # 变换 E:条件反折(在标签改名之后做:新标签不在 mapping 里,
             # 原目标标签引用已同步改写;fall-through 判定基于新标签名,一致)
             body = lines[1:-1]
-            new_body, ne = _invert_conditionals(body, rng, max_cond_flip)
+            new_body, ne = _invert_conditionals(body, rng, max_cond_flip,
+                                                label_pool)
             if ne:
                 lines = [lines[0]] + new_body + [lines[-1]]
                 changes += ne

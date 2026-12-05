@@ -774,4 +774,99 @@ assert changed_any, '窄方法应当仍被置换（保护不应误伤正常方�
 print('  报错六十回归 OK (v>255 跳过 D, v<=255 照常置换, 记账可见)')
 PYREGRESS60
 
+# ── 报错六十一回归：变换 A 与变换 E 必须共用方法级标签名字池（2026-12-06）──
+# 实测事故：CI 回编报 `StatusBarAppearanceEffect_androidKt.smali[183,4]
+# There is already a label with that name.`，根因是 `_invert_conditionals`
+# 的调用点**漏传** `taken=label_pool`，E 仍在用私有 `used_names`，
+# 于是 A 把原 `:cond_9` 改名成 `:ncb238fb`、E 又独立生成同名 → 两个定义。
+#
+# 本断言直接钉住「调用点是否传池」：用受控 rng 强制 E 输出 A 已占用的名字，
+# 传池则必不重复，不传池则必重复。测试的是**生产调用路径**
+# （_process_method_block），不是复制实现。
+python3 - <<'PYREGRESS61'
+import sys, random, importlib.util
+sys.path.insert(0, 'scripts/anti-diff')
+spec = importlib.util.spec_from_file_location('ad', 'scripts/anti-diff/anti-diff.py')
+ad = importlib.util.module_from_spec(spec); spec.loader.exec_module(ad)
+
+# 一个含「分支 + 尾部标签」的方法：A 会改名尾部标签，E 会反折分支。
+method = [
+    '.method public static f(I)V',
+    '    .locals 8',
+    '',
+    '    if-eqz p0, :cond_0',
+    '',
+    '    const/4 v0, 0x1',
+    '',
+    '    goto :goto_0',
+    '',
+    '    :cond_0',
+    '    const/4 v0, 0x2',
+    '',
+    '    :goto_0',
+    '    if-nez v0, :cond_1',
+    '',
+    '    return-void',
+    '',
+    '    :cond_1',
+    '    const/4 v1, 0x1',
+    '    return-void',
+    '.end method',
+]
+
+# 先确认生产路径下多方法/多子都干净
+for seed in range(200):
+    out, _ch = ad._process_method_block(list(method), random.Random(seed), 3, 3, True)
+    dups = ad._find_duplicate_label_defs(out)
+    assert not dups, '报错六十一：种子 %d 产出重复标签 %s\n%s' % (
+        seed, dups, '\n'.join(out))
+
+# ── 结构性判据（不依赖概率）：生产路径必须把方法级池传给变换 E ──
+# 用探针替换 _invert_conditionals，直接看调用点传了什么。
+# 只查函数签名/耗时都会漏掉「定义改了、调用点没改」——
+# 这正是 2026-12-06 那次事故的形态（签名加了 taken，调用点漏改）。
+_probe = {'seen': []}
+_orig_invert = ad._invert_conditionals
+def _spy(method_lines, rng, max_per_method, taken=None):
+    _probe['seen'].append(taken)
+    return _orig_invert(method_lines, rng, max_per_method, taken)
+ad._invert_conditionals = _spy
+try:
+    ad._process_method_block(list(method), random.Random(11), 3, 3, True)
+finally:
+    ad._invert_conditionals = _orig_invert
+assert _probe['seen'], '变换 E 从未被调用，夹具失效'
+assert all(t is not None for t in _probe['seen']), (
+    '报错六十一：_process_method_block 调用变换 E 时未传 taken 池 '
+    '（实得 %r）——定义加了参数但调用点漏改，E 会与 A 撞名' % (_probe['seen'],))
+
+# 反向验证：把池改成私有（模拟漏传 taken），必须能撞出来 —— 证明断言有效
+pool = ad._collect_method_labels(method[1:-1])
+a_body, _ = ad._rename_labels(method[1:-1], random.Random(3), pool)
+a_names = sorted({t for ln in a_body for t in ad._LABEL_REF_RE.findall(ln)
+                  if t.startswith(':nc')})
+assert a_names, 'A 未生成任何标签，测试夹具失效'
+
+class FixedRng:
+    """永远吐同一个后缀，模拟「撞名必然发生」。"""
+    def __init__(self, ch): self.c = list(ch); self.i = 0
+    def choice(self, seq):
+        c = self.c[self.i % len(self.c)]; self.i += 1; return c
+    def randint(self, a, b): return b
+    def sample(self, p, k): return list(p)[:k]
+
+target = a_names[0]
+pool2 = ad._collect_method_labels(method[1:-1])
+a2, _ = ad._rename_labels(method[1:-1], random.Random(3), pool2)
+e_private, _ = ad._invert_conditionals(a2, FixedRng(target[3:]), 3, None)
+e_shared, _ = ad._invert_conditionals(a2, FixedRng(target[3:]), 3, pool2)
+
+assert ad._find_duplicate_label_defs(e_private), \
+    '反向验证失效：私有池本应撞名却干净，说明断言测不到问题'
+assert not ad._find_duplicate_label_defs(e_shared), \
+    '共享池仍撞名：%s' % ad._find_duplicate_label_defs(e_shared)
+
+print('  报错六十一回归 OK (A/E 共享方法级标签池;传池不撞、私有池必撞)')
+PYREGRESS61
+
 echo '✅ 冒烟测试全部通过'
