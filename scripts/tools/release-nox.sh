@@ -1,23 +1,41 @@
 #!/usr/bin/env bash
-# release-nox.sh — nox 换版四件套一键化（2026-11-24）
+# release-nox.sh — nox 换版一键化（2026-11-24 建，2026-12-05 补齐提交/tag/推送）
 #
 # 把"换 tools/nox.zip"的手工流程收敛成一条命令。之前每步都要人工记得，
 # 漏任何一步都是静默事故：
 #   漏删 tools/nox/  → 静默用旧解压产物（ensure_nox 幂等靠文件存在判断）
 #   漏同步登记表     → CI toolkit-version 红（或更糟：以前没这个断言时静默漂移）
 #   忘跑消费方回归   → T34/so-lock 的红要等下一轮才发现
+#   漏 push          → 本地是新的、CI 还是旧的，而"以为发完了"
+#   漏打 tag         → 事后无法回答"线上那版对应哪个 zip"
 #
 # 用法：
-#   bash scripts/tools/release-nox.sh <nox仓库路径> [版本号]
+#   bash scripts/tools/release-nox.sh <nox仓库路径> [版本号] [--auto]
+#   bash scripts/tools/release-nox.sh --zip <zip路径> [--auto]
 #
 #   版本号省略时从 ../nox/dist/ 里取最新的 zip。前置条件（本脚本会逐项检查）：
 #     ① nox 仓库工作区干净
 #     ② nox test.sh 全绿（0 失败）
 #     ③ dist/ 里有打包产物（make-zip-lib.sh 已跑过；⚠️ 生产 zip 必须带
 #        混淆——走 -obf tag 或设 AMICE_BUNDLE，见 AI接手文档 §9 的教训）
+#
+#   --auto：跑完 ①–⑥ 后【自动 commit + tag + push】。
+#           不加时只把文件改到位并打印命令 —— push/tag 是对外不可撤销动作，
+#           默认不替你做（AGENTS：安全敏感操作先确认）。
 set -uo pipefail
 
-NOX_REPO="${1:?用法: release-nox.sh <nox仓库路径> [版本号] | release-nox.sh --zip <zip路径>}"
+# --auto 可以从任意位置出现，先摘出来，避免污染位置参数
+AUTO=0
+_args=()
+for _a in "$@"; do
+    case "$_a" in
+        --auto) AUTO=1 ;;
+        *) _args+=("$_a") ;;
+    esac
+done
+set -- ${_args[@]+"${_args[@]}"}
+
+NOX_REPO="${1:?用法: release-nox.sh <nox仓库路径> [版本号] | release-nox.sh --zip <zip路径>  （都可加 --auto）}"
 # --zip 直传模式（2026-11-24 补）：CI 产物在 GitHub release 上，不在本地
 # nox/dist/。此时跳过 ① ②（仓库状态/自测已有 CI 背书），只做
 # ③(混淆检查) ④(换包) ⑤(同步) ⑥(回归)。
@@ -91,19 +109,107 @@ rm -rf "$T"
 [ "$FAILED" -eq 0 ] || { echo "前置检查未过，停止。"; exit 1; }
 
 echo "── ④ 换包（拷 zip + 删旧解压产物）──"
-cp "$ZIP" "$ROOT/tools/nox.zip" || exit 1
+# ⚠️ 源与目标可能是同一文件（--zip tools/nox.zip 的幂等重跑，
+#    或脚本内部第⑦步重跑）。cp 同文件会报 "are the same file" 并失败。
+_zip_abs=$(cd "$(dirname "$ZIP")" && pwd)/$(basename "$ZIP")
+if [ "$_zip_abs" = "$ROOT/tools/nox.zip" ]; then
+    ok "源即目标（$ZIP），跳过拷贝"
+else
+    cp "$ZIP" "$ROOT/tools/nox.zip" || exit 1
+fi
 rm -rf "$ROOT/tools/nox"
-ok "tools/nox.zip 已替换"
+ok "tools/nox.zip 已就位"
 
 echo "── ⑤ 登记表自动同步 ──"
 python3 "$ROOT/scripts/tools/sync-toolkit-version.py" "$ROOT/tools/nox.zip" || exit 1
 
 echo "── ⑥ 消费方回归（T34 + so-lock 全套）──"
 export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$HOME/android-ndk-r29-aarch64/android-ndk-r29}"
-bash "$ROOT/scripts/lib/tests/test-so-lock.sh" 2>&1 | grep -E "T34|=== 结果" | sed 's/^/  /'
+_SL_LOG=$(bash "$ROOT/scripts/lib/tests/test-so-lock.sh" 2>&1)
+_SL_RC=$?
+echo "$_SL_LOG" | grep -E "T34|=== 结果" | sed 's/^/  /'
+# ⚠️⚠️ 判据必须用【退出码】，不能 grep 日志文本。2026-12-05 实测踩过：
+#    没设 ANDROID_NDK_HOME 时 test-so-lock.sh 在 T34 直接
+#    `ANDROID_NDK_HOME: unbound variable` 崩掉 —— 既不打印 "=== 结果 ==="
+#    也没有任何 "失败:" 字样。用 grep 判"有没有失败字样"会把崩溃当成功，
+#    然后把坏包 commit + push 出去（AGENTS §3.3 静默降级红线）。
+#    该脚本契约明确：FAIL>0 时 exit 1，所以退出码是唯一可靠信号。
+if [ "$_SL_RC" -ne 0 ]; then
+    bad "消费方回归未通过（退出码 $_SL_RC）—— 不提交、不打 tag、不推送"
+    echo "$_SL_LOG" | tail -15 | sed 's/^/     /' >&2
+    echo "   → 先修再换版。半成品不能进 main（换版会覆盖 tools/nox.zip 历史）" >&2
+    exit 1
+fi
+# 退出码 0 但没打印结果行 = 脚本中途退出却没报错，同样不可信
+if ! echo "$_SL_LOG" | grep -qE "^=== 结果: [0-9]+ 通过, 0 失败"; then
+    bad "回归脚本没有给出「0 失败」的结论行 —— 拒绝当作通过"
+    echo "$_SL_LOG" | tail -10 | sed 's/^/     /' >&2
+    exit 1
+fi
+ok "消费方回归全绿"
 
 VER=$(unzip -p "$ROOT/tools/nox.zip" nox/VERSION)
+echo "  版本: $VER"
+
+# ── ⑦ commit + tag + push（2026-12-05 从"人工收尾"收进来）────────
+#
+# 为什么必须自动化：漏 push 的症状是"本地看着是新的、CI 用的还是旧的"，
+# 而换版恰恰是最容易"以为发完了"的操作。漏 tag 则事后无法回答
+# "线上那版到底对应哪个 zip"。
+#
+# ⚠️ 用 --auto 显式开启。默认仍然只做到"改完文件、打印命令"，
+#    因为 push 和 tag 是不可撤销的对外动作（AGENTS：安全敏感操作先确认）。
+#    但一旦开启，全程 fail-fast：任何一步失败立刻停，不留半发布状态。
+#    ⚠️ AUTO 已在脚本开头统一摘取（--auto 可出现于任意位置），
+#       这里不要再解析一遍 $@ —— 那时 --auto 已经不在参数里了。
+if [ "$AUTO" -eq 0 ]; then
+    echo
+    echo "✅ 四件套完成（文件已就位，未提交/未推送）。收尾命令："
+    echo "   git -C \"$ROOT\" add tools/nox.zip tools/工具包版本.md"
+    echo "   git -C \"$ROOT\" commit -m 'chore(tools): nox.zip → $VER'"
+    echo "   git -C \"$ROOT\" tag -a \"tools-nox-$VER\" -m \"nox.zip → $VER\""
+    echo "   git -C \"$ROOT\" push && git -C \"$ROOT\" push origin \"tools-nox-$VER\""
+    echo
+    echo "   或者直接重跑并加 --auto 让脚本全部做完："
+    echo "   bash scripts/tools/release-nox.sh --zip <zip> --auto"
+    exit 0
+fi
+
+echo "── ⑦ 提交 + 打 tag + 推送 ──"
+cd "$ROOT" || exit 1
+
+# 幂等：同一个 VER 重跑不该产生第二个 commit / 撞 tag
+TAG="tools-nox-$VER"
+if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null 2>&1; then
+    bad "tag $TAG 已存在 —— 同一版本重发请先提升版本号"
+    echo "   （重打同版本会让'线上哪版对应哪个 zip'彻底失联）" >&2
+    exit 1
+fi
+
+git add tools/nox.zip tools/工具包版本.md || { bad "git add 失败"; exit 1; }
+if git diff --cached --quiet; then
+    ok "工作区无变化（zip 与登记表都已是该版本），跳过 commit"
+else
+    git commit -q -m "chore(tools): nox.zip → $VER" || { bad "commit 失败"; exit 1; }
+    ok "已提交: $(git log --oneline -1)"
+fi
+
+git tag -a "$TAG" -m "nox.zip → $VER（$(git rev-parse --short HEAD)）" \
+    || { bad "打 tag 失败"; exit 1; }
+ok "已打 tag: $TAG"
+
+git push origin HEAD || { bad "push 分支失败（可能需凭据/权限）"; exit 1; }
+ok "已推送 main"
+
+git push origin "$TAG" || {
+    bad "push tag 失败 —— 分支已推上去、tag 还在本地"
+    echo "   → 补推: git -C \"$ROOT\" push origin $TAG" >&2
+    exit 1
+}
+ok "已推送 tag: $TAG"
+
 echo
-echo "✅ 四件套完成。剩下的收尾（人工）："
-echo "   git add tools/nox.zip tools/工具包版本.md && git commit -m 'chore(tools): nox.zip → $VER'"
-echo "   git push && 云端出包真机验证（touch 哨兵 → ncguard_log.md）"
+echo "✅ 换版全流程完成（含提交/tag/推送）。剩下只有真机验证："
+echo "   touch /storage/emulated/0/xixin_debug 后启动 App"
+echo "   → 看 ncguard_log.md 的解锁 rc / 段熵 / VMP 判定"
+echo "   ⚠️ 解锁链变更属 AGENTS §2.1：静态全绿不算验证，真机跑通才算"
