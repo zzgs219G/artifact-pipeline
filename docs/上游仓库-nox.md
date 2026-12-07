@@ -7,7 +7,8 @@
 >
 > ⚠️ 与源码冲突时以源码为准。本文每一条都能用 `ls` / `git ls-files` / `ar t` 复核。
 >
-> 📌 **Amice 已改为自己的 fork**：`zzgs219G/amice` 的 **`v0.1.12-bsal`**（2026-12-07 起，含构建期盐）
+> 📌 **Amice 已改为自己的 fork**：`zzgs219G/amice` 的 **`v0.1.14-dssalt`**
+> （2026-12-07，含两处构建期盐 + 解码链加倍，见下）
 > （不是上游 `fuqiuluo/amice`）。改 amice 或换 bundle 前先读
 > `../nox/scripts/check-obf.sh` 与 `../nox/docs/踩坑记录.md`。
 >
@@ -358,7 +359,7 @@ bash scripts/lib/tests/test-so-lock.sh       # 需 ../nox 源码形态
 | ③ | `.a` 里 5 个 `.o` | **8 个**（`LIB_SRCS` 也是 8 个） | 漏 `xor`/`crypto`/`report`，会误判 selftest 符号来源 |
 | ④ | 自测 V1–V10 / 23 项 | **V1–V15 / 52 项** | 缺 V10–V15 六组，其中 V11/V13 是段架构的核心断言 |
 | ⑤ | 现有 tag 22 个，最新 `v0.9.11-obf` | **41 个**，最新 `v0.9.47-noreport-obf` | 版本认知落后 36 个版本 |
-| ⑥ | amice `v0.1.6-nox4`（6 个补丁） | **`v0.1.12-bsal`** | 换 bundle 会照旧版本号找，找不到 |
+| ⑥ | amice `v0.1.6-nox4`（6 个补丁） | **`v0.1.14-dssalt`** | 换 bundle 会照旧版本号找，找不到 |
 | ⑦ | 打包示例 `make-zip-lib.sh 2026.11.05-final` | 实际用 tag 名，如 `v0.9.47-noreport-obf` | 版本号格式不一致，与 V15 断言冲突 |
 
 **为什么这次校准能发现**：一律用 `git ls-files` / `strings libnox.a` /
@@ -376,6 +377,42 @@ bash scripts/lib/tests/test-so-lock.sh       # 需 ../nox 源码形态
 **以 `./test.sh` 实跑结果为准**（项数随环境变：`.ncxr` 缺失/`.a` 形态都会 skip）；
 以 `tools/nox.zip` 实跑结果为准：当前生产包是**静态库形态**（`strings` 能列出
 8 个 `.o`，包内无 `.c`）。
+
+---
+
+## 8.5 Amice bundle 版本演进（2026-12-07 起的强度加固）
+
+本仓库 workflow 锁的 bundle 版本必须与 nox 侧一致，否则两边编译出的
+VM 编码/还原方式不同（不影响功能，但会导致**同一次出包内两套 VMP 的
+强度不一致**）。
+
+| tag | 内容 | 是否影响功能 |
+|---|---|---|
+| `v0.1.11-pagg` | 参数聚合 | 功能变更 |
+| `v0.1.12-bsal` | `function_key` 加构建期盐 | ❌ 只改编码 |
+| `v0.1.13-pad` | 槽尾填充 0→派生字节（**已回退**） | ❌ |
+| **`v0.1.14-dssalt`** | **`descriptor seed` 加盐 + 解码链 4→8 步** | ❌ 只改编码/还原 |
+
+### 两个环境变量的分工（改构建脚本时必须两个都传）
+
+```bash
+AMICE_VM_BUILD_SALT       # → function_key  → 字节码「怎么编码」
+AMICE_VM_DESCRIPTOR_SALT  # → descriptor seed → 解释器「怎么还原」
+                          #   （token 映射 / descriptor 表加密 / 解码 key 流）
+```
+
+**少传一个是静默降级**：不加盐时行为回到历史版本（产物照样能跑，只是
+强度退回旧水平）。脚本会打印实际用的盐值，换包时看一眼日志就能确认。
+
+### 为什么这两处加盐是关键
+
+- **`function_key` 盐**：破「差分攻击」（对比两个版本产物定位改动）与
+  「离线复现」（本机编译同源码得到一样字节码）
+- **`descriptor seed` 盐**：破「token 反算 / descriptor 表解密 / 解码 key
+  推导」—— 这三步是攻击者还原字节码的必经环节。原来 seed 的输入全可预测
+  （固定常量 + profile 名 + scope 枚举 + 函数名），能被离线算出。
+
+详见 nox 仓库 `docs/VMP覆盖清单.md` §0（含"已评估但决定不做"的三项及理由）。
 
 ---
 
