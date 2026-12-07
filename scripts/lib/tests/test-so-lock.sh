@@ -65,6 +65,25 @@ source "$ROOT/scripts/lib/common.sh"
 source "$ROOT/scripts/lib/host-cc.sh"
 HOST_CC="$(nc_pick_host_cc || command -v clang || command -v gcc || echo clang)"
 GUARD_SRC="$(ensure_nox_src)"   # 回归测试必须源码形态（要解析/编译 .c）
+
+# ── 段名从 layout.h 抽取（2026-12-07 NC_SEC_HEAD 改名为 .xv3n）─────────
+# ⚠️ 不要在断言里硬编码段名。改名的目的就是让它不可预测；断言写死会在
+#    改名后静默失效（实测：T1 报"段缺失"、T16 报"段名异常"、T32 报
+#    "仍有周期性"，三处都在检查正确的东西，只是名字对不上）。
+#    这与 T3 的做法一致（"从 layout.h 抽取，不写死"）。
+_extract_sec() {
+    sed -n "s/^#define $1[[:space:]]*\"\([^\"]*\)\".*/\1/p" \
+        "$GUARD_SRC/nc_guard_layout.h" | head -1
+}
+SEC_HEAD=$(_extract_sec NC_SEC_HEAD)
+SEC_CODE=$(_extract_sec NC_SEC_CODE)
+SEC_CONST=$(_extract_sec NC_SEC_CONST)
+SEC_HEADRO=$(_extract_sec NC_SEC_HEADRO)
+SEC_SLOT=$(_extract_sec NC_SEC_SLOT)
+SEC_STUBSLOT=$(_extract_sec NC_SEC_STUBSLOT)
+for _v in SEC_HEAD SEC_CODE SEC_CONST SEC_HEADRO SEC_SLOT SEC_STUBSLOT; do
+    [ -n "${!_v}" ] || { echo "❌ 无法从 nc_guard_layout.h 抽取 $_v" >&2; exit 1; }
+done
 SRC="$ROOT/scripts/guard/src"
 LOCK="$GUARD_SRC/so-section-lock.py"
 # 需要一个【已签名】APK（锁箱要提证书）。默认取仓库内样本，可用 TEST_APK 覆盖。
@@ -214,7 +233,7 @@ fi
 have_sec() {
     readelf -SW libnc.so 2>/dev/null | awk '{print $2}' | grep -qxF "$1"
 }
-for s in .nck .ncks .ncx .ncxr .ncxh; do
+for s in "$SEC_SLOT" "$SEC_STUBSLOT" "$SEC_CODE" "$SEC_CONST" "$SEC_HEAD"; do
     have_sec "$s" && ok "T1 段 $s 存在" || bad "T1 段 $s 缺失"
 done
 
@@ -477,8 +496,8 @@ _OLD1='.ncg'"uard"; _OLD2='.nck'"ey"
 if readelf -SW libnc.so 2>/dev/null | awk '{print $2}' | grep -qxF "$_OLD1" \
    || readelf -SW libnc.so 2>/dev/null | awk '{print $2}' | grep -qxF "$_OLD2"; then
     bad "T16 自解释段名残留（$_OLD1/$_OLD2 会直接暴露机制）"
-elif have_sec .ncx && have_sec .ncxh; then
-    ok "T16 段名已中性化（.ncx/.ncxr/.ncxh/.ncxhr/.nck/.ncks）"
+elif have_sec "$SEC_CODE" && have_sec "$SEC_HEAD"; then
+    ok "T16 段名已中性化（$SEC_CODE/$SEC_CONST/$SEC_HEAD/$SEC_HEADRO/$SEC_SLOT/$SEC_STUBSLOT）"
 else
     bad "T16 段名异常（既无中性名也无旧名）—— 先跑 readelf -SW libnc.so 手工确认"
 fi
@@ -1329,7 +1348,7 @@ fi
 # 判据：随机数据的自相关期望 = 1/256 ≈ 0.0039。旧实现在 lag=16 恒为 1.0。
 # 阈值 0.02 留了 5 倍余量，既能抓住回退，又不会被随机波动误判。
 if [ -f libnc.so ]; then
-    if python3 - <<'PYT32B'
+    if python3 - "$SEC_HEAD" <<'PYT32B'
 import struct, sys
 d = open('libnc.so', 'rb').read()
 sh = struct.unpack('<Q', d[0x28:0x30])[0]
@@ -1342,7 +1361,7 @@ for i in range(en):
     o = sh + i*es
     no = struct.unpack('<I', d[o:o+4])[0]
     nm = d[so+no: d.index(b'\0', so+no)].decode()
-    if nm == '.ncxh':
+    if nm == sys.argv[1]:
         off = struct.unpack('<Q', d[o+0x18:o+0x20])[0]
         sz = struct.unpack('<Q', d[o+0x20:o+0x28])[0]
         sec = d[off:off+sz]
@@ -1356,7 +1375,7 @@ def ac(data, lag):
     return sum(1 for i in range(n) if data[i] == data[i+lag]) / float(n)
 a16 = ac(sec, 16)
 a8 = ac(sec, 8)
-print('  .ncxh lag=16 自相关 = %.4f（随机基线 0.0039，旧实现 1.0）' % a16)
+print('  %s lag=16 自相关 = %.4f（随机基线 0.0039，旧实现 1.0）' % (sys.argv[1], a16))
 # 旧实现的两个特征：lag=16 恒 1.0；lag=8 也偏高。两者都要查，
 # 防"改成 8 字节周期"这种半吊子回退。
 if a16 > 0.02 or a8 > 0.05:
@@ -1364,9 +1383,9 @@ if a16 > 0.02 or a8 > 0.05:
 sys.exit(0)
 PYT32B
     then
-        ok "T32 .ncxh 在 lag=16/8 均无周期性（周期 XOR 已真正消除）"
+        ok "T32 $SEC_HEAD 在 lag=16/8 均无周期性（周期 XOR 已真正消除）"
     else
-        bad "T32 .ncxh 仍有周期性 —— head 段仍是周期异或，密钥可被自相关恢复"
+        bad "T32 $SEC_HEAD 仍有周期性 —— head 段仍是周期异或，密钥可被自相关恢复"
     fi
 else
     skip "T32 无 libnc.so，跳过周期性检查"

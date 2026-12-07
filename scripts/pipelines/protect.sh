@@ -2468,6 +2468,19 @@ fi
 #   · ncg_* 符号 —— nox 的函数前缀（strip 后没了，故主要看段）
 #   · .ncx 必须仍存在（sigcheck/dex2c 会标进去），但它应是普通段
 if [[ "${TMP_NONOX:-0}" == "1" ]]; then
+  # 段名从 nc_guard_layout.h 抽取，不硬编码（2026-12-07 NC_SEC_HEAD 改名为
+  # .xv3n；硬编码会让下面的检查静默失效 —— 本该报"还有 nox 段"，却因名字
+  # 对不上永远为空，于是 TMP_NONOX 基线混入 nox 体积而无人察觉）。
+  _NOX_NAMES=""
+  for _k in NC_SEC_HEAD NC_SEC_SLOT NC_SEC_STUBSLOT NC_SEC_HEADRO; do
+    _v=$(sed -n "s/^#define ${_k}[[:space:]]*\"\([^\"]*\)\".*/\1/p" \
+         "$GUARD_SRC/nc_guard_layout.h" 2>/dev/null | head -1)
+    [[ -n "$_v" ]] || {
+      echo "❌ 无法从 nc_guard_layout.h 抽取 $_k（TMP_NONOX 检查需要它）" >&2
+      exit 1
+    }
+    _NOX_NAMES="${_NOX_NAMES:+$_NOX_NAMES,}$_v"
+  done
   for so in "$WORK"/project/libs/*/libnc.so; do
     [[ -f "$so" ]] || continue
     _abi=$(basename "$(dirname "$so")")
@@ -2481,7 +2494,7 @@ names = []
 for k in range(en):
     o = sh + k*es; no = int.from_bytes(d[o:o+4],'little')
     names.append(d[so_off+no: d.index(b'\0', so_off+no)].decode('ascii','replace'))
-nox_only = [n for n in names if n in ('.ncxh','.nck','.ncks','.ncxhr')]
+nox_only = [n for n in names if n in '''$_NOX_NAMES'''.split(',')]
 print(','.join(nox_only))
 " 2>/dev/null || echo "读取失败")
     if [[ -n "$_bad" ]]; then
