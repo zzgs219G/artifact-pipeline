@@ -1341,6 +1341,26 @@ if [[ $WANT_VMP -eq 1 ]]; then
   #    不做虚拟化，只留附加混淆。省约 470KB。
   if [[ $WANT_VMP_VM -eq 1 ]]; then
     export AMICE_VM_VIRTUALIZE=true
+    # ── 构建期 VMP 盐（2026-12-07）────────────────────────────────
+    #
+    # amice 的 function_key 原来只吃函数自身内容 + 固定常量
+    # → 同源码每次编译出的 VM 字节码完全相同。这给攻击者两条捷径：
+    #   ① 差分攻击：对比两个只差一行的版本，差异片段即那行的字节码
+    #   ② 离线复现：本机编同一份源码，得到一模一样的字节码
+    # 加每构建随机的盐后，opcode 选择与字节流 key 每次都变。
+    #
+    # ⚠️ 必须在【每次出包】时重新随机，不能固化到脚本里 ——
+    #    固化的盐等于没加（攻击者拿到一次就通吃到永远）。
+    # ⚠️ 与 nox 侧 make-zip-lib.sh 同一个变量名、同一语义：
+    #    nox 编 .a 时用它，这里编 sig_check 等消费方代码时用它。
+    #    两边盐不同是**正确**的（不同的编译单元，各自独立）。
+    if [[ -z "${AMICE_VM_BUILD_SALT:-}" ]]; then
+        AMICE_VM_BUILD_SALT="0x$(od -An -N8 -tx8 /dev/urandom | tr -d ' \n')"
+        log_info "VMP 构建盐（本次随机）: $AMICE_VM_BUILD_SALT"
+    else
+        log_info "VMP 构建盐（外部指定）: $AMICE_VM_BUILD_SALT"
+    fi
+    export AMICE_VM_BUILD_SALT
   else
     export AMICE_VM_VIRTUALIZE=false
     log_warn "VMP 虚拟化已关闭（只做附加混淆）—— 签名校验将失去最强的保护层"
