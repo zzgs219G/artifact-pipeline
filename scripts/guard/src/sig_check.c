@@ -161,6 +161,10 @@ static void siglog_fmt1(const char *prio, const char *fmt, const char *a1)
  * 与上面同表，运行期 lsg_s 解码。标记格式见 make-sig-log.py。 */
 /*LSGS:PATH_CMDLINE2|/proc/self/cmdline*/
 /*LSGS:PATH_MAPS2|/proc/self/maps*/
+/* 2026-12-07：/data/app 与它的 "%s/%s" 拼装，是 apk_locate_scan 里仅剩的
+ * 明文路径。它不是"检测逻辑"泄露，但 strings 一见就知道"这壳在按目录扫
+ * APK"。前缀只解码一次复用（循环里每轮解会白烧 CPU）。 */
+/*LSGS:PATH_DATA_APP|/data/app*/
 
 /* ── 签名块 magic 的密文（2026-11-25 从使用点搬到这里）───────────────
  *
@@ -795,7 +799,13 @@ static int apk_locate_scan(char *out, size_t outlen) {
     /*LSG:PKG_FROM_CMDLINE|【数据】从 cmdline 取到包名*/
     LSGI(LSG_PKG_FROM_CMDLINE, "%s", pkg);
 
-    d1 = opendir("/data/app");
+    /* /data/app 走 LSGS 密文（2026-12-07）。解一次复用：
+     * 循环里每轮解会白烧 CPU，而这里只在找 APK 时跑一次。 */
+    char app_root[24];
+    if (lsg_s(LSGS_PATH_DATA_APP, app_root, sizeof(app_root)) == NULL) {
+        return -1;      /* 解不出 = 配置崩，fail-closed（正常不会发生） */
+    }
+    d1 = opendir(app_root);
     if (!d1) {
         /*LSG:DATA_OPENDIR_ERR|【失败】无法打开 /data/app（Android 11+ SELinux 常见）*/
         LSGE(LSG_DATA_OPENDIR_ERR, "errno=%d", errno);
@@ -804,7 +814,7 @@ static int apk_locate_scan(char *out, size_t outlen) {
     while ((e1 = readdir(d1))) {
         char p1[512];
         if (e1->d_name[0] == '.') continue;
-        snprintf(p1, sizeof(p1), "/data/app/%s", e1->d_name);
+        snprintf(p1, sizeof(p1), "%s/%s", app_root, e1->d_name);
         d2 = opendir(p1);
         if (!d2) continue;
         while ((e2 = readdir(d2))) {
