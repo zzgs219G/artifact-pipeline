@@ -108,6 +108,43 @@ fi
 rm -rf "$T"
 [ "$FAILED" -eq 0 ] || { echo "前置检查未过，停止。"; exit 1; }
 
+echo "── ③b 构建来源可追溯性（2026-12-07 新增）──"
+#
+# 为什么需要：VERSION 只是打包参数，不是 commit。曾出现真实缺口 ——
+# 云端用 main 实时 HEAD 编译、版本号写 v0.9.80，但当时 nox 仓库里
+# 【没有】v0.9.80 这个 tag。事后补 tag 时 main 可能又变了，
+# 于是「这个 zip 到底是哪份代码」无法回答。
+#
+# 本步做两件事，都只警告不阻断（历史包没有 BUILD_INFO，不能因此拒收）：
+#   ① 有 BUILD_INFO 就打印 commit，让换版记录里能留下来源
+#   ② 如果 nox 仓库在本地且能找到对应 tag，核对 tag 指向的 commit
+#      与包内 commit 是否一致
+_binfo=$(unzip -p "$ZIP" nox/BUILD_INFO 2>/dev/null || true)
+if [ -z "$_binfo" ]; then
+    echo "  ⚠️ 包内无 BUILD_INFO（旧版本打包脚本产出）—— 无法核对 commit"
+    echo "     → 从下次云端构建起会有。历史包不必重打。"
+else
+    _bver=$(echo "$_binfo" | sed -n 's/^version: //p')
+    _bsha=$(echo "$_binfo" | sed -n 's/^commit_short: //p')
+    ok "构建来源: 版本 $_bver · commit $_bsha"
+    # ② 若本地有 nox 仓库，核对 tag ↔ commit
+    #    --zip 直传模式下 NOX_REPO 为空，按仓库并列布局推一个默认位置
+    #    （../nox，与 docs/上游仓库-nox.md 描述的开发者布局一致）。
+    _nr="${NOX_REPO:-$ROOT/../nox}"
+    if [ -d "$_nr/.git" ]; then
+        _tagsha=$(git -C "$_nr" rev-parse --short "${_bver}^{commit}" 2>/dev/null || true)
+        if [ -z "$_tagsha" ]; then
+            echo "  ⚠️ nox 仓库里没有 tag「$_bver」—— 这版包没有对应的代码快照"
+            echo "     → 补打: git -C $_nr tag -a $_bver -m '...' $_bsha"
+        elif [ "${_tagsha%% *}" != "${_bsha%% *}" ]; then
+            echo "  ⚠️ tag 与包内 commit 不一致: tag=$_tagsha 包=$_bsha"
+            echo "     → 说明打包后仓库又变了，这个 zip 不是 tag 指向的代码"
+        else
+            ok "tag「$_bver」与该 commit 一致（可追溯 ✓）"
+        fi
+    fi
+fi
+
 echo "── ④ 换包（拷 zip + 删旧解压产物）──"
 # ⚠️ 源与目标可能是同一文件（--zip tools/nox.zip 的幂等重跑，
 #    或脚本内部第⑦步重跑）。cp 同文件会报 "are the same file" 并失败。
