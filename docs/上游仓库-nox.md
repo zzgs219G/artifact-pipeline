@@ -7,7 +7,7 @@
 >
 > ⚠️ 与源码冲突时以源码为准。本文每一条都能用 `ls` / `git ls-files` / `ar t` 复核。
 >
-> 📌 **Amice 已改为自己的 fork**：`zzgs219G/amice` 的 **`v0.1.11-pagg`**
+> 📌 **Amice 已改为自己的 fork**：`zzgs219G/amice` 的 **`v0.1.12-bsal`**（2026-12-07 起，含构建期盐）
 > （不是上游 `fuqiuluo/amice`）。改 amice 或换 bundle 前先读
 > `../nox/scripts/check-obf.sh` 与 `../nox/docs/踩坑记录.md`。
 >
@@ -358,7 +358,7 @@ bash scripts/lib/tests/test-so-lock.sh       # 需 ../nox 源码形态
 | ③ | `.a` 里 5 个 `.o` | **8 个**（`LIB_SRCS` 也是 8 个） | 漏 `xor`/`crypto`/`report`，会误判 selftest 符号来源 |
 | ④ | 自测 V1–V10 / 23 项 | **V1–V15 / 52 项** | 缺 V10–V15 六组，其中 V11/V13 是段架构的核心断言 |
 | ⑤ | 现有 tag 22 个，最新 `v0.9.11-obf` | **41 个**，最新 `v0.9.47-noreport-obf` | 版本认知落后 36 个版本 |
-| ⑥ | amice `v0.1.6-nox4`（6 个补丁） | **`v0.1.11-pagg`** | 换 bundle 会照旧版本号找，找不到 |
+| ⑥ | amice `v0.1.6-nox4`（6 个补丁） | **`v0.1.12-bsal`** | 换 bundle 会照旧版本号找，找不到 |
 | ⑦ | 打包示例 `make-zip-lib.sh 2026.11.05-final` | 实际用 tag 名，如 `v0.9.47-noreport-obf` | 版本号格式不一致，与 V15 断言冲突 |
 
 **为什么这次校准能发现**：一律用 `git ls-files` / `strings libnox.a` /
