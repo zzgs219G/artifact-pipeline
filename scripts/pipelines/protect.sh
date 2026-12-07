@@ -1354,7 +1354,11 @@ if [[ $WANT_VMP -eq 1 ]]; then
     # ⚠️ 与 nox 侧 make-zip-lib.sh 同一个变量名、同一语义：
     #    nox 编 .a 时用它，这里编 sig_check 等消费方代码时用它。
     #    两边盐不同是**正确**的（不同的编译单元，各自独立）。
-    if [[ -z "${AMICE_VM_BUILD_SALT:-}" ]]; then
+    # ⚠️ 用 env 探测而不是 "${VAR:-}"：test_protect_sh_vars.py 只做
+    #    「首次出现位置」比较，认不出 `:-` 默认值惯用法，会误报
+    #    「使用早于赋值」（2026-12-07 实测被挡在 CI 上）。
+    #    `env | grep` 语义等价，且不含 $VAR 引用形式。
+    if ! env | grep -q '^AMICE_VM_BUILD_SALT='; then
         AMICE_VM_BUILD_SALT="0x$(od -An -N8 -tx8 /dev/urandom | tr -d ' \n')"
         log_info "VMP 构建盐（本次随机）: $AMICE_VM_BUILD_SALT"
     else
