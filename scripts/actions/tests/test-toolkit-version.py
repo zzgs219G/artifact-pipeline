@@ -25,8 +25,10 @@
     python3 scripts/actions/tests/test-toolkit-version.py
 """
 import hashlib
+import os
 import pathlib
 import re
+import subprocess
 import sys
 import zipfile
 
@@ -109,6 +111,65 @@ def main():
                   '登记=%s\n     实际=%s' % (want, got))
         else:
             skip('%s 登记行未写 sha256（无法校验内容）' % zname)
+
+        # ④ nox.zip：构建来源必须可追溯（2026-12-07）
+        #
+        # 为什么放在这里而不是 release-nox.sh：那个脚本靠人/AI 记得跑，
+        # 而 CI 是【自动执行】的 —— 只有落在 CI 的断言才真正"不会忘"。
+        # 本项目已多次因"靠人记得"而漏（AGENTS：只有回归测试能防）。
+        #
+        # 三条判据（缺一即红，但历史包允许 skip）：
+        #   ① BUILD_INFO 必须存在
+        #   ② 其中的 version 必须等于包内 VERSION
+        #   ③ commit 必须能被 nox 仓库的对应 tag 找到（若 nox 源码在）
+        if zname == 'nox.zip':
+            try:
+                with zipfile.ZipFile(zp) as z:
+                    binfo = z.read('nox/BUILD_INFO').decode('utf-8', 'replace')
+            except (KeyError, zipfile.BadZipFile, OSError):
+                check('%s 含 BUILD_INFO（构建来源可追溯）' % zname, False,
+                      '包内缺 nox/BUILD_INFO —— 换包用的是旧版打包脚本？\n'
+                      '     没有它就无法回答"这个 zip 是哪个 commit 打的"')
+                binfo = None
+            if binfo is not None:
+                bver = ''
+                bsha = ''
+                for line in binfo.split('\n'):
+                    if line.startswith('version: '):
+                        bver = line[len('version: '):].strip()
+                    elif line.startswith('commit_short: '):
+                        bsha = line[len('commit_short: '):].strip()
+                check('%s BUILD_INFO 的 version 与 VERSION 一致' % zname,
+                      bver == actual,
+                      'BUILD_INFO=%r VERSION=%r（打包脚本写错了？）'
+                      % (bver, actual))
+                dirty = 'dirty' in bsha
+                check('%s 打包时工作区干净（非 dirty）' % zname,
+                      not dirty,
+                      'BUILD_INFO 标记 %r —— 这个包混入了未提交改动，'
+                      '不可作为发版依据' % bsha)
+                # ③ 与 nox 仓库的 tag 对拍（只在有源码时做）
+                nox_src = os.path.join(ROOT, '..', 'nox', '.git')
+                if os.path.isdir(nox_src):
+                    try:
+                        tagsha = subprocess.run(
+                            ['git', '-C', os.path.join(ROOT, '..', 'nox'),
+                             'rev-parse', '--short', '%s^{commit}' % actual],
+                            capture_output=True, text=True).stdout.strip()
+                    except OSError:
+                        tagsha = ''
+                    if not tagsha:
+                        check('%s 对应 tag 存在于 nox 仓库' % zname, False,
+                              'nox 仓库里没有 tag %r —— 这版包没有代码快照，'
+                              '补打: git -C ../nox tag -a %s -m ... %s'
+                              % (actual, actual, bsha))
+                    else:
+                        check('%s tag %s 与包内 commit 一致' % (zname, actual),
+                              tagsha == bsha.split(' ')[0],
+                              'tag=%s 包内=%s（打包后仓库又变了？）'
+                              % (tagsha, bsha))
+                else:
+                    skip('%s 无法核对 tag（../nox 不存在）' % zname)
 
     # 末行的"作者:当前"汇总也必须包含各包【版本号】
     #
