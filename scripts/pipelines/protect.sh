@@ -1365,6 +1365,17 @@ if [[ $WANT_VMP -eq 1 ]]; then
         log_info "VMP 构建盐（外部指定）: $AMICE_VM_BUILD_SALT"
     fi
     export AMICE_VM_BUILD_SALT
+
+    # descriptor 种子盐：与 BUILD_SALT 作用于不同层，两者都要。
+    #   BUILD_SALT      → 字节码怎么编码
+    #   DESCRIPTOR_SALT → 解释器怎么还原（token 映射/表加密/解码 key 流）
+    if ! env | grep -q '^AMICE_VM_DESCRIPTOR_SALT='; then
+        AMICE_VM_DESCRIPTOR_SALT="0x$(od -An -N8 -tx8 /dev/urandom | tr -d ' \n')"
+        log_info "descriptor 种子盐（本次随机）: $AMICE_VM_DESCRIPTOR_SALT"
+    else
+        log_info "descriptor 种子盐（外部指定）: $AMICE_VM_DESCRIPTOR_SALT"
+    fi
+    export AMICE_VM_DESCRIPTOR_SALT
   else
     export AMICE_VM_VIRTUALIZE=false
     log_warn "VMP 虚拟化已关闭（只做附加混淆）—— 签名校验将失去最强的保护层"
