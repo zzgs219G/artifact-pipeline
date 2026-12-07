@@ -159,6 +159,19 @@ def main():
                     except OSError:
                         tagsha = ''
                     if not tagsha:
+                        # CI 里 setup-toolchain 用 fetch-depth:1 检出 nox，
+                        # **不带 tag** —— 于是本项会误红。这里补一次定向 fetch
+                        # （只拉那一个 tag，不整体改 fetch-depth，避免检出变慢）。
+                        nox_dir = os.path.join(ROOT, '..', 'nox')
+                        subprocess.run(
+                            ['git', '-C', nox_dir, 'fetch', '--depth=1',
+                             'origin', 'tag', actual],
+                            capture_output=True, text=True)
+                        tagsha = subprocess.run(
+                            ['git', '-C', nox_dir, 'rev-parse', '--short',
+                             '%s^{commit}' % actual],
+                            capture_output=True, text=True).stdout.strip()
+                    if not tagsha:
                         check('%s 对应 tag 存在于 nox 仓库' % zname, False,
                               'nox 仓库里没有 tag %r —— 这版包没有代码快照，'
                               '补打: git -C ../nox tag -a %s -m ... %s'
