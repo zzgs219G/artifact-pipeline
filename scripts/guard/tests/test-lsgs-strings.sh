@@ -22,6 +22,10 @@ SRC_SIG="$ROOT/scripts/guard/src/sig_check.c"
 SRC_ENV="$ROOT/scripts/guard/src/env_check.c"
 SRC_ENVP="$ROOT/scripts/guard/src/env_probes.c"   # 2026-11-08 探针拆分
 SRC_LOG="$ROOT/scripts/guard/src/nc_log.c"        # 2026-11-25 日志抽取
+SRC_G2="$ROOT/scripts/guard/src/sig_guard2.c"     # 2026-12-07 补：此前漏了它
+# ⚠️ 上面这个清单必须与 protect.sh 的 make-sig-log.py 传参【完全一致】。
+#    2026-12-07 实测：protect.sh 传 5 个（含 sig_guard2.c），这里只传 4 个
+#    → 测试永远是绿的，而 sig_guard2.c 里 5 处 G2LOG 中文一直是明文。
 
 T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
@@ -35,7 +39,7 @@ echo "LSGS 检测特征串密文化 端到端验证(宿主端)"
 echo "══════════════════════════════════════════════════"
 
 # ── ① 生成 sig_log_data.h(与流水线同一命令) ──
-python3 "$GEN" "$SRC_SIG" "$SRC_ENV" "$SRC_ENVP" "$SRC_LOG" "$T/sig_log_data.h" >/dev/null
+python3 "$GEN" "$SRC_SIG" "$SRC_ENV" "$SRC_ENVP" "$SRC_G2" "$SRC_LOG" "$T/sig_log_data.h" >/dev/null
 ok "sig_log_data.h 生成(make-sig-log.py,含 LSGS 标记)"
 
 # ── ② ③ 防常量折叠三要素在位 ──
@@ -59,6 +63,9 @@ cp "$ROOT/scripts/guard/src/nc_log.h" "$T/"
 # 2026-10-20：两者都 include nc_guard_layout.h（so 加密契约唯一真相源），
 # 必须一并拷到 -I 搜索路径，否则编译期 "file not found"。
 cp "$GUARD_SRC/nc_guard_layout.h" "$T/"
+# 2026-12-07 补：⑤ 要编 sig_guard2.c，它 include "sig_guard2.h"。
+# 生产构建时该头由 protect.sh 生成；测试用 fixture 顶上（内容只影响派生值，
+# 不影响"有没有中文明文"这个判据）。
 # sig_check.c 引用 sig_hash.h(构建期由 make-sig-hash.sh 生成;测试用空桩)
 printf '#ifndef _SIG_HASH_H_\n#define _SIG_HASH_H_\n#define SIG_HASH_LEN 32\n#define SIG_SALT_LEN 16\nstatic const unsigned char SIG_SALT[16]={0};\nstatic const unsigned char SIG_HASH_STORED[32]={0};\n#endif\n' > "$T/sig_hash.h"
 
@@ -222,8 +229,8 @@ echo "── 字符串加密强度（本轮升级）──"
 
 # ① key 必须每构建随机（不是固定常量）
 # 判据：连续两次生成的 LSG_KEY 必须不同。
-python3 "$GEN" "$SRC_SIG" "$SRC_ENV" "$SRC_ENVP" "$T/k1.h" >/dev/null 2>&1
-python3 "$GEN" "$SRC_SIG" "$SRC_ENV" "$SRC_ENVP" "$T/k2.h" >/dev/null 2>&1
+python3 "$GEN" "$SRC_SIG" "$SRC_ENV" "$SRC_ENVP" "$SRC_G2" "$T/k1.h" >/dev/null 2>&1
+python3 "$GEN" "$SRC_SIG" "$SRC_ENV" "$SRC_ENVP" "$SRC_G2" "$T/k2.h" >/dev/null 2>&1
 K1=$(grep -o 'LSG_KEY\[LSG_KEY_LEN\] = {[^}]*}' "$T/k1.h" | md5sum | cut -d' ' -f1)
 K2=$(grep -o 'LSG_KEY\[LSG_KEY_LEN\] = {[^}]*}' "$T/k2.h" | md5sum | cut -d' ' -f1)
 if [ "$K1" != "$K2" ]; then
@@ -285,6 +292,61 @@ PYDOM
     ok "④ 域分离生效（相同前缀 'frida-' 的密文不再相同 → 已知明文攻击失效）"
 else
     bad "④ 无域分离 —— 已知明文泄漏的密钥流可套用到其他消息"
+fi
+
+# ── ④b 清单一致性：本测试的 GEN 传参必须与 protect.sh 完全一致 ──────
+#
+# ⚠️ 2026-12-07 实测踩过：protect.sh 传 5 个文件（含 sig_guard2.c），
+#    本测试只传 4 个 → 测试永远绿，而 sig_guard2.c 的 5 处中文一直明文。
+#    这类"测试和构建各用一份清单"的漂移，只能靠对拍钉住。
+echo ""
+echo "── ④b 扫描清单与 protect.sh 一致性 ──"
+_sh_list=$(grep -oE 'scripts/guard/src/[a-z_0-9]+\.c' "$ROOT/scripts/pipelines/protect.sh" \
+           | grep -E '(sig_check|env_check|env_probes|sig_guard2|nc_log)\.c$' | sort -u)
+_test_list=$(printf '%s\n' "$SRC_SIG" "$SRC_ENV" "$SRC_ENVP" "$SRC_G2" "$SRC_LOG" \
+             | sed "s#$ROOT/##" | sort -u)
+if [ "$_sh_list" = "$_test_list" ]; then
+    ok "④b 测试与 protect.sh 的 make-sig-log.py 传参一致（$(echo "$_sh_list"|wc -l) 个文件）"
+else
+    bad "④b 清单漂移 —— 测试与构建扫的不是同一批文件"
+    echo "      protect.sh: $(echo $_sh_list)" >&2
+    echo "      本测试:     $(echo $_test_list)" >&2
+fi
+
+# ── ⑤ 产物级断言：编真实 .o，扫源码里每一个中文字面量 ────────────
+#
+# ⚠️ 为什么需要这一条（2026-12-07 实测教训）：
+#    ①②③④ 全在【源码/生成头】层面验证。只要 sig_guard2.c 不在 GEN 的
+#    传参清单里，它就永远绿 —— 而该文件 5 处 G2LOG 中文一直是明文
+#    （产物 strings 实测命中 3 处）。断言必须落在产物上。
+echo ""
+echo "── ⑤ 产物级：中文字面量零命中 ──"
+_g2_hdr=$(find "$ROOT/scripts/lib/tests/fixtures" "$ROOT/scripts/guard" -name 'sig_guard2.h' 2>/dev/null | head -1)
+if [ -n "$_g2_hdr" ]; then cp "$_g2_hdr" "$T/"; fi
+_g2o="$T/g2probe.o"
+if clang -c -O2 -I"$T" -D__ANDROID__ -DNC_GUARD_SECTIONED \
+        "$SRC_G2" -o "$_g2o" 2>"$T/g2.log"; then
+    cat > "$T/leak.py" <<'PYLEAK'
+import re, sys
+src = open(sys.argv[1], encoding='utf-8').read()
+# 去注释：LSG 标记里的中文是【故意】留的（构建期会加密），不算泄露
+src = re.sub(r'/\*.*?\*/', '', src, flags=re.S)
+src = re.sub(r'//[^\n]*', '', src)
+zh = set(re.findall(r'"([^"]*[\u4e00-\u9fff][^"]*)"', src))
+d = open(sys.argv[2], 'rb').read()
+leaked = sorted(s for s in zh if s.encode('utf-8') in d)
+if leaked:
+    print(' | '.join(x[:40] for x in leaked[:5]))
+    sys.exit(1)
+sys.exit(0)
+PYLEAK
+    if _leak=$(python3 "$T/leak.py" "$SRC_G2" "$_g2o"); then
+        ok "⑤ sig_guard2.o 中文字面量零命中"
+    else
+        bad "⑤ sig_guard2.o 仍有中文明文: $_leak（缺 LSG 标记？）"
+    fi
+else
+    bad "⑤ 无法编译 $SRC_G2（看 $T/g2.log）"
 fi
 
 echo "══════════════════════════════════════════════════"

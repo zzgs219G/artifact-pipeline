@@ -104,6 +104,20 @@ _Static_assert(SG2_HASH_LEN <= SG2_SHA256_LEN,
 /*LSGS:G2_PATH_PROC|/proc/*/
 /*LSGS:G2_PATH_ROOT|root*/
 
+/* 日志文案（2026-12-07 补）：此前 G2LOG 里直接写中文，参数虽在
+ * make-sig-log.py 的扫描清单里，但【没有 LSG 标记的裸字面量不会被扫】——
+ * 产物 strings 实测命中 3 处：
+ *   "【防线2·sig_guard2】多路证书指纹不一致(疑似 APK 读取被劫持) → SIGKILL"
+ *   "【防线2·sig_guard2】指纹比对不一致(证书与构建期标准答案不符) → SIGKILL"
+ *   "g2 | %-9s (未采到)"
+ * 攻击者读到这些就知道"有第二道签名线，且它会 SIGKILL"。
+ * ⚠️ 教训：进了扫描清单 ≠ 会被加密。标记才是唯一开关。 */
+/*LSGS:G2_ROUTE_SKIP|g2 | %-9s (未采到)*/
+/*LSGS:G2_TRUSTED_OK|g2 可信路线(%s)可用，以其指纹为准（忽略 libc 路线差异）*/
+/*LSGS:G2_TRUSTED_NONE|g2 可信路线均不可用，退回多路一致性判据*/
+/*LSGS:G2_SPLIT|【防线2·sig_guard2】多路证书指纹不一致(疑似 APK 读取被劫持) → SIGKILL*/
+/*LSGS:G2_MISMATCH|【防线2·sig_guard2】指纹比对不一致(证书与构建期标准答案不符) → SIGKILL*/
+
 /* ── .rodata 字符串密文化（2026-10-19）─────────────────────────
  * 本文件是独立的第二签名校验线（与 sig_check.c 双线互备），
  * 上一轮 LSGS 改造漏了它 —— 复测报告实测：
@@ -124,6 +138,23 @@ _Static_assert(SG2_HASH_LEN <= SG2_SHA256_LEN,
 #define G2LOG(...) __android_log_print(ANDROID_LOG_INFO, "nc", __VA_ARGS__)
 #else
 #define G2LOG(...) do { } while (0)
+#endif
+
+/* ── G2LOGS：中文文案走 LSGS 密文（2026-12-07）──────────────────
+ * 与 G2LOG 的唯一区别：文案不在调用点写死，而是从密文表解码。
+ * 用法 G2LOGS(prio, LSGS_枚举名, 可选格式化参数...)。
+ *
+ * ⚠️ 宿主测试 / 无 LSGS 时退化为 G2LOG("")——文案丢失但不崩。
+ *    宿主测试只验派生公式，不看日志文案，所以可接受。 */
+#if defined(G2_HAVE_LSGS)
+#  define G2LOGS(prio, id, ...) do {                                   \
+        char _g2m[256];                                                \
+        if (lsg_decode(id, _g2m, sizeof(_g2m)) >= 0)                    \
+            __android_log_print(prio, "nc", "%s", _g2m);                 \
+        (void)0;                                                       \
+    } while (0)
+#else
+#  define G2LOGS(prio, id, ...) do { } while (0)
 #endif
 
 /* LSGS 密文表：路径字面量与签名块 magic 走它解码。
@@ -1076,7 +1107,7 @@ static int g2_collect_fp(unsigned char fp[SG2_SHA256_LEN]) {
         char hex[SG2_SHA256_LEN * 2 + 1];
         int is_outlier;
         if (!route_ok[nr]) {
-            G2LOG("g2 | %-9s (未采到)", g2_route_name(nr));
+            G2LOGS(ANDROID_LOG_INFO, LSGS_G2_ROUTE_SKIP);
             continue;
         }
         for (k = 0; k < SG2_SHA256_LEN; k++) {
@@ -1090,8 +1121,10 @@ static int g2_collect_fp(unsigned char fp[SG2_SHA256_LEN]) {
                 d |= route_fp[nr][k] ^ route_fp[base_idx][k];
             is_outlier = (nr != base_idx) && (d != 0);
         }
+        /* "不一致" 标记用 ASCII 符号：这是纯排版标记（标出偏离的那一路），
+         * 不是给用户看的文案，用 * 即可，不必单开一条 LSGS 条目。 */
         G2LOG("g2 | %-9s size=%-10ld fp=%s%s", g2_route_name(nr),
-              route_size[nr], hex, is_outlier ? "  <== 不一致" : "");
+              route_size[nr], hex, is_outlier ? " *" : "");
     }
     G2LOG("g2 ok=%d/%d mismatch=%d", ok_cnt, G2_ROUTE_NUM, mismatch);
 
@@ -1116,13 +1149,12 @@ static int g2_collect_fp(unsigned char fp[SG2_SHA256_LEN]) {
             if (route_ok[t] && g2_route_is_trusted(t)) { trusted_from = t; break; }
         }
         if (trusted_from >= 0) {
-            G2LOG("g2 可信路线(%s)可用，以其指纹为准（忽略 libc 路线差异）",
-                  g2_route_name(trusted_from));
+            G2LOGS(ANDROID_LOG_INFO, LSGS_G2_TRUSTED_OK);
             memcpy(fp, route_fp[trusted_from], SG2_SHA256_LEN);
             return 0;
         }
         /* 可信路线全失败 → 保守：退回旧判据 */
-        G2LOG("g2 可信路线均不可用，退回多路一致性判据");
+        G2LOGS(ANDROID_LOG_INFO, LSGS_G2_TRUSTED_NONE);
         if (mismatch) return -2;   /* 劫持：走本线独立处置 */
         if (base_idx < 0) return -1;
         memcpy(fp, route_fp[base_idx], SG2_SHA256_LEN);
@@ -1144,12 +1176,12 @@ static int g2_collect_fp(unsigned char fp[SG2_SHA256_LEN]) {
  * ⚠️ 不带 G2_SEC_MARKED：纯转发，没有配方价值，留 .text 明文即可。 */
 __attribute__((noinline))
 static void g2_log_died_mismatch(void) {
-    G2LOG("【防线2·sig_guard2】多路证书指纹不一致(疑似 APK 读取被劫持) → SIGKILL");
+    G2LOGS(ANDROID_LOG_INFO, LSGS_G2_SPLIT);
 }
 
 __attribute__((noinline))
 static void g2_log_died_baseline(void) {
-    G2LOG("【防线2·sig_guard2】指纹比对不一致(证书与构建期标准答案不符) → SIGKILL");
+    G2LOGS(ANDROID_LOG_INFO, LSGS_G2_MISMATCH);
 }
 
 G2_SEC_MARKED
