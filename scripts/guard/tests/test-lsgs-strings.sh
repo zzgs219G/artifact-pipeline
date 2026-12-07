@@ -349,6 +349,42 @@ else
     bad "⑤ 无法编译 $SRC_G2（看 $T/g2.log）"
 fi
 
+# ── ⑤b 源码级：任何 .c 里都不许有「代码中的中文字面量」 ──────────────
+#
+# ⚠️ 这一条补的是 ⑤ 的盲区。⑤ 只编 sig_guard2.c，而实测发现
+#    sig_check.c 里 LSGI(id, "| %-9s (未采到)") 的【第二个参数】是
+#    格式串字面量 —— LSG 只加密第一个参数（枚举→密文），fmt 原样进
+#    .rodata，产物里就是明文的"未采到"。
+#
+#    教训：加 LSG 标记 ≠ 整个调用点都安全。参数里的中文一样会漏。
+#    本断言不看产物，直接扫【所有】源文件的代码区（去注释），
+#    任何中文字面量都报红 —— 成本低、覆盖全。
+_src_zh=""
+for _f in "$SRC_SIG" "$SRC_ENV" "$SRC_ENVP" "$SRC_G2" "$SRC_LOG"; do
+    # 去掉块注释（LSG 标记里的中文是故意的）和行注释，再找中文字面量
+    _hit=$(python3 - "$_f" <<'PYZH'
+import re, sys
+src = open(sys.argv[1], encoding='utf-8').read()
+src = re.sub(r'/\*.*?\*/', '', src, flags=re.S)
+src = re.sub(r'//[^\n]*', '', src)
+# ⚠️ _Static_assert 的第二个参数是【编译期消息】，只在编译失败时出现，
+#    不进产物（编译期就被消耗）。排除它，否则是假红 —— 而假红会让
+#    这条断言被无视（AGENTS：假红比没断言更糟）。
+src = re.sub(r'_Static_assert\s*\([^;]*;', '', src, flags=re.S)
+hits = re.findall(r'"([^"]*[\u4e00-\u9fff][^"]*)"', src)
+for h in hits:
+    print(h[:50])
+PYZH
+)
+    [ -n "$_hit" ] && _src_zh="$_src_zh $(basename "$_f"):$(echo "$_hit"|tr '\n' ',')"
+done
+if [ -z "$_src_zh" ]; then
+    ok "⑤b 五个源文件的代码区零中文字面量（含 LSGI 格式串）"
+else
+    bad "⑤b 源码里有中文字面量（会进 .rodata）:$_src_zh"
+    echo "     → LSG 只加密第一个参数；格式串/其他参数里的中文照样明文" >&2
+fi
+
 echo "══════════════════════════════════════════════════"
 echo "结果: $pass 通过, $fail 失败"
 echo "══════════════════════════════════════════════════"
