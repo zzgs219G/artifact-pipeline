@@ -63,7 +63,7 @@ nox/
 │   └── so-guard/              ★ 设施本体
 │       ├── nc_guard_layout.h  ★★ 加密契约的唯一真相源（零 include / 零逻辑）
 │       ├── nc_guard_internal.h  跨 TU 声明 + ncg_shdr_t
-│       ├── nc_guard_boot.c      运行期自解谜（明文 stub + .ncxh 本体）
+│       ├── nc_guard_boot.c      运行期自解谜（明文 stub + .xv3n 本体）
 │       ├── nc_guard_probe.c     .ncx/.nck 段唯一定义处 + selftest 主体
 │       ├── nc_guard_key.c(+.h)  SHA256 / HMAC / HKDF
 │       ├── nc_guard_paths.c(+.h) /proc 路径密文表
@@ -143,7 +143,7 @@ cd ../nox && ./test.sh /path/to/真机.apk   # 用真实包
 | 组 | 验的是什么 |
 |---|---|
 | V1 | 零外部依赖能编出 so |
-| V2 | `.ncx`/`.ncxh`/`.ncxhr`/`.nck`/`.ncks` 段齐全（`.ncxr` 无常量数据时 skip） |
+| V2 | `.ncx`/`.xv3n`/`.ncxhr`/`.nck`/`.ncks` 段齐全（`.ncxr` 无常量数据时 skip） |
 | V3 | 一级锁箱成功；`.ncx` 熵值确实变成密文 |
 | V4 | `/proc` 等路径明文零命中 |
 | V5 | 二级锁箱成功；改密文中点 → 加密段不可执行（MAC 生效） |
@@ -202,7 +202,7 @@ LIB_SRCS="nc_guard_boot nc_guard_probe nc_guard_key nc_guard_paths \
 **① 链接必须加 `-Wl,--whole-archive`**
 
 `ncg_boot_init` 是 `__attribute__((constructor(50)))`，无任何代码显式引用 →
-静态库默认按需拉取 → 整个 `nc_guard_boot.o` 被丢弃 → `.ncxh`/`.ncxhr`/`.nck`/`.ncks`
+静态库默认按需拉取 → 整个 `nc_guard_boot.o` 被丢弃 → `.xv3n`/`.ncxhr`/`.nck`/`.ncks`
 四段连段一起消失。实测：不加时**加密段 5 个塌成 1 个，连 unlock 都找不到**。
 `--no-whole-archive` 必须紧跟收尾，否则 libc/liblog 也会被全量拉入。
 
@@ -260,10 +260,11 @@ ensure_nox_src()            scripts/lib/common.sh
 |---|---|---|
 | `NC_SEC_CODE` | `.ncx` | 加密代码段（AXR 可执行） |
 | `NC_SEC_CONST` | `.ncxr` | 加密常量表段（AWR 不可执行） |
-| `NC_SEC_HEAD` | `.ncxh` | unlock 本体（二级锁箱对象） |
+| `NC_SEC_HEAD` | **`.xv3n`** | unlock 本体（二级锁箱对象）⚠️ 2026-12-07 由 `.ncxh` 改名 |
 | `NC_SEC_HEADRO` | `.ncxhr` | master 数据段（AWR 32B） |
 | `NC_SEC_SLOT` | `.nck` | 一级密钥槽 |
 | `NC_SEC_STUBSLOT` | `.ncks` | 二级 stub 密钥槽 |
+| `NC_SEC_STR` | `.ncxs` | 敏感字符串段（只放显式标记的串；可缺省） |
 | `NC_SEC_VMP` / `NC_SEC_VMP2` | `.ncr` / `.nct` | 第一/二套 VMP 解释器（代码，明文） |
 | `NC_SEC_VMPBC` / `NC_SEC_VMPBC2` | `.ncq` / `.ncv` | 第一/二套字节码（数据，明文） |
 | `NC_SEC_VMPTBL` / `NC_SEC_VMPTBL2` | `.ncs` / `.ncw` | 第一/二套 descriptor/native 表 |
