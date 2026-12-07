@@ -1853,7 +1853,10 @@ static int sig_collect_fp(unsigned char actual[32]) {
 
             if (!route_ok[nr]) {
                 /*LSG:ROUTE_TBL_SKIP|【数据】该路未采到(失败/不支持)*/
-                LSGI(LSG_ROUTE_TBL_SKIP, "| %-9s (未采到)",
+                /* ⚠️ 格式串只能用 ASCII：LSG 只加密第一个参数（枚举→密文），
+                 * 这里的 fmt 字面量会【原样进 .rodata】。语义由前缀文案
+                 * （LSG_ROUTE_TBL_SKIP 解码出来的那句中文）承担，此处只排版。 */
+                LSGI(LSG_ROUTE_TBL_SKIP, "| %-9s (--)",
                      sig_route_name(nr));
                 continue;
             }
@@ -1872,7 +1875,7 @@ static int sig_collect_fp(unsigned char actual[32]) {
             }
             if (is_outlier) {
                 /*LSG:ROUTE_TBL_ODD|【数据】表中偏离的一路(疑似诱饵)*/
-                LSGI(LSG_ROUTE_TBL_ODD, "| %-9s size=%-10ld fp=%s  <== 不一致",
+                LSGI(LSG_ROUTE_TBL_ODD, "| %-9s size=%-10ld fp=%s  <== *",
                      sig_route_name(nr), route_size[nr], hex);
             } else {
                 /*LSG:ROUTE_TBL_ROW|【数据】表中正常的一路*/
