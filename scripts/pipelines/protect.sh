@@ -2263,12 +2263,15 @@ MKEOF
   log_info "壳 so 编译完成：${_shell_built}/4 ABI"
 
   # ⚠️ 断言：壳里必须真有 dex2c 的符号，否则等于没内联
-  _symbols=$(strings "$ROOT/tools/executable/shell-files/libs/arm64/libxixin.so" 2>/dev/null              | grep -cE '^Java_' || true)
+  _symbols=$(strings "$WORK/shell_so/arm64/libxixin.so" 2>/dev/null | grep -cE '^Java_' || true)
   if [[ "${_symbols:-0}" -eq 0 ]]; then
     log_err "壳 so 里没有 Java_* 符号 —— dex2c 产物没编进去"
     exit 1
   fi
   log_info "壳 so 内联校验：找到 ${_symbols} 个 Java_* 符号"
+
+  # 交给 packer.sh：它会用这份覆盖 dpt 自带的通用壳
+  export D2C_SHELL_SO_DIR="$WORK/shell_so"
 fi
 
 # ── VMP 产物侧断言（2026-11-10）──────────────────────────────────────
