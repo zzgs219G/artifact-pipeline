@@ -2149,15 +2149,17 @@ _size_report "编译后"
 # 为什么必须这么做：壳原本是预编译成品，与任何 App 无关 → 删掉它业务照跑。
 # 现在把「系统必调的生命周期方法」的实现放进壳 → 删壳 = 缺实现 = 崩。
 #
-# 布局（NDK 工程）：
-#   $WORK/shellproj/jni/
-#     ├── Android.mk / Application.mk      ← 本函数写
-#   prove ├── *.cpp                            ← 分流出来的 dex2c 产物
-#     └── (libxixin.a 由 --whole-archive 链入)
+# 布局（CMake 工程）：
+#   $WORK/shellproj/
+#     ├── CMakeLists.txt                     ← 本函数写
+#     ├── jni/*.cpp, *.h                     ← 分流出来的 dex2c 产物
+#     ├── core/*.o                           ← 从 libxixin.a 解出的壳自身成员
+#     └── lib/<lib>.a                        ← 从 libxixin.a 解出的第三方（按需链）
 #
 # ⚠️ 三条硬约束（缺一即废）：
-#   ① --whole-archive 必须有：壳的 JNI_OnLoad / ncg_strkey 没有显式
-#      引用者，按需拉取会整个丢弃 → 壳消失
+#   ① 壳成员必须【.o 直链】，不能 whole-archive：JNI_OnLoad / ncg_strkey
+#      没有显式引用者，走 .a 按需会被整个丢弃；但 whole-archive 又会让
+#      --gc-sections 失效（死代码全进）。.o 直链两头都满足。
 #   ② MODULE 名必须是 xixin（产物名 libxixin.so）—— dpt.jar 与
 #      JniBridge 按这个名字找
 #   ③ 与 libnc.so 用同一套 ABI 列表，否则某个 ABI 缺壳
@@ -2241,13 +2243,9 @@ DREOF
   # ABI 目录映射（dpt 用简名：arm64/arm/x86/x86_64）
   _shell_abi_map="arm64-v8a:arm64 armeabi-v7a:arm x86:x86 x86_64:x86_64"
 
-  # （这里原有一份「通用 Android.mk」，但下面每个 ABI 都会整体重写它，
-  #  那份内容从未被用到，且残留了已被否定的 -fvisibility=hidden → 已删，
-  #  免得后人照着改。Android.mk 只有一个来源：ABI 循环里的生成。）
-
-  # ⚠️ Application.mk 每轮重写（APP_ABI 只留当前那一个）：
-  #    因为不同 ABI 的 libxixin.a 不同，必须逐 ABI 单独编。
-  #    若写成 4 个 ABI 一起编，ndk-build 会用同一个 .a 编 4 次 → 全错。
+  # （原 ndk-build 的 Android.mk / Application.mk 已全部废弃：
+  #  ndk-build 没有「预编译 .o」机制，无法把壳成员 .o 直链。
+  #  现在这一整块走 CMake，见 ABI 循环内生成的 CMakeLists.txt。）
 
   # ── 逐 ABI 链接 .a 后编译 ────────────────────────────────────────
   # 为什么按 ABI 单独跑：不同 ABI 的 .a 不同，必须在各自的编译里指定。
@@ -2261,65 +2259,147 @@ DREOF
       log_err "  期望: $_a"
       exit 1
     fi
-    # 把 .a 拷进工程，用 LOCAL_WHOLE_STATIC_LIBRARIES 链入
-    cp "$_a" "$_shellproj/jni/libxixin_prebuilt.a"
-    # 追加到 Android.mk（每个 ABI 重新生成一份，因为 .a 内容不同）
-    # ⚠️⚠️ heredoc 必须【带引号】（<<'MKEOF'）：CI 实测过不带引号的后果 ——
-    #   shell 会把 $(CLEAR_VARS) / $(call my-dir) / $(BUILD_SHARED_LIBRARY)
-    #   当命令替换执行，报 "CLEAR_VARS: command not found"，
-    #   生成的 Android.mk 是**残缺的**（关键行被吃成空行），
-    #   ndk-build 于是什么都没编却返回 0 → 后面找不到 libxixin.so。
-    #   这段 mk 内容不含任何需要 shell 展开的变量，所以直接关掉展开。
-    #   （同理：未加引号的 heredoc 里行尾 `\` 会拼接下一行。）
-    cat > "$_shellproj/jni/Android.mk" <<'MKEOF'
-LOCAL_PATH := $(call my-dir)
-include $(CLEAR_VARS)
-LOCAL_MODULE := xixin_prebuilt
-# ⚠️ 只写纯文件名：NDK 的 local-source-file-path 会自动
-# 拼上 $(LOCAL_PATH)/（definitions.mk:1258）。写完整路径反而变成
-# jni/jni/xxx.a（CI 实测两轮才对上）。
-LOCAL_SRC_FILES := libxixin_prebuilt.a
-include $(PREBUILT_STATIC_LIBRARY)
+    # ── 拆 .a → 壳成员的 .o 直链 + 第三方的 .a 按需 ────────────────
+    #
+    # ⚠️⚠️ 不要用 LOCAL_WHOLE_STATIC_LIBRARIES（2026-12-09 实测，最大的坑）：
+    #   libxixin.a 是自包含的（24 个壳成员 + 174 个第三方成员）。
+    #   --whole-archive 会把 11 MB 里所有成员的全部 section 标记为保留，
+    #   --gc-sections 随之失效 → 死代码全进 so。
+    #     实测 arm64：whole-archive 1,104,872 B
+    #                 拆开直链      707,900 B  （-36%）
+    #
+    #   体积下限核算（同样用 .a 里的真实 .o）：
+    #     只有壳的 24 个 .o               427,416 B
+    #     + mbedcrypto                    454,464 B
+    #     + minizip                       501,000 B
+    #     + bytehook                      574,040 B
+    #     + Dobby                         680,296 B   ← 壳本体的真实下限
+    #     + dex2c 的 4 个方法             701,472 B
+    #   ⚠️ 不要拿 bundle 里 dpt 自带的通用壳 so（266,944 B）当基准 ——
+    #      那是 v1.6.x 之前的构建，不含 load_peer_lib / dpt_peer_verify_nc
+    #      / seed 运行期注入等新增，比现版本小 400 KB 是正常的。
+    #
+    # 为什么不用 ndk-build：它没有「预编译 .o」的机制
+    #   （LOCAL_SRC_FILES 里放 .o 会报 "Unsupported source file extensions"）。
+    #   所以这一块走 CMake —— 与 dpt 自己的构建方式一致。
+    _core_dir="$_shellproj/core"
+    _lib_dir="$_shellproj/lib"
+    rm -rf "$_core_dir" "$_lib_dir"; mkdir -p "$_core_dir" "$_lib_dir"
 
-include $(CLEAR_VARS)
-LOCAL_MODULE := xixin
-LOCAL_SRC_FILES := $(patsubst $(LOCAL_PATH)/%,%,$(wildcard $(LOCAL_PATH)/*.cpp))
-LOCAL_WHOLE_STATIC_LIBRARIES := xixin_prebuilt
-# ⚠️⚠️ 不要加 -fvisibility=hidden（2026-12-09 本地链接实测）：
-#   dex2c 生成的方法靠 ART 的 JNI 短名绑定，按 Java_<mangled> 去
-#   .dynsym 里 dlsym。而 -fvisibility=hidden 会把它们标成 HIDDEN
-#   → 不进 .dynsym → 运行期 UnsatisfiedLinkError。
-#
-#   同时用 -DD2C_METHOD_SECTION 覆盖 dcc 默认的段属性，显式加
-#   visibility("default")：双保险（即使将来有人加了 hidden 也不影响导出）。
-LOCAL_CPPFLAGS := -std=c++20 -fno-exceptions -fno-rtti -Oz \
-    -DD2C_METHOD_SECTION='extern "C" __attribute__((section(".text.ncc"), visibility("default")))'
-LOCAL_CFLAGS := -Oz
-LOCAL_LDFLAGS += -Wl,--gc-sections
-LOCAL_LDLIBS := -llog -landroid -ldl -lm -lz
-include $(BUILD_SHARED_LIBRARY)
-MKEOF
-    # Application.mk 需要 $_abi 展开，所以这个 heredoc 保持不带引号
-    cat > "$_shellproj/jni/Application.mk" <<MKEOF
-APP_STL := c++_static
-APP_PLATFORM := android-21
-APP_ABI := $_abi
-APP_CPPFLAGS += -fno-exceptions -fno-rtti -fno-unwind-tables
-MKEOF
+    _ar_bin=""
+    for _cand in "${ANDROID_NDK_HOME:-}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar" \
+                 "${ANDROID_NDK_ROOT:-}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"; do
+      [[ -x "$_cand" ]] && { _ar_bin="$_cand"; break; }
+    done
+    [[ -n "$_ar_bin" ]] || _ar_bin="$(command -v llvm-ar || command -v ar || echo ar)"
 
-    # ⚠️ ndk_build 固定用 -C <project>，产物在 <project>/libs/<abi>/
-    #    （它不支持 NDK_APP_OUT，别设那个环境变量白折腾）
-    rm -rf "$_shellproj/libs" "$_shellproj/obj"
-    if ! ndk_build "$_shellproj" > "$WORK/shell-build-$_abi.log" 2>&1; then
+    _members=$( "$_ar_bin" t "$_a" 2>/dev/null ) || {
+      log_err "读不出 $_a 的成员列表（$_abi）"; exit 1; }
+    _n_core=0
+    while IFS= read -r _m; do
+      [[ -z "$_m" ]] && continue
+      case "$_m" in
+        # 第三方成员带 <lib>_a__ 前缀（dpt-shell 打包时加的），按库分组
+        *_a__*) _lib="${_m%%_a__*}"
+                mkdir -p "$_lib_dir/$_lib"
+                "$_ar_bin" p "$_a" "$_m" > "$_lib_dir/$_lib/$_m" 2>/dev/null || true ;;
+        # 壳自己的成员：.o 直接作为链接输入
+        *)      "$_ar_bin" p "$_a" "$_m" > "$_core_dir/$_m" 2>/dev/null \
+                  && _n_core=$((_n_core+1)) ;;
+      esac
+    done <<< "$_members"
+    if [[ $_n_core -eq 0 ]]; then
+      log_err "从 .a 里没解出任何壳成员（$_abi）—— 成员命名规则变了？"
+      exit 1
+    fi
+    # 第三方按库打成 .a（按需链接）
+    _n_lib=0
+    for _d in "$_lib_dir"/*/; do
+      [[ -d "$_d" ]] || continue
+      _ln="$(basename "$_d")"
+      ( cd "$_d" && "$_ar_bin" qs "lib${_ln}.a" ./*.o >/dev/null 2>&1 ) \
+        && mv "$_d/lib${_ln}.a" "$_lib_dir/" && _n_lib=$((_n_lib+1))
+    done
+    log_info "壳 .a 拆分（$_abi）：壳成员 ${_n_core} 个 → .o 直链，第三方 ${_n_lib} 个库 → 按需 .a"
+
+    cat > "$_shellproj/CMakeLists.txt" <<'CMEOF'
+cmake_minimum_required(VERSION 3.19)
+project(xixin CXX C)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# ⚠️ 不覆盖 CMAKE_BUILD_TYPE 的优化：由命令行传 MinSizeRel（-Os）。
+#   不用 Release（它默认 -O3 -DNDEBUG，会把 -Oz 覆盖掉）。
+set(CMAKE_C_FLAGS   "${CMAKE_C_FLAGS} -Oz -fno-unwind-tables -fno-asynchronous-unwind-tables")
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Oz -fno-exceptions -fno-rtti -fno-unwind-tables -fno-asynchronous-unwind-tables")
+# ⚠️ 不加 -fvisibility=hidden：dex2c 的方法靠 ART 的 JNI 短名绑定，
+#   按 Java_<mangled> 去 .dynsym 里 dlsym，HIDDEN 就找不到
+#   → 运行期 UnsatisfiedLinkError。D2C_METHOD_SECTION 已显式
+#   visibility("default")，是双保险。
+
+# 壳自己的成员：.o 直接作为链接输入（不走 whole-archive），
+# 这样 --gc-sections 能回收 .o 内未被引用的函数
+file(GLOB SHELL_CORE_OBJS "${CMAKE_CURRENT_SOURCE_DIR}/core/*.o")
+file(GLOB D2C_SOURCES     "${CMAKE_CURRENT_SOURCE_DIR}/jni/*.cpp")
+file(GLOB THIRD_LIBS      "${CMAKE_CURRENT_SOURCE_DIR}/lib/*.a")
+
+add_library(xixin SHARED ${D2C_SOURCES} ${SHELL_CORE_OBJS})
+set_target_properties(xixin PROPERTIES LINK_DEPENDS "${SHELL_CORE_OBJS}")
+target_include_directories(xixin PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/jni")
+target_compile_definitions(xixin PRIVATE
+    "D2C_METHOD_SECTION=extern \"C\" __attribute__((section(\".text.ncc\"), visibility(\"default\")))")
+# 与 dpt 自己的 LINK_FLAGS 对齐：--exclude-libs,ALL 把静态库符号本地化，
+# 配合 --gc-sections 才是体积下限的成因（不加会多留约 250 KB）
+target_link_options(xixin PRIVATE
+    -static-libstdc++
+    -Wl,--exclude-libs,ALL
+    -Wl,--gc-sections
+    -Wl,-z,max-page-size=16384)
+target_link_libraries(xixin ${THIRD_LIBS} log z android m dl)
+CMEOF
+
+    _cmake_bin=""
+    for _c in "$(command -v cmake || true)" \
+              "$(ls -d "${ANDROID_HOME:-/nonexistent}"/cmake/*/bin/cmake 2>/dev/null | tail -1)" \
+              "$(ls -d "${ANDROID_SDK_ROOT:-/nonexistent}"/cmake/*/bin/cmake 2>/dev/null | tail -1)"; do
+      [[ -n "$_c" && -x "$_c" ]] && { _cmake_bin="$_c"; break; }
+    done
+    if [[ -z "$_cmake_bin" ]]; then
+      log_err "找不到 cmake —— 壳构建需要它（CI 的 runner 自带）"
+      exit 1
+    fi
+    _cmake_build="$_shellproj/build"
+    rm -rf "$_cmake_build"; mkdir -p "$_cmake_build"
+    if ! "$_cmake_bin" -G "Unix Makefiles" \
+          -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+          -DANDROID_ABI="$_abi" -DANDROID_PLATFORM=android-21 \
+          -DCMAKE_BUILD_TYPE=MinSizeRel \
+          -S "$_shellproj" -B "$_cmake_build" > "$WORK/shell-cmake-$_abi.log" 2>&1; then
+      log_err "壳 CMake 配置失败（$_abi），日志尾部:"
+      tail -20 "$WORK/shell-cmake-$_abi.log" >&2
+      exit 1
+    fi
+    if ! make -j"$(nproc)" -C "$_cmake_build" > "$WORK/shell-build-$_abi.log" 2>&1; then
       log_err "壳 so 编译失败（$_abi），日志尾部:"
       tail -20 "$WORK/shell-build-$_abi.log" >&2
       exit 1
     fi
-    _so="$_shellproj/libs/$_abi/libxixin.so"
+    _so="$_cmake_build/libxixin.so"
     if [[ ! -f "$_so" ]]; then
       log_err "壳 so 编译声称成功但找不到 libxixin.so（$_abi）"
       exit 1
     fi
+    # ⚠️ 必须自己 strip（CMake 不像 ndk-build 那样默认剥）：
+    #   不剥是 5.2 MB，剥完 701 KB。dpt 的 bundle 里那个通用壳是剥过的，
+    #   packer 直接拷进 assets，不剥等于白送 4.5 MB。
+    _strip_bin=""
+    for _c in "${ANDROID_NDK_HOME:-}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" \
+              "${ANDROID_NDK_ROOT:-}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"; do
+      [[ -x "$_c" ]] && { _strip_bin="$_c"; break; }
+    done
+    [[ -n "$_strip_bin" ]] || _strip_bin="$(command -v llvm-strip || command -v strip || echo strip)"
+    "$_strip_bin" --strip-unneeded "$_so" 2>/dev/null || \
+      log_warn "strip 失败（$_abi），壳 so 会偏大"
     # ⚠️ 逐 ABI 断言：壳里必须真有 dex2c 的符号，否则等于没内联。
     #   判据用【动态符号表的导出项】而不是 strings：
     #     · strings 只是字节序列，HEADER/注释/常量池里出现 "Java_" 也算，
