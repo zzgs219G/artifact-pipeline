@@ -2177,12 +2177,32 @@ if [[ -n "${D2C_SHELL_CPP_DIR:-}" && -d "${D2C_SHELL_CPP_DIR:-/nonexistent}" ]];
   fi
   log_info "壳工程：${_shell_cpp_n} 个 dex2c cpp"
 
-  # 找 libxixin.a（dpt bundle 里，按 ABI 分目录）
-  _dpt_libs="$ROOT/tools/executable/shell-files/libs"
-  if [[ ! -d "$_dpt_libs" ]]; then
-    log_err "找不到 dpt 的 shell-files/libs —— 换包时 tools/executable/ 没解压？"
+  # ── 找 libxixin.a ─────────────────────────────────────────────────
+  #
+  # ⚠️⚠️ 不要假设 tools/executable/ 已解压（2026-12-09 CI 实测）：
+  #   它是 .gitignore 忽略的解压产物，只有 packer.sh 在【它自己运行时】
+  #   才解压。而壳 so 的编译在 STEP3，早于 packer.sh → 那时目录不存在。
+  #
+  # 直接从 tools/dpt-shell.zip 里取，与解压状态无关。
+  _dpt_zip="$ROOT/tools/dpt-shell.zip"
+  if [[ ! -f "$_dpt_zip" ]]; then
+    log_err "找不到 $_dpt_zip —— 换包时漏了 dpt-shell.zip？"
     exit 1
   fi
+  if ! unzip -l "$_dpt_zip" 2>/dev/null | grep -q 'shell-files/libs/[^/]*/libxixin\.a'; then
+    log_err "dpt bundle 里没有 libxixin.a —— 该版本不支持 .a 形态"
+    log_err "  需要 dpt-shell >= v1.6.3-aform"
+    exit 1
+  fi
+  _shell_a_stage="$WORK/shell_a"
+  rm -rf "$_shell_a_stage"; mkdir -p "$_shell_a_stage"
+  unzip -qo "$_dpt_zip" 'executable/shell-files/libs/*/libxixin.a' -d "$_shell_a_stage"
+  _dpt_libs="$_shell_a_stage/executable/shell-files/libs"
+  if [[ ! -d "$_dpt_libs" ]]; then
+    log_err "从 zip 解出的 libxixin.a 目录不存在：$_dpt_libs"
+    exit 1
+  fi
+  log_info "静态库源: dpt-shell.zip（临时解压，不依赖 tools/executable/）"
 
   # ABI 目录映射（dpt 用简名：arm64/arm/x86/x86_64）
   _shell_abi_map="arm64-v8a:arm64 armeabi-v7a:arm x86:x86 x86_64:x86_64"
@@ -2209,7 +2229,7 @@ MKEOF
   for _pair in $_shell_abi_map; do
     _abi="${_pair%%:*}"
     _short="${_pair##*:}"
-    _a="$ROOT/tools/executable/shell-files/libs/$_short/libxixin.a"
+    _a="$_dpt_libs/$_short/libxixin.a"
     if [[ ! -f "$_a" ]]; then
       log_err "缺少 $_short/libxixin.a —— dpt bundle 版本可能不支持 .a 形态"
       log_err "  期望: $_a"
@@ -2256,7 +2276,9 @@ MKEOF
       exit 1
     fi
     # 覆盖 bundle 里的通用壳 so
-    cp "$_so" "$ROOT/tools/executable/shell-files/libs/$_short/libxixin.so"
+    _final="$WORK/shell_so/$_short"
+    mkdir -p "$_final"
+    cp "$_so" "$_final/libxixin.so"
     log_info "壳 so 已生成（$_abi）: $(stat -c%s "$_so") B"
     _shell_built=$((_shell_built+1))
   done
