@@ -103,6 +103,107 @@ def parse_line(line):
     return m.group(1), m.group(2), m.group(3)
 
 
+def mangle_for_jni(s):
+    """与 dex2c/util.py:MangleForJni 逐字一致（已验证两个真实文件名）。"""
+    out = []
+    for ch in s:
+        if ('A' <= ch <= 'Z') or ('a' <= ch <= 'z') or ('0' <= ch <= '9'):
+            out.append(ch)
+        elif ch == '.' or ch == '/':
+            out.append('_')
+        elif ch == '_':
+            out.append('_1')
+        elif ch == ';':
+            out.append('_2')
+        elif ch == '[':
+            out.append('_3')
+        else:
+            out.append('_0%04x' % ord(ch))
+    return ''.join(out)
+
+
+def jni_symbol(line):
+    """compiled_methods.txt 的一行 → JNI 符号名（不含 'Java_' 前缀以外的修饰）。
+    返回 None 表示解析失败。
+    """
+    m = LINE_RE.match(line.strip())
+    if not m:
+        return None
+    cls, name, proto = m.group(1), m.group(2), m.group(3)
+    sig = proto[1:]
+    sig = sig[:sig.find(')')]
+    return 'Java_' + mangle_for_jni(cls[1:-1]) + '_' + mangle_for_jni(name) + '__' + mangle_for_jni(sig)
+
+
+def filter_dynamic_register(src_text, keep_symbols):
+    """从 DynamicRegister.cpp 里删掉【不在 keep_symbols 里】的方法。
+
+    为什么必须做：dcc 生成的 DynamicRegister.cpp 把【全部】转译方法都
+    extern 声明 + 放进 RegisterNatives 表。分流之后，一部分 cpp 被搬到
+    壳 so，nc 这边就缺实现 → 链接期 undefined symbol。
+
+    做法：
+      · 删掉 `extern "C" ... Java_xxx(...);` 且 Java_xxx 不在 keep 里的行
+      · 删掉 `{ "name", "sig", (void *)Java_xxx }` 且 Java_xxx 不在 keep 里的行
+      · 修正 `RegisterNatives(clazz, arr, N)` 的 N
+      · 若某 class 的方法全被删光，整段（clazz = FindClass ... RegisterNatives）
+        也删掉 —— 否则会对一个没有任何方法的类做空注册（无害但多余）
+
+    返回 (新文本, 删掉的方法数)
+    """
+    lines = src_text.split('\n')
+    out = []
+    removed = 0
+    i = 0
+    while i < len(lines):
+        ln = lines[i]
+        stripped = ln.strip()
+
+        # ① extern 声明行
+        if stripped.startswith('extern "C"') and 'Java_' in stripped:
+            syms = re.findall(r'(Java_[A-Za-z0-9_]+)', stripped)
+            if syms and all(sym not in keep_symbols for sym in syms):
+                removed += 1
+                i += 1
+                continue
+
+        # ② RegisterNatives 表项
+        if stripped.startswith('{') and '(void *)Java_' in stripped:
+            syms = re.findall(r'\(void \*\)(Java_[A-Za-z0-9_]+)', stripped)
+            if syms and all(sym not in keep_symbols for sym in syms):
+                removed += 1
+                i += 1
+                # 若这是表里最后一项，前一行的逗号要去掉
+                if out and out[-1].rstrip().endswith(','):
+                    out[-1] = out[-1].rstrip()[:-1]
+                continue
+            # 保留下来的项：若后面紧跟的表项被删了，本项末尾若没逗号要补
+        out.append(ln)
+        i += 1
+
+    text = '\n'.join(out)
+
+    # ③ 修正 RegisterNatives 的个数
+    def fix_count(m):
+        return m.group(1) + str(int(m.group(2)))
+    # 先按「数组名 → 实际项数」重算，更可靠
+    for arr_name in re.findall(r'env->RegisterNatives\([^,]+,\s*(\w+),\s*\d+\)', text):
+        # 数该数组的项数
+        block = re.search(r'const JNINativeMethod ' + arr_name + r'\[\] = \{(.*?)\};',
+                          text, re.S)
+        if block:
+            n = len(re.findall(r'\{\s*"', block.group(1)))
+            text = re.sub(r'(env->RegisterNatives\([^,]+,\s*' + arr_name + r',\s*)\d+(\))',
+                          lambda mm: mm.group(1) + str(n) + mm.group(2), text)
+            # 空表 → 整段注册语句删掉（RegisterNatives 传 0 个也是合法的，但没必要）
+            if n == 0:
+                text = re.sub(r'\s*clazz = env->FindClass\("[^"]+"\);\s*'
+                              r'if \(clazz == nullptr\)\s*return[^;]+;\s*'
+                              r'const JNINativeMethod ' + arr_name + r'\[\] = \{\s*\};\s*'
+                              r'env->RegisterNatives\([^;]+;', '', text)
+    return text, removed
+
+
 def main():
     ap = argparse.ArgumentParser(add_help=True)
     ap.add_argument("methods_txt")

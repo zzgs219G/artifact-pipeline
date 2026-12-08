@@ -850,6 +850,97 @@ PY
         fi
       done < "$_shell_list"
       log_info "dex2c 产物分流：${_moved} 个 cpp → 壳，其余留在 libnc.so"
+
+      # ── 同步拆分 DynamicRegister.cpp（关键，否则链接失败）──────────
+      #
+      # dcc 生成的 DynamicRegister.cpp 把【全部】转译方法 extern 声明
+      # 并放进 RegisterNatives 表。分流后一部分 cpp 搬去壳 → nc 缺实现
+      # → 链接期 undefined symbol（CI 实测就是这三个）。
+      #
+      # 所以要生成两份：
+      #   · nc 版：只保留留在 nc 的方法
+      #   · 壳版：只保留进壳的方法
+      _dr="$WORK/project/jni/nc/DynamicRegister.cpp"
+      if [[ -f "$_dr" ]]; then
+        python3 - "$_dr" "$_shell_list" "$_nc_list" "$_shell_cpp_dir" <<'PY'
+import sys, os
+sys.path.insert(0, os.path.join(os.environ.get("NOX_REPO", ""), "scripts/repack"))
+dr_path, shell_list, nc_list, shell_dir = sys.argv[1:5]
+
+# 直接内联最小实现，不 import（保持 protect.sh 自包含）
+import re
+LINE_RE = re.compile(r"^(L[^;]+;)([^(]+)(\(.*\)\S+)$")
+def mangle(s):
+    out=[]
+    for ch in s:
+        if ('A'<=ch<='Z') or ('a'<=ch<='z') or ('0'<=ch<='9'): out.append(ch)
+        elif ch=='.' or ch=='/': out.append('_')
+        elif ch=='_': out.append('_1')
+        elif ch==';': out.append('_2')
+        elif ch=='[': out.append('_3')
+        else: out.append('_0%04x'%ord(ch))
+    return ''.join(out)
+def sym(line):
+    m = LINE_RE.match(line.strip())
+    if not m: return None
+    cls,name,proto = m.group(1),m.group(2),m.group(3)
+    sig = proto[1:proto.find(')')]
+    return 'Java_'+mangle(cls[1:-1])+'_'+mangle(name)+'__'+mangle(sig)
+
+def read_syms(path):
+    with open(path, encoding='utf-8') as f:
+        return {x for x in (sym(ln) for ln in f if ln.strip()) if x}
+
+keep_nc = read_syms(nc_list)
+keep_shell = read_syms(shell_list)
+
+src = open(dr_path, encoding='utf-8').read()
+
+def filter_dr(text, keep):
+    lines = text.split('\n')
+    out = []
+    i = 0
+    while i < len(lines):
+        ln = lines[i]; st = ln.strip()
+        if st.startswith('extern "C"') and 'Java_' in st:
+            syms = re.findall(r'(Java_[A-Za-z0-9_]+)', st)
+            if syms and all(x not in keep for x in syms):
+                i += 1; continue
+        if st.startswith('{') and '(void *)Java_' in st:
+            syms = re.findall(r'\(void \*\)(Java_[A-Za-z0-9_]+)', st)
+            if syms and all(x not in keep for x in syms):
+                if out and out[-1].rstrip().endswith(','):
+                    out[-1] = out[-1].rstrip()[:-1]
+                i += 1; continue
+        out.append(ln); i += 1
+    text = '\n'.join(out)
+    # 修正每个数组的项数与 RegisterNatives 的 N
+    for arr in set(re.findall(r'const JNINativeMethod (\w+)\[\]', text)):
+        block = re.search(r'const JNINativeMethod ' + arr + r'\[\] = \{(.*?)\};', text, re.S)
+        if not block: continue
+        n = len(re.findall(r'\{\s*"', block.group(1)))
+        text = re.sub(r'(env->RegisterNatives\([^,]+,\s*' + arr + r',\s*)\d+(\))',
+                      lambda mm: mm.group(1) + str(n) + mm.group(2), text)
+        if n == 0:
+            # 该类没有方法了 → 整段删掉
+            text = re.sub(r'clazz = env->FindClass\("[^"]+"\);\s*'
+                          r'if \(clazz == nullptr\)\s*return [^;]+;\s*'
+                          r'const JNINativeMethod ' + arr + r'\[\] = \{\s*\};\s*'
+                          r'env->RegisterNatives\([^;]+;\s*', '', text)
+    return text
+
+# ⚠️ 只重写 nc 那份。壳【不需要】DynamicRegister.cpp：
+#   壳的 JNI_OnLoad 在 libxixin.a 里，它不调 dynamic_register_compile_methods
+#   （已核实，grep 无引用）。壳里那 3 个 native 方法靠 ART 的 JNI 短名绑定
+#   在 .dynsym 里 dlsym 找到 —— 不需要显式注册表。
+open(dr_path, 'w', encoding='utf-8').write(filter_dr(src, keep_nc))
+print("    DynamicRegister.cpp 已按 nc 侧清单过滤")
+PY
+      else
+        log_err "找不到 DynamicRegister.cpp —— 动态注册模式下必需"
+        exit 1
+      fi
+
       export D2C_SHELL_CPP_DIR="$_shell_cpp_dir"
       export D2C_SHELL_LIST="$_shell_list"
       if [[ $_moved -eq 0 ]]; then
