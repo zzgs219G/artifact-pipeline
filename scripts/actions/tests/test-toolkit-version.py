@@ -30,6 +30,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import io
 import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
@@ -42,10 +43,53 @@ MANIFEST = TOOLS / '工具包版本.md'
 ZIPS = {
     'nox.zip': 'nox/VERSION',
     'dex2c.zip': 'Dex2C/VERSION',
-    'dpt-shell.zip': 'executable/shell-files/build-key',
+    # ⚠️ 2026-12-08 修：原来这里写的是 'executable/shell-files/build-key'，
+    #    那是【每次构建随机生成】的 16 位 hex（build.gradle 用 SecureRandom），
+    #    不是版本号。后果：
+    #      · 每次换 dpt 包 build-key 必然变 → 断言必然红 → 挡住构建
+    #      · 而它想验的「登记版本 vs 包内版本」根本没验到（比的是随机值）
+    #    改用 dpt.jar 的 MANIFEST 里的 Implementation-Version（= appVersionName），
+    #    那才是真正的版本标识。读取方式：jar 里 META-INF/MANIFEST.MF 的续行。
+    'dpt-shell.zip': 'executable/dpt.jar!MANIFEST:Implementation-Version',
 }
 
 pass_n = fail_n = skip_n = 0
+
+
+def _read_jar_manifest_version(zouter, spec):
+    """从 zip 里的 jar 读 MANIFEST.MF 的某个属性。
+
+    spec 形如 'executable/dpt.jar!MANIFEST:Implementation-Version'。
+    为什么需要：dpt 没有 VERSION 文件，版本号只在 jar 的 MANIFEST 里。
+
+    ⚠️ MANIFEST 的续行规则：以单个空格开头的是上一行的延续
+    （72 字节换行），不处理会把长值截断 —— 版本号很短，但别留这个坑。
+    """
+    jar_path, key = spec.split('!MANIFEST:')
+    try:
+        raw = zouter.read(jar_path)
+    except KeyError:
+        return None
+    with zipfile.ZipFile(io.BytesIO(raw)) as zj:
+        try:
+            text = zj.read('META-INF/MANIFEST.MF').decode('utf-8', 'replace')
+        except KeyError:
+            return None
+    # 合并续行
+    lines, buf = [], ''
+    for line in text.splitlines():
+        if line.startswith(' ') and buf:
+            buf += line[1:]
+        else:
+            if buf:
+                lines.append(buf)
+            buf = line
+    if buf:
+        lines.append(buf)
+    for line in lines:
+        if line.startswith(key + ':'):
+            return line.split(':', 1)[1].strip()
+    return None
 
 
 def check(name, ok, detail=''):
@@ -79,10 +123,17 @@ def main():
             skip('%s 不存在（该模块未启用）' % zname)
             continue
 
-        # ① 读包内 VERSION
+        # ① 读包内版本
         try:
             with zipfile.ZipFile(zp) as z:
-                actual = z.read(vpath).decode('utf-8', 'replace').strip()
+                if '!MANIFEST:' in vpath:
+                    actual = _read_jar_manifest_version(z, vpath)
+                    if actual is None:
+                        skip('%s 的 MANIFEST 里没有 %s'
+                             % (zname, vpath.split('!MANIFEST:')[1]))
+                        continue
+                else:
+                    actual = z.read(vpath).decode('utf-8', 'replace').strip()
         except (KeyError, zipfile.BadZipFile, OSError) as e:
             skip('%s 无 %s（%s）' % (zname, vpath, type(e).__name__))
             continue
