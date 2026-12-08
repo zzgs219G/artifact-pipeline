@@ -2241,17 +2241,9 @@ DREOF
   # ABI 目录映射（dpt 用简名：arm64/arm/x86/x86_64）
   _shell_abi_map="arm64-v8a:arm64 armeabi-v7a:arm x86:x86 x86_64:x86_64"
 
-  cat > "$_shellproj/jni/Android.mk" <<'MKEOF'
-LOCAL_PATH := $(call my-dir)
-include $(CLEAR_VARS)
-LOCAL_MODULE := xixin
-LOCAL_SRC_FILES := $(patsubst $(LOCAL_PATH)/%,%,$(wildcard $(LOCAL_PATH)/*.cpp))
-LOCAL_CPPFLAGS := -std=c++20 -fno-exceptions -fno-rtti -fvisibility=hidden -Oz
-LOCAL_CFLAGS := -fvisibility=hidden -Oz
-LOCAL_LDFLAGS += -Wl,--gc-sections
-LOCAL_LDLIBS := -llog -landroid -ldl -lm -lz
-include $(BUILD_SHARED_LIBRARY)
-MKEOF
+  # （这里原有一份「通用 Android.mk」，但下面每个 ABI 都会整体重写它，
+  #  那份内容从未被用到，且残留了已被否定的 -fvisibility=hidden → 已删，
+  #  免得后人照着改。Android.mk 只有一个来源：ABI 循环里的生成。）
 
   # ⚠️ Application.mk 每轮重写（APP_ABI 只留当前那一个）：
   #    因为不同 ABI 的 libxixin.a 不同，必须逐 ABI 单独编。
@@ -2272,20 +2264,26 @@ MKEOF
     # 把 .a 拷进工程，用 LOCAL_WHOLE_STATIC_LIBRARIES 链入
     cp "$_a" "$_shellproj/jni/libxixin_prebuilt.a"
     # 追加到 Android.mk（每个 ABI 重新生成一份，因为 .a 内容不同）
-    cat > "$_shellproj/jni/Android.mk" <<MKEOF
-LOCAL_PATH := \$(call my-dir)
+    # ⚠️⚠️ heredoc 必须【带引号】（<<'MKEOF'）：CI 实测过不带引号的后果 ——
+    #   shell 会把 $(CLEAR_VARS) / $(call my-dir) / $(BUILD_SHARED_LIBRARY)
+    #   当命令替换执行，报 "CLEAR_VARS: command not found"，
+    #   生成的 Android.mk 是**残缺的**（关键行被吃成空行），
+    #   ndk-build 于是什么都没编却返回 0 → 后面找不到 libxixin.so。
+    #   这段 mk 内容不含任何需要 shell 展开的变量，所以直接关掉展开。
+    #   （同理：未加引号的 heredoc 里行尾 `\` 会拼接下一行。）
+    cat > "$_shellproj/jni/Android.mk" <<'MKEOF'
+LOCAL_PATH := $(call my-dir)
 include $(CLEAR_VARS)
 LOCAL_MODULE := xixin_prebuilt
 # ⚠️ 只写纯文件名：NDK 的 local-source-file-path 会自动
 # 拼上 $(LOCAL_PATH)/（definitions.mk:1258）。写完整路径反而变成
-# jni/jni/xxx.a（CI 实测两轮才对上）。前提是 LOCAL_PATH 已正确，
-# 而它依赖 heredoc 的转义 —— 见上面 $(call my-dir) 的注释。
+# jni/jni/xxx.a（CI 实测两轮才对上）。
 LOCAL_SRC_FILES := libxixin_prebuilt.a
-include \$(PREBUILT_STATIC_LIBRARY)
+include $(PREBUILT_STATIC_LIBRARY)
 
 include $(CLEAR_VARS)
 LOCAL_MODULE := xixin
-LOCAL_SRC_FILES := \$(patsubst \$(LOCAL_PATH)/%,%,\$(wildcard \$(LOCAL_PATH)/*.cpp))
+LOCAL_SRC_FILES := $(patsubst $(LOCAL_PATH)/%,%,$(wildcard $(LOCAL_PATH)/*.cpp))
 LOCAL_WHOLE_STATIC_LIBRARIES := xixin_prebuilt
 # ⚠️⚠️ 不要加 -fvisibility=hidden（2026-12-09 本地链接实测）：
 #   dex2c 生成的方法靠 ART 的 JNI 短名绑定，按 Java_<mangled> 去
@@ -2299,8 +2297,9 @@ LOCAL_CPPFLAGS := -std=c++20 -fno-exceptions -fno-rtti -Oz \
 LOCAL_CFLAGS := -Oz
 LOCAL_LDFLAGS += -Wl,--gc-sections
 LOCAL_LDLIBS := -llog -landroid -ldl -lm -lz
-include \$(BUILD_SHARED_LIBRARY)
+include $(BUILD_SHARED_LIBRARY)
 MKEOF
+    # Application.mk 需要 $_abi 展开，所以这个 heredoc 保持不带引号
     cat > "$_shellproj/jni/Application.mk" <<MKEOF
 APP_STL := c++_static
 APP_PLATFORM := android-21
@@ -2321,6 +2320,20 @@ MKEOF
       log_err "壳 so 编译声称成功但找不到 libxixin.so（$_abi）"
       exit 1
     fi
+    # ⚠️ 逐 ABI 断言：壳里必须真有 dex2c 的符号，否则等于没内联。
+    #   判据用【动态符号表的导出项】而不是 strings：
+    #     · strings 只是字节序列，HEADER/注释/常量池里出现 "Java_" 也算，
+    #       会出现"符号没导出但断言通过"的假绿；
+    #     · 运行期 ART 是按 .dynsym 的 Java_<mangled> 做 dlsym，
+    #       所以只有 DEFAULT 可见性的导出项才作数。
+    _java_n=$(readelf -sW "$_so" 2>/dev/null \
+      | awk '$4=="FUNC" && $5=="GLOBAL" && $6=="DEFAULT" && $8 ~ /^Java_/ {n++} END{print n+0}')
+    if [[ "${_java_n:-0}" -eq 0 ]]; then
+      log_err "壳 so 的 .dynsym 里没有 Java_* 导出（$_abi）—— dex2c 产物没编进去，"
+      log_err "  或方法被编成 HIDDEN（检查 LOCAL_CPPFLAGS 有没有 -fvisibility=hidden）"
+      exit 1
+    fi
+    log_info "壳 so 内联校验（$_abi）：${_java_n} 个 Java_* 导出符号"
     # 覆盖 bundle 里的通用壳 so
     _final="$WORK/shell_so/$_short"
     mkdir -p "$_final"
@@ -2328,15 +2341,11 @@ MKEOF
     log_info "壳 so 已生成（$_abi）: $(stat -c%s "$_so") B"
     _shell_built=$((_shell_built+1))
   done
-  log_info "壳 so 编译完成：${_shell_built}/4 ABI"
-
-  # ⚠️ 断言：壳里必须真有 dex2c 的符号，否则等于没内联
-  _symbols=$(strings "$WORK/shell_so/arm64/libxixin.so" 2>/dev/null | grep -cE '^Java_' || true)
-  if [[ "${_symbols:-0}" -eq 0 ]]; then
-    log_err "壳 so 里没有 Java_* 符号 —— dex2c 产物没编进去"
+  if [[ $_shell_built -ne 4 ]]; then
+    log_err "壳 so 只编出 ${_shell_built}/4 个 ABI —— packer 要求 4/4 覆盖，否则宁可失败"
     exit 1
   fi
-  log_info "壳 so 内联校验：找到 ${_symbols} 个 Java_* 符号"
+  log_info "壳 so 编译完成：${_shell_built}/4 ABI"
 
   # 交给 packer.sh：它会用这份覆盖 dpt 自带的通用壳
   export D2C_SHELL_SO_DIR="$WORK/shell_so"
