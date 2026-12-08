@@ -2242,7 +2242,10 @@ MKEOF
 LOCAL_PATH := $(call my-dir)
 include $(CLEAR_VARS)
 LOCAL_MODULE := xixin_prebuilt
-LOCAL_SRC_FILES := libxixin_prebuilt.a
+# ⚠️ 必须是 $(LOCAL_PATH)/xxx.a 这种完整形式 —— NDK 的
+# prebuilt-library.mk 拿 LOCAL_SRC_FILES 直接拼路径，
+# 写相对名会报 "points to a missing file ... /libxixin_prebuilt.a"
+LOCAL_SRC_FILES := \$(LOCAL_PATH)/libxixin_prebuilt.a
 include \$(PREBUILT_STATIC_LIBRARY)
 
 include $(CLEAR_VARS)
