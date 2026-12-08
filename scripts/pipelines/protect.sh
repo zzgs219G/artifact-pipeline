@@ -2239,7 +2239,7 @@ MKEOF
     cp "$_a" "$_shellproj/jni/libxixin_prebuilt.a"
     # 追加到 Android.mk（每个 ABI 重新生成一份，因为 .a 内容不同）
     cat > "$_shellproj/jni/Android.mk" <<MKEOF
-LOCAL_PATH := $(call my-dir)
+LOCAL_PATH := \$(call my-dir)
 include $(CLEAR_VARS)
 LOCAL_MODULE := xixin_prebuilt
 # ⚠️ 必须是 $(LOCAL_PATH)/xxx.a 这种完整形式 —— NDK 的
