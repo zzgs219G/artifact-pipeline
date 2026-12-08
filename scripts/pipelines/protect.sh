@@ -2242,10 +2242,11 @@ MKEOF
 LOCAL_PATH := \$(call my-dir)
 include $(CLEAR_VARS)
 LOCAL_MODULE := xixin_prebuilt
-# ⚠️ 必须是 $(LOCAL_PATH)/xxx.a 这种完整形式 —— NDK 的
-# prebuilt-library.mk 拿 LOCAL_SRC_FILES 直接拼路径，
-# 写相对名会报 "points to a missing file ... /libxixin_prebuilt.a"
-LOCAL_SRC_FILES := \$(LOCAL_PATH)/libxixin_prebuilt.a
+# ⚠️ 只写纯文件名：NDK 的 local-source-file-path 会自动
+# 拼上 $(LOCAL_PATH)/（definitions.mk:1258）。写完整路径反而变成
+# jni/jni/xxx.a（CI 实测两轮才对上）。前提是 LOCAL_PATH 已正确，
+# 而它依赖 heredoc 的转义 —— 见上面 $(call my-dir) 的注释。
+LOCAL_SRC_FILES := libxixin_prebuilt.a
 include \$(PREBUILT_STATIC_LIBRARY)
 
 include $(CLEAR_VARS)
