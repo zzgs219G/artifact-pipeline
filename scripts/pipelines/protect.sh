@@ -2170,6 +2170,40 @@ if [[ -n "${D2C_SHELL_CPP_DIR:-}" && -d "${D2C_SHELL_CPP_DIR:-/nonexistent}" ]];
   # 拷分流出来的 cpp + dcc 的头文件（它们依赖 Dex2C.h / obfuscate.h 等）
   cp "$D2C_SHELL_CPP_DIR"/*.cpp "$_shellproj/jni/" 2>/dev/null || true
   cp "$WORK/project/jni/nc/"*.h "$_shellproj/jni/" 2>/dev/null || true
+
+  # ⚠️⚠️ Dex2C.cpp 必须一并拷进来（业务 cpp 依赖它的辅助函数
+  #   d2c_is_instance_of / cache_* / D2C_RESOLVE_* 等），但它自带一个
+  #   `JNIEXPORT jint JNI_OnLoad(...)`，与壳的 libxixin.a 里那个**重名**
+  #   → 链接期 duplicate symbol（CI 实测）。
+  #
+  # 修法：拷过来之后把它改名。壳的 JNI_OnLoad 才是唯一入口，它负责
+  # 加载 libnc 等；dex2c 那个原本只做 RegisterNatives，而壳工程里
+  # 用【JNI 短名绑定】（ART 首次调用 native 方法时按 Java_<mangled>
+  # 去 .dynsym 里找），不需要显式注册表。
+  #
+  # 用 sed 改名而不是删函数：保留文件其余内容（辅助函数要留着）。
+  if [[ -f "$WORK/project/jni/nc/Dex2C.cpp" ]]; then
+    # 改成 static + 改名：既避免重名，也不让它作为导出符号污染 .dynsym
+    # （JNIEXPORT = visibility("default")，留着会在 so 里多一个无用的
+    #   JNI_OnLoad_unused_in_shell 导出项，等于给逆向者一个提示）
+    sed 's/JNIEXPORT jint JNI_OnLoad(/static jint JNI_OnLoad_unused_in_shell(/' \
+      "$WORK/project/jni/nc/Dex2C.cpp" > "$_shellproj/jni/Dex2C.cpp"
+    # ⚠️ 壳工程还需要一个 DynamicRegister 的空实现：
+    #   Dex2C.cpp 会调 dynamic_register_compile_methods()，而壳工程里
+    #   没有 DynamicRegister.cpp（它引用的是【移去壳】的那些方法，
+    #   留在 nc 那份已被过滤）。壳里靠 JNI 短名绑定，不需要注册表。
+    cat > "$_shellproj/jni/DynamicRegister_empty.cpp" <<'DREOF'
+#include "DynamicRegister.h"
+// 壳工程专用：dex2c 的 JNI_OnLoad 被 statis 化改名后不会调到这里，
+// 但 Dex2C.cpp 仍保留了对本函数的引用 —— 给个空实现满足链接。
+// 壳里那 3 个 native 方法靠 ART 的 JNI 短名绑定在 .dynsym 里 dlsym 找到。
+const char *dynamic_register_compile_methods(JNIEnv *) { return nullptr; }
+DREOF
+    log_info "Dex2C.cpp 已拷入壳工程（JNI_OnLoad 改名 + 空 DynamicRegister）"
+  else
+    log_err "找不到 Dex2C.cpp —— 业务 cpp 依赖它，编译会失败"
+    exit 1
+  fi
   _shell_cpp_n=$(ls "$_shellproj/jni"/*.cpp 2>/dev/null | wc -l)
   if [[ $_shell_cpp_n -eq 0 ]]; then
     log_err "壳工程里没有 cpp —— 分流拷贝失败"
@@ -2253,8 +2287,16 @@ include $(CLEAR_VARS)
 LOCAL_MODULE := xixin
 LOCAL_SRC_FILES := \$(patsubst \$(LOCAL_PATH)/%,%,\$(wildcard \$(LOCAL_PATH)/*.cpp))
 LOCAL_WHOLE_STATIC_LIBRARIES := xixin_prebuilt
-LOCAL_CPPFLAGS := -std=c++20 -fno-exceptions -fno-rtti -fvisibility=hidden -Oz
-LOCAL_CFLAGS := -fvisibility=hidden -Oz
+# ⚠️⚠️ 不要加 -fvisibility=hidden（2026-12-09 本地链接实测）：
+#   dex2c 生成的方法靠 ART 的 JNI 短名绑定，按 Java_<mangled> 去
+#   .dynsym 里 dlsym。而 -fvisibility=hidden 会把它们标成 HIDDEN
+#   → 不进 .dynsym → 运行期 UnsatisfiedLinkError。
+#
+#   同时用 -DD2C_METHOD_SECTION 覆盖 dcc 默认的段属性，显式加
+#   visibility("default")：双保险（即使将来有人加了 hidden 也不影响导出）。
+LOCAL_CPPFLAGS := -std=c++20 -fno-exceptions -fno-rtti -Oz \
+    -DD2C_METHOD_SECTION='extern "C" __attribute__((section(".text.ncc"), visibility("default")))'
+LOCAL_CFLAGS := -Oz
 LOCAL_LDFLAGS += -Wl,--gc-sections
 LOCAL_LDLIBS := -llog -landroid -ldl -lm -lz
 include \$(BUILD_SHARED_LIBRARY)
