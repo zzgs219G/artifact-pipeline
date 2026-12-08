@@ -763,6 +763,106 @@ fi
 
 if [[ $WANT_TRANSPILE -eq 1 ]]; then
   unzip -q "$WORK/dcc-project.zip" -d "$WORK/project"
+
+  # ── dex2c 产物分流（2026-12-09）──────────────────────────────────
+  #
+  # 默认：全部进 libnc.so（现状，不动）。
+  # 勾了 --packer：把「系统必调的生命周期方法」抽出来给【壳 so】。
+  #
+  # 为什么后者能带来强依赖：
+  #   系统调 onCreate → 方法实现在壳 so → 必须加载壳 so
+  #   → 壳的 constructor(65535) sig_check 执行 → 重签即 SIGABRT
+  #   而调用点由系统发起，删不掉（这与字符串加密是两条独立的链）。
+  #
+  # 为什么不全给壳：nc 自己的强依赖靠「dex2c 的 native 方法只在 nc 里」，
+  #   全给壳会让 nc 只剩签名校验（可 patch）。分流让两边各留一份。
+  #
+  # ⚠️ 分流只影响「cpp 编进哪个 so」，不影响 mark-native.py ——
+  #    那一步要处理【全部】方法（都变 native），清单必须用原始的完整版。
+  _D2C_SHELL_METHODS=""
+  if [[ $WANT_PACKER -eq 1 ]]; then
+    _cm="$WORK/project/jni/nc/compiled_methods.txt"
+    if [[ -f "$_cm" ]]; then
+      _shell_list="$WORK/d2c_shell_methods.txt"
+      _nc_list="$WORK/d2c_nc_methods.txt"
+      python3 "$ROOT/scripts/repack/split-dex2c-for-shell.py" "$_cm" \
+        --shell-out "$_shell_list" --nc-out "$_nc_list" \
+        ${D2C_EXTRA_SHELL_METHODS:+--extra-shell-methods "$D2C_EXTRA_SHELL_METHODS"} \
+        || { log_err "dex2c 产物分流失败"; exit 1; }
+      _D2C_SHELL_METHODS="$_shell_list"
+
+      # 把要给壳的 cpp 从 nc 工程里【移走】并暂存。
+      # 为什么移走：同一个 JNI 符号不能出现在两个 so 里（重复实现 +
+      # 注册冲突），必须只编进一个。
+      _shell_cpp_dir="$WORK/shell_cpp"
+      mkdir -p "$_shell_cpp_dir"
+      _moved=0
+      while IFS= read -r _ln; do
+        [[ -z "$_ln" ]] && continue
+        # Lcom/p/Class;method(proto)Ret → cpp 文件名编码规则同 dcc
+        _cpp="$(python3 - "$_ln" <<'PY'
+import sys, re
+line = sys.argv[1].strip()
+m = re.match(r'^(L[^;]+;)([^(]+)(\(.*\)\S+)$', line)
+if not m:
+    sys.exit(0)
+cls, name, proto = m.group(1), m.group(2), m.group(3)
+
+# ⚠️⚠️ 必须与 dcc 的 dex2c/util.py:MangleForJni 逐字一致
+#   （2026-12-09 实测：我最初按"非字母数字 → _<hex>"猜，全错）。
+# 真实规则：
+#   字母数字     → 原样
+#   '.' 或 '/'   → '_'
+#   '_'          → '_1'
+#   ';'          → '_2'
+#   '['          → '_3'
+#   其余         → '_0%04x'
+# 文件名 = JniLongName(cls, method, proto) + '.cpp'
+#   其中 proto 去掉开头的 '('，再截到 ')' 前
+def mangle(s):
+    out = []
+    for ch in s:
+        if ('A' <= ch <= 'Z') or ('a' <= ch <= 'z') or ('0' <= ch <= '9'):
+            out.append(ch)
+        elif ch == '.' or ch == '/':
+            out.append('_')
+        elif ch == '_':
+            out.append('_1')
+        elif ch == ';':
+            out.append('_2')
+        elif ch == '[':
+            out.append('_3')
+        else:
+            out.append('_0%04x' % ord(ch))
+    return ''.join(out)
+
+cls_body = cls[1:-1]                      # 去掉 L...;
+short = 'Java_' + mangle(cls_body) + '_' + mangle(name)
+sig = proto[1:]                           # 去掉 '('
+sig = sig[:sig.find(')')]                 # 截到 ')'
+print(short + '__' + mangle(sig) + '.cpp')
+PY
+)"
+        [[ -z "$_cpp" ]] && continue
+        if [[ -f "$WORK/project/jni/nc/$_cpp" ]]; then
+          mv "$WORK/project/jni/nc/$_cpp" "$_shell_cpp_dir/"
+          _moved=$((_moved+1))
+        fi
+      done < "$_shell_list"
+      log_info "dex2c 产物分流：${_moved} 个 cpp → 壳，其余留在 libnc.so"
+      export D2C_SHELL_CPP_DIR="$_shell_cpp_dir"
+      export D2C_SHELL_LIST="$_shell_list"
+      if [[ $_moved -eq 0 ]]; then
+        log_err "分流清单里没有可移动的 cpp —— 文件名匹配规则可能变了"
+        log_err "  壳清单: $_shell_list（共 $(wc -l < "$_shell_list") 条）"
+        log_err "  请核对 scripts/repack/split-dex2c-for-shell.py 的文件名生成"
+        exit 1
+      fi
+    else
+      log_err "找不到 compiled_methods.txt，无法分流"
+      exit 1
+    fi
+  fi
 fi
 
 # ── 2026-11-12 瘦身：顶掉 libc++abi 的 demangler（-100KB 级）───────────
@@ -1949,6 +2049,136 @@ log_step 4 6 "NDK 编译"
 ndk_build "$WORK/project" 2>&1 | tee "$WORK/ndk-build.log"
 
 _size_report "编译后"
+
+# ══ 编译壳 so（2026-12-09）══════════════════════════════════════════
+#
+# 目标：把分流到壳的 dex2c 产物 + dpt 的 libxixin.a 链成本次的
+#       libxixin.so，替换掉 bundle 里那个通用版。
+#
+# 为什么必须这么做：壳原本是预编译成品，与任何 App 无关 → 删掉它业务照跑。
+# 现在把「系统必调的生命周期方法」的实现放进壳 → 删壳 = 缺实现 = 崩。
+#
+# 布局（NDK 工程）：
+#   $WORK/shellproj/jni/
+#     ├── Android.mk / Application.mk      ← 本函数写
+#   prove ├── *.cpp                            ← 分流出来的 dex2c 产物
+#     └── (libxixin.a 由 --whole-archive 链入)
+#
+# ⚠️ 三条硬约束（缺一即废）：
+#   ① --whole-archive 必须有：壳的 JNI_OnLoad / ncg_strkey 没有显式
+#      引用者，按需拉取会整个丢弃 → 壳消失
+#   ② MODULE 名必须是 xixin（产物名 libxixin.so）—— dpt.jar 与
+#      JniBridge 按这个名字找
+#   ③ 与 libnc.so 用同一套 ABI 列表，否则某个 ABI 缺壳
+if [[ -n "${D2C_SHELL_CPP_DIR:-}" && -d "${D2C_SHELL_CPP_DIR:-/nonexistent}" ]]; then
+  log_step 3.5 6 "编译壳 so（内联 dex2c 产物）"
+  _shellproj="$WORK/shellproj"
+  rm -rf "$_shellproj"
+  mkdir -p "$_shellproj/jni"
+
+  # 拷分流出来的 cpp + dcc 的头文件（它们依赖 Dex2C.h / obfuscate.h 等）
+  cp "$D2C_SHELL_CPP_DIR"/*.cpp "$_shellproj/jni/" 2>/dev/null || true
+  cp "$WORK/project/jni/nc/"*.h "$_shellproj/jni/" 2>/dev/null || true
+  _shell_cpp_n=$(ls "$_shellproj/jni"/*.cpp 2>/dev/null | wc -l)
+  if [[ $_shell_cpp_n -eq 0 ]]; then
+    log_err "壳工程里没有 cpp —— 分流拷贝失败"
+    exit 1
+  fi
+  log_info "壳工程：${_shell_cpp_n} 个 dex2c cpp"
+
+  # 找 libxixin.a（dpt bundle 里，按 ABI 分目录）
+  _dpt_libs="$ROOT/tools/executable/shell-files/libs"
+  if [[ ! -d "$_dpt_libs" ]]; then
+    log_err "找不到 dpt 的 shell-files/libs —— 换包时 tools/executable/ 没解压？"
+    exit 1
+  fi
+
+  # ABI 目录映射（dpt 用简名：arm64/arm/x86/x86_64）
+  _shell_abi_map="arm64-v8a:arm64 armeabi-v7a:arm x86:x86 x86_64:x86_64"
+
+  cat > "$_shellproj/jni/Android.mk" <<'MKEOF'
+LOCAL_PATH := $(call my-dir)
+include $(CLEAR_VARS)
+LOCAL_MODULE := xixin
+LOCAL_SRC_FILES := $(patsubst $(LOCAL_PATH)/%,%,$(wildcard $(LOCAL_PATH)/*.cpp))
+LOCAL_CPPFLAGS := -std=c++20 -fno-exceptions -fno-rtti -fvisibility=hidden -Oz
+LOCAL_CFLAGS := -fvisibility=hidden -Oz
+LOCAL_LDFLAGS += -Wl,--gc-sections
+LOCAL_LDLIBS := -llog -landroid -ldl -lm -lz
+include $(BUILD_SHARED_LIBRARY)
+MKEOF
+
+  # ⚠️ Application.mk 每轮重写（APP_ABI 只留当前那一个）：
+  #    因为不同 ABI 的 libxixin.a 不同，必须逐 ABI 单独编。
+  #    若写成 4 个 ABI 一起编，ndk-build 会用同一个 .a 编 4 次 → 全错。
+
+  # ── 逐 ABI 链接 .a 后编译 ────────────────────────────────────────
+  # 为什么按 ABI 单独跑：不同 ABI 的 .a 不同，必须在各自的编译里指定。
+  _shell_built=0
+  for _pair in $_shell_abi_map; do
+    _abi="${_pair%%:*}"
+    _short="${_pair##*:}"
+    _a="$ROOT/tools/executable/shell-files/libs/$_short/libxixin.a"
+    if [[ ! -f "$_a" ]]; then
+      log_err "缺少 $_short/libxixin.a —— dpt bundle 版本可能不支持 .a 形态"
+      log_err "  期望: $_a"
+      exit 1
+    fi
+    # 把 .a 拷进工程，用 LOCAL_WHOLE_STATIC_LIBRARIES 链入
+    cp "$_a" "$_shellproj/jni/libxixin_prebuilt.a"
+    # 追加到 Android.mk（每个 ABI 重新生成一份，因为 .a 内容不同）
+    cat > "$_shellproj/jni/Android.mk" <<MKEOF
+LOCAL_PATH := $(call my-dir)
+include $(CLEAR_VARS)
+LOCAL_MODULE := xixin_prebuilt
+LOCAL_SRC_FILES := libxixin_prebuilt.a
+include \$(PREBUILT_STATIC_LIBRARY)
+
+include $(CLEAR_VARS)
+LOCAL_MODULE := xixin
+LOCAL_SRC_FILES := \$(patsubst \$(LOCAL_PATH)/%,%,\$(wildcard \$(LOCAL_PATH)/*.cpp))
+LOCAL_WHOLE_STATIC_LIBRARIES := xixin_prebuilt
+LOCAL_CPPFLAGS := -std=c++20 -fno-exceptions -fno-rtti -fvisibility=hidden -Oz
+LOCAL_CFLAGS := -fvisibility=hidden -Oz
+LOCAL_LDFLAGS += -Wl,--gc-sections
+LOCAL_LDLIBS := -llog -landroid -ldl -lm -lz
+include \$(BUILD_SHARED_LIBRARY)
+MKEOF
+    cat > "$_shellproj/jni/Application.mk" <<MKEOF
+APP_STL := c++_static
+APP_PLATFORM := android-21
+APP_ABI := $_abi
+APP_CPPFLAGS += -fno-exceptions -fno-rtti -fno-unwind-tables
+MKEOF
+
+    # ⚠️ ndk_build 固定用 -C <project>，产物在 <project>/libs/<abi>/
+    #    （它不支持 NDK_APP_OUT，别设那个环境变量白折腾）
+    rm -rf "$_shellproj/libs" "$_shellproj/obj"
+    if ! ndk_build "$_shellproj" > "$WORK/shell-build-$_abi.log" 2>&1; then
+      log_err "壳 so 编译失败（$_abi），日志尾部:"
+      tail -20 "$WORK/shell-build-$_abi.log" >&2
+      exit 1
+    fi
+    _so="$_shellproj/libs/$_abi/libxixin.so"
+    if [[ ! -f "$_so" ]]; then
+      log_err "壳 so 编译声称成功但找不到 libxixin.so（$_abi）"
+      exit 1
+    fi
+    # 覆盖 bundle 里的通用壳 so
+    cp "$_so" "$ROOT/tools/executable/shell-files/libs/$_short/libxixin.so"
+    log_info "壳 so 已生成（$_abi）: $(stat -c%s "$_so") B"
+    _shell_built=$((_shell_built+1))
+  done
+  log_info "壳 so 编译完成：${_shell_built}/4 ABI"
+
+  # ⚠️ 断言：壳里必须真有 dex2c 的符号，否则等于没内联
+  _symbols=$(strings "$ROOT/tools/executable/shell-files/libs/arm64/libxixin.so" 2>/dev/null              | grep -cE '^Java_' || true)
+  if [[ "${_symbols:-0}" -eq 0 ]]; then
+    log_err "壳 so 里没有 Java_* 符号 —— dex2c 产物没编进去"
+    exit 1
+  fi
+  log_info "壳 so 内联校验：找到 ${_symbols} 个 Java_* 符号"
+fi
 
 # ── VMP 产物侧断言（2026-11-10）──────────────────────────────────────
 # 为什么必须在【产物】上断言而不是看日志：
