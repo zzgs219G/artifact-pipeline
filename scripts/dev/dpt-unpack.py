@@ -107,10 +107,19 @@ def chacha20(key, nonce_int, data):
     constants = b"expand 32-byte k"
     key_words = _s.unpack("<8I", key)
     state = list(_s.unpack("<4I", constants)) + list(key_words) + [0, 0, 0, 0]
-    state[12] = 0                      # counter 低位
-    state[13] = 0                      # nonce 第 1 字（恒 0）
-    state[14] = nonce_int & 0xFFFFFFFF  # nonce 第 2 字
-    state[15] = (nonce_int >> 32) & 0xFFFFFFFF  # nonce 第 3 字
+    # ⚠️⚠️ nonce 布局（2026-12-08 从 C 侧 dpt_crypto.cpp:build_chacha20_nonce 核实）：
+    #   12 字节 nonce，**低 4 字节 = blockIdx 小端**，其余 8 字节为 0。
+    #   → state[13] = blockIdx（因为 state[13] 是 nonce 的第一个 32 位字）
+    #   → state[14] = state[15] = 0
+    #
+    #   我最初写成 state[14]=blockIdx，结果 **block 0 恰好能解开**（blockIdx=0
+    #   时两种填法都得 0），而 block 1 起全错 —— 表现为「key 错了？」的 inflate
+    #   失败，极易误判成 seed/证书不对。这个坑值得记下来：**单块样本验不出
+    #   nonce 布局错误**，必须用 ≥2 块的产物验。
+    state[12] = 0                       # counter
+    state[13] = nonce_int & 0xFFFFFFFF   # nonce 第 1 字 = blockIdx
+    state[14] = 0                        # nonce 第 2 字（恒 0）
+    state[15] = 0                        # nonce 第 3 字（恒 0）
 
     def rotl(v, n):
         return ((v << n) | (v >> (32 - n))) & 0xFFFFFFFF
@@ -202,6 +211,33 @@ def self_test_chacha20(verbose=False):
     return ok
 
 
+def aes_cbc_decrypt(key, iv, data):
+    """AES-256-CBC 解密（去 PKCS#7 填充）。
+
+    dpt 的 `xixin_config` 用 AES-CBC 加密（AndroidPackage.writeConfig →
+    CryptoUtils.aesEncrypt），而 `xixin_data` 的 block 用 ChaCha20 ——
+    **两条链算法不同**，别搞混。
+
+    优先用 cryptography；没有则退 pycryptodome；都没有就抛异常
+    （不静默返回垃圾 —— 那会让人以为是 key 错了）。
+    """
+    try:
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        d = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
+        out = d.update(data) + d.finalize()
+    except ImportError:
+        try:
+            from Crypto.Cipher import AES
+            out = AES.new(key, AES.MODE_CBC, iv).decrypt(data)
+        except ImportError:
+            raise RuntimeError(
+                "需要 cryptography 或 pycryptodome 才能解 xixin_config\n"
+                "  pip install cryptography")
+    if out and 0 < out[-1] <= 16:
+        out = out[:-out[-1]]           # PKCS#7 去填充
+    return out
+
+
 def raw_inflate(data):
     """raw deflate（无 zlib 头）—— 与 dpt 的 inflateInit2(&zs, -15) 对应。"""
     return zlib.decompress(data, -15)
@@ -248,21 +284,45 @@ def extract_cert_der(apk_path):
 
 
 def _first_cert_from_pkcs7(raw):
-    """从 PKCS#7（DER）里抠出第一张证书。
+    """从 PKCS#7 SignedData（DER）里取出【真正的 X.509 证书】。
 
-    不做完整 ASN.1 解析（那要几百行）：证书本身一定是
-    30 82 xx xx 开头且长度自洽，扫这个模式并校验长度即可。
+    ⚠️⚠️ 这里踩过一个坑（2026-12-08）：最初用「扫 30 82 xx xx」的启发式，
+    结果取到的是 **PKCS#7 SignedData 外层**（30820416 06 09 2a864886f70d010702
+    = contentType signedData），不是内层证书。用它派生出的 key 全错，
+    但错误表现是「配置解密出乱码」——看起来像 seed 不对，实际是证书不对。
+
+    正确做法：优先用 cryptography 库解析（它做完整 ASN.1 遍历）；
+    没有该库时退化为「跳过外层、在 certificates SET 里找第一个
+    以 30 82/30 83 开头且内含 OID 06 03 55 04 03(CN) 的结构」。
     """
-    i = 0
-    while i < len(raw) - 4:
-        if raw[i] == 0x30 and raw[i + 1] == 0x82:
-            ln = struct.unpack(">H", raw[i + 2:i + 4])[0]
-            if 4 + ln <= len(raw) and ln > 100:
-                cand = raw[i:i + 4 + ln]
-                # 证书的 tbsCertificate 里一定含 OID 1.2.840.113549.1.1.11（sha256WithRSA）
-                # 或其它签名算法；这里只做长度自洽 + 大小合理性检查
+    # ① 首选 cryptography（CI/Termux 一般都有）
+    try:
+        from cryptography.hazmat.primitives.serialization import (
+            pkcs7, Encoding)
+        certs = pkcs7.load_der_pkcs7_certificates(raw)
+        if certs:
+            return certs[0].public_bytes(Encoding.DER)
+    except Exception:
+        pass
+
+    # ② 退化：跳过 PKCS#7 外层，找内层证书
+    #    证书的 tbsCertificate 里一定含 subject/issuer 的 CN OID
+    #    06 03 55 04 03；用它做锚点比纯粹按长度猜可靠。
+    CN_OID = b"\x06\x03\x55\x04\x03"
+    for i in range(len(raw) - 4):
+        if raw[i] == 0x30 and raw[i + 1] in (0x82, 0x83):
+            if raw[i + 1] == 0x82:
+                ln = struct.unpack(">H", raw[i + 2:i + 4])[0]
+                hdr = 4
+            else:
+                ln = struct.unpack(">I", b"\x00" + raw[i + 2:i + 5])[0]
+                hdr = 5
+            end = i + hdr + ln
+            if end > len(raw):
+                continue
+            cand = raw[i:end]
+            if CN_OID in cand:
                 return cand
-        i += 1
     return None
 
 
@@ -396,14 +456,167 @@ def decrypt_blocks(payload, block_table, aes_key):
 # dex 还原（把方法体写回 dex）
 # ══════════════════════════════════════════════════════════════════
 
-def restore_dex(dex_bytes, class_index, blocks, verbose=False):
-    """把 blocks 里的方法记录回填进 dex 的方法体位置。
+def _uleb128(buf, pos):
+    """读 ULEB128，返回 (值, 新位置)。"""
+    result = 0
+    shift = 0
+    while True:
+        b = buf[pos]
+        pos += 1
+        result |= (b & 0x7F) << shift
+        shift += 7
+        if not (b & 0x80):
+            return result, pos
 
-    ⚠️ 这一步只做「能把 dex 跑起来的最小回填」：把 code_item 的 insns
-    换成解密出来的明文。完整版还要处理 try/catch、debug_info 等，
-    这里不做 —— 本工具的目的是**静态分析产物内容**，不是造可运行包。
+
+def parse_method_records(raw):
+    """把解出来的 raw 方法记录区解析成 {methodIdx: insns_bytes}。
+
+    记录格式（MultiDexCode.java 注释，逐字对应）：
+        u32 methodIdx
+        u16 insnsSize      ← 字节数，不是 code-unit 数
+        u8[insnsSize] insns
+
+    ⚠️ `insnsSize` 是**字节数**。写侧注释特意强调过：存成 code-unit 数会
+    让运行期按 6+insnsSize 前进时落到记录中间。这里必须按字节读。
     """
-    return dex_bytes, dict(restored=0, skipped=0)
+    out = {}
+    pos = 0
+    n = len(raw)
+    while pos + 6 <= n:
+        method_idx = struct.unpack_from("<I", raw, pos)[0]
+        size = struct.unpack_from("<H", raw, pos + 4)[0]
+        pos += 6
+        if pos + size > n:
+            break
+        out[method_idx] = raw[pos:pos + size]
+        pos += size
+    return out
+
+
+def restore_dex(dex_bytes, class_index, blocks, verbose=False):
+    """把解密出来的方法指令写回 dex 的 code_item。
+
+    为什么必须做这一步
+    ==================
+    dpt 抽空时把每个方法的 insns 覆写成 `00 0e`（nop），原指令搬进
+    xixin_data。不回填 = 脱壳出来的 dex 全是 nop，jadx/baksmali 看到一片
+    空洞，等于没脱。
+
+    为什么用 class_data_off 而不是遍历累加 method_idx
+    ================================================
+    ⚠️⚠️ 这是本工具最容易写错的一处（我用错了三次）：
+
+    ① 遍历 dex 的 class_data、累加 `method_idx_diff` 去还原 methodIdx
+       —— 撞上 dpt 的垃圾类（`junk_cls_name` 生成的 NGGfF/... 假类）
+       后就对不齐：垃圾类的方法没有记录，而真实方法的 idx 又与之重号。
+       实测 3422 个重复 idx、7552 个长度不匹配。
+
+    ② 正确的锚点就在 xixin_data 自己的 ClassIndex 里：
+           ClassIndexEntry.class_data_off  ← 对应 dex 的 class_data_item 偏移
+           ClassIndexEntry.method_data_off ← 记录区内的起始偏移
+           ClassIndexEntry.method_count
+       拿 class_data_off 直接在 dex 里找到那个 class，读它的
+       direct/virtual 方法数，再按顺序把记录区的 methodIdx 与 dex 里的
+       code_item 一一配上。**不依赖 idx 累加，因此不受垃圾类干扰。**
+
+    ⚠️ 长度校验不可省：记录里的 insnsSize 必须等于 code_item 的
+       insns_size*2。不等就是配错了方法，宁可跳过也不要硬写 ——
+       硬写会越界覆盖下一个 code_item，产出更难查的坏 dex。
+    """
+    buf = bytearray(dex_bytes)
+    f32 = lambda o: struct.unpack_from("<I", buf, o)[0]
+
+    # class_data_off → dex 里该 class 的 code_item 序列
+    # 先扫一遍 dex，建 class_data_off → [(code_off, insns_size_bytes)]
+    # 注意：dex 里 class_data_item 的偏移要自己算 —— 遍历 class_defs 拿
+    # class_data_off，再从那里解析 encoded_method 得到 code_off 序列。
+    by_cdo = {}
+    class_defs_size = f32(96)
+    class_defs_off = f32(100)
+    for ci in range(class_defs_size):
+        o = class_defs_off + ci * 32
+        cdo = f32(o + 24)
+        if cdo == 0:
+            continue
+        p = cdo
+        sf, p = _uleb128(buf, p)
+        inf, p = _uleb128(buf, p)
+        dm, p = _uleb128(buf, p)
+        vm, p = _uleb128(buf, p)
+        for _ in range(sf + inf):
+            _, p = _uleb128(buf, p)
+            _, p = _uleb128(buf, p)
+        seq = []
+        method_idx = 0
+        for cnt in (dm, vm):
+            for _ in range(cnt):
+                diff, p = _uleb128(buf, p)
+                method_idx += diff
+                _acc, p = _uleb128(buf, p)
+                code_off, p = _uleb128(buf, p)
+                if code_off:
+                    insns_size = struct.unpack_from("<I", buf, code_off + 12)[0]
+                    seq.append((code_off, insns_size * 2))
+                else:
+                    seq.append((0, 0))     # native/abstract，占位保持顺序
+        by_cdo[cdo] = seq
+
+    # 拼出整块记录区（虚拟 raw 空间），按 classIndex 的 method_data_off 取
+    raw = bytearray()
+    for b in blocks:
+        raw += b
+
+    restored = 0
+    size_mismatch = 0
+    no_class = 0
+    mismatch_samples = []
+
+    for entry in class_index:
+        cdo = entry["class_data_off"]
+        off = entry["method_data_off"]
+        cnt = entry["method_count"]
+        seq = by_cdo.get(cdo)
+        if seq is None:
+            no_class += 1
+            continue
+        if cnt != len(seq):
+            cnt = min(cnt, len(seq))
+        p = off
+        for i in range(cnt):
+            if p + 6 > len(raw):
+                break
+            _midx = struct.unpack_from("<I", raw, p)[0]
+            size = struct.unpack_from("<H", raw, p + 4)[0]
+            p += 6
+            if p + size > len(raw):
+                break
+            payload = raw[p:p + size]
+            p += size
+            code_off, want = seq[i]
+            if code_off == 0:
+                continue                     # native，dex 里没方法体
+            if size != want:
+                size_mismatch += 1
+                if len(mismatch_samples) < 5:
+                    mismatch_samples.append((cdo, i, size, want))
+                continue
+            buf[code_off + 16:code_off + 16 + size] = payload
+            restored += 1
+
+    stats = dict(restored=restored, size_mismatch=size_mismatch,
+                 no_class=no_class)
+    if verbose:
+        print("  回填成功: %d 个方法" % restored)
+        if size_mismatch:
+            print("  ⚠ %d 个长度不匹配（已跳过）" % size_mismatch)
+            for cdo, i, got, want in mismatch_samples:
+                print("      class_data_off=%d 第%d个: 记录=%d 字节, dex=%d 字节"
+                      % (cdo, i, got, want))
+        if no_class:
+            print("  ⚠ %d 个 classIndex 条目在 dex 里找不到对应 class"
+                  % no_class)
+    return bytes(buf), stats
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -514,18 +727,61 @@ def main():
     total = sum(len(b) for b in blocks)
     print("✅ 解密成功: %d 个 block，共 %d 字节方法记录" % (len(blocks), total))
 
-    # ⑥ 取业务 dex（未抽空的原始 dex 在 xixin_dexes.zip 里）
+    # ⑥ 取业务 dex
+    #
+    # dpt 有两种落盘方式，本工具都支持：
+    #   ① assets/xixin_dexes.zip —— 业务 dex 单独打包（早期形态）
+    #   ② 合并进 classes.dex —— [壳dex][zip][4字节 zipLen]
+    #      2026-12-08 实测：当前版本走的是这一条，xixin_dexes.zip 不存在。
+    #
+    # ⚠️ 方式②的尾巴长度字段会被 fixFileSizeHeader/fixSHA1/fixCheckSum
+    #    那几步覆盖掉（实测读到 1191738624 这种离谱值），**不能靠它切分**。
+    #    可靠做法：从壳 dex 里找唯一的 'PK\x03\x04'（壳代码里不会出现该魔数），
+    #    那之后到文件末尾就是 zip（末尾 4 字节是长度字段，属于合并格式的一部分）。
+    dexes = {}
+    dex_source = "无"
     with zipfile.ZipFile(args.apk) as z:
         dex_zip_names = [n for n in z.namelist() if n.endswith(DEXES_ZIP_NAME)]
-        dexes = {}
         if dex_zip_names:
             inner = z.read(dex_zip_names[0])
             with zipfile.ZipFile(io.BytesIO(inner)) as dz:
                 for n in dz.namelist():
                     if n.endswith(".dex"):
                         dexes[n] = dz.read(n)
-    print("业务 dex: %d 个（来自 %s）"
-          % (len(dexes), DEXES_ZIP_NAME if dex_zip_names else "无"))
+            dex_source = DEXES_ZIP_NAME
+        else:
+            # 方式②：从合并的 classes.dex 里切出 zip
+            try:
+                merged = z.read("classes.dex")
+            except KeyError:
+                merged = None
+            if merged:
+                pos = merged.find(b"PK\x03\x04")
+                if pos > 0:
+                    zblob = merged[pos:len(merged) - 4]
+                    try:
+                        with zipfile.ZipFile(io.BytesIO(zblob)) as dz:
+                            for n in dz.namelist():
+                                if n.endswith(".dex"):
+                                    dexes[n] = dz.read(n)
+                        dex_source = "classes.dex 内嵌 zip（偏移 %d）" % pos
+                    except zipfile.BadZipFile:
+                        print("  ⚠ 切出的 zip 打不开（偏移 %d）" % pos)
+    print("业务 dex: %d 个（来自 %s）" % (len(dexes), dex_source))
+
+    # ⑥b 回填方法体 —— **不做这步，脱壳出来的 dex 里全是 nop**
+    #
+    # dpt 抽空时把每个方法的 insns 覆写成 00 0e（nop），原指令搬进
+    # xixin_data。只有把 blocks 解出来的记录写回 code_item，dex 才有内容。
+    print()
+    print("回填方法体...")
+    restored_dexes = {}
+    for name, data in sorted(dexes.items()):
+        fixed, stats = restore_dex(data, class_index, blocks, verbose=True)
+        restored_dexes[name] = fixed
+        print("  %s: 回填 %d / 长度不符 %d"
+              % (name, stats["restored"], stats["size_mismatch"]))
+    dexes = restored_dexes
 
     # ⑦ 分析
     print()
