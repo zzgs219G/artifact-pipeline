@@ -2355,7 +2355,15 @@ target_link_options(xixin PRIVATE
     -Wl,--exclude-libs,ALL
     -Wl,--gc-sections
     -Wl,-z,max-page-size=16384)
-target_link_libraries(xixin ${THIRD_LIBS} log z android m dl)
+# ⚠️ 必须用 --start-group/--end-group 包住第三方静态库（2026-12-09 实测）：
+#   静态库内部允许循环依赖（minizip 的 13 个成员之间互相引用
+#   mz_crypt_crc32_update / mz_stream_mem_create 等），单遍扫描解不开，
+#   报 undefined symbol。dpt 自己用 CMake 的 target_link_libraries 时
+#   链接器会自己处理顺序；这里直接给 .a 文件列表，必须显式分组。
+target_link_options(xixin PRIVATE -Wl,--start-group)
+target_link_libraries(xixin ${THIRD_LIBS})
+target_link_options(xixin PRIVATE -Wl,--end-group)
+target_link_libraries(xixin log z android m dl)
 CMEOF
 
     _cmake_bin=""
