@@ -73,6 +73,35 @@ ensure_dpt() {
 }
 
 ensure_dpt
+
+# ── 用本次构建的壳 so 覆盖通用版（2026-12-09）────────────────────────
+#
+# protect.sh 的 STEP3.5 会在 $WORK/shell_so/<abi>/libxixin.so 生成
+# 【内联了 dex2c 生命周期方法】的壳。若不覆盖，dpt.jar 会用它自带的
+# 通用壳（与任何 App 无关，删掉业务照跑）。
+#
+# 交接方式：环境变量 D2C_SHELL_SO_DIR 指向那个目录。
+# 未设置（没勾 dex2c / 没勾 packer）→ 保持原行为，零变更。
+if [[ -n "${D2C_SHELL_SO_DIR:-}" && -d "${D2C_SHELL_SO_DIR:-/nonexistent}" ]]; then
+  log_info "用本次构建的壳 so 覆盖通用版：$D2C_SHELL_SO_DIR"
+  _ov=0
+  for _pair in arm64-v8a:arm64 armeabi-v7a:arm x86:x86 x86_64:x86_64; do
+    _abi="${_pair%%:*}"; _short="${_pair##*:}"
+    _src="$D2C_SHELL_SO_DIR/$_short/libxixin.so"
+    _dst="$DPT_EXE_DIR/shell-files/libs/$_short/libxixin.so"
+    if [[ -f "$_src" ]]; then
+      cp "$_src" "$_dst"
+      log_info "  覆盖 $_short/libxixin.so ($(stat -c%s "$_src") B)"
+      _ov=$((_ov+1))
+    else
+      log_err "缺少 $_src —— 该 ABI 的壳不会内联 dex2c 产物"
+    fi
+  done
+  [[ $_ov -eq 4 ]] || { log_err "只有 $_ov/4 个 ABI 被覆盖，拒绝继续"; exit 1; }
+else
+  log_info "未提供壳 so 覆盖目录 —— 使用 dpt 自带的通用壳（不内联 dex2c）"
+fi
+
 DPT_JAR="$DPT_EXE_DIR/dpt.jar"
 DPT_RULES="$DPT_EXE_DIR/dpt-exclude-classes-template.rules"
 require_file "$DPT_JAR" "dpt.jar"
