@@ -99,19 +99,70 @@ void nc_heartbeat_arm_constructor(void);
 #  define NC_VERIFY_TABLE_SECTION
 #endif
 
-/* ── Java 心跳状态(记录侧) ───────────────────────────────────────
+/* ══ Java→Native 心跳：默认【关闭】（2026-12-09）════════════════════
+ *
+ * 本文件是心跳的【唯一实现方】—— 武装 / 喂食 / 判定三个函数都在这里，
+ * env_check.c 只是调用方（constructor 武装 + watchdog 轮询判定）。
+ * 所以开关也必须落在这里：关掉本文件的判定，调用方无需改动。
+ *
+ * ## 为什么关掉
+ *
+ * 原设计（2026-10，借鉴 XopProtector 双向绑定）想堵一个架构单点：
+ *   「攻击者删掉 Guard.c() 调用 → so 不加载 → 全部 native 防御失效」。
+ *
+ * ⚠️ 但它堵不住那个场景，原因在武装点本身：
+ *   武装发生在 so 的 constructor。攻击者若把 System.loadLibrary("nc")
+ *   一起删掉，so 根本不加载 → armed==0 → 本文件的判定函数直接
+ *   return 0（见下方"防御性兜底"）。**心跳完全不会生效。**
+ *   而攻击者既然能改 Java 层，「删加载 + 删喂食」与「只删喂食」
+ *   工作量几乎相同 —— 所以它实际只防「保留加载但删喂食」这一种
+ *   没有动机的路径，收益 ≈ 0。
+ *
+ * 成本却是实打实的：
+ *   · **唯一的「用一会后闪退」来源**：App 进后台被 ROM 冻结 / doze /
+ *     GC 停顿 / 主线程阻塞 > KEEPALIVE(8s)，都会让喂食停滞
+ *     → 8~13s 后 SIGABRT。
+ *   · 24×7 的 5s daemon 线程（Guard.java 的 Hb）。
+ *   · 历史事故源：
+ *       - Guard$1 匿名类 → NoClassDefFoundError → 心跳起不来 →
+ *         8s 后杀进程 → App 反复重启、永远进不去主页（2026-11-22 真机）
+ *       - 5s 宽限误杀冷启动超 5 秒的设备（2026-10-16）
+ *       - 报错四十九：测量链抛异常 → 一次不喂 → 正常包冷启动 ~6s 必杀
+ *
+ * ## 怎么恢复
+ *
+ * 定义 NC_ENABLE_HEARTBEAT（`-DNC_ENABLE_HEARTBEAT=1`）即可，Java 侧
+ * 的喂食由 inject-javacheck.py 读同名环境变量决定（两侧必须同时开）。
+ * 代码与协议全部保留，不删。
+ *
+ * ## 保留的既有约束（恢复时仍然有效）
+ *
  * nc_link.c 是心跳记录的正确归属:它是 Java↔Native 的桥接层,
  * 且在 guard/envcheck 两种勾选组合下都会参与编译(protect.sh:354/363
  * 把它随 sigcheck 拷入;envcheck 单勾时 nc_link 不在工程里,此时没有
  * Java 壳喂心跳,watchdog 侧 armed==0 自然跳过检查,组合自洽)。
  * volatile + noinline 防 -O2 常量折叠(同 LSGS 的实测教训)。
- * 纯静态,不导出符号。 */
+ * 纯静态,不导出符号。
+ *
+ * ⚠️ 关闭时保留这三个符号（空实现）而不是 #if 掉：env_check.c 用
+ *    weak 声明调用它们，符号缺失时【直接调用】会跳 PLT→0 → SIGSEGV
+ *    （2026-11-08 真机实证，见 env_check.c 的注释）。保留空实现最安全。
+ */
+#ifndef NC_ENABLE_HEARTBEAT
+#  define NC_HEARTBEAT_DISABLED 1
+#endif
+
 volatile long long nc_heartbeat_last_ms = 0;   /* 最近一次心跳时间 */
 volatile long long nc_heartbeat_armed_ms = 0;  /* 武装时刻(constructor 置) */
 
 __attribute__((noinline))
 void nc_heartbeat_arm_constructor(void)
 {
+#ifdef NC_HEARTBEAT_DISABLED
+    /* 心跳已关闭（见上方论证）：不武装，保持 armed==0，
+     * 判定函数因此恒返回 0（永不超时）。 */
+    return;
+#else
     long long now = (long long)time(NULL) * 1000LL;
     long long expected = 0;
     /* CAS 武装:constructor 可能多个(sig_check/env_check 都调),只取第一个 */
@@ -119,17 +170,24 @@ void nc_heartbeat_arm_constructor(void)
         __atomic_compare_exchange_n(&nc_heartbeat_armed_ms, &expected, now,
                                     0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
     }
+#endif
 }
 
 __attribute__((noinline))
 void nc_heartbeat_touch(void)
 {
+#ifdef NC_HEARTBEAT_DISABLED
+    /* 心跳已关闭：Java 侧的喂食调用也已被 inject-javacheck.py 剥掉了，
+     * 这里留空实现只是为了符号存在（weak 调用安全，见文件上方说明）。 */
+    return;
+#else
     long long now = (long long)time(NULL) * 1000LL;
     if (nc_heartbeat_armed_ms == 0) {
         nc_heartbeat_armed_ms = now;    /* 首次喂 = 武装(CAS 语义可省:
                                            重复武装只是时间窗略移,无害) */
     }
     nc_heartbeat_last_ms = now;
+#endif
 }
 
 /* watchdog 检查端（env_check.c 调用）：
@@ -170,6 +228,14 @@ void nc_heartbeat_touch(void)
 __attribute__((noinline))
 int nc_heartbeat_expired(void)
 {
+#ifdef NC_HEARTBEAT_DISABLED
+    /* 心跳已关闭（论证见本文件上方「Java→Native 心跳」段）。
+     * 恒返回 0 = 永不超时。env_check.c 的 watchdog 照常调用，
+     * 结果永远是"未超时"，因此不会触发 env_fail()。
+     * 符号保留而非 #ifdef 掉：env_check.c 用 weak 声明调用，
+     * 符号缺失时直接调用会跳 PLT→0 → SIGSEGV（2026-11-08 真机实证）。 */
+    return 0;
+#else
     long long armed = nc_heartbeat_armed_ms;
     long long last, now;
     if (armed == 0)
@@ -179,6 +245,7 @@ int nc_heartbeat_expired(void)
     if (last == 0)
         return (now - armed) > NC_HB_FIRST_GRACE_MS;
     return (now - last) > NC_HB_KEEPALIVE_MS;
+#endif
 }
 
 

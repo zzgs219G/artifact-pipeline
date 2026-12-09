@@ -61,6 +61,16 @@ APP_STL := c++_static
 #    显式 goto 分发，不依赖 .eh_frame，所以安全。
 APP_CPPFLAGS += -fvisibility=hidden -fno-ident -Oz -ffunction-sections -fdata-sections \
                 -fno-exceptions -fno-rtti -fno-unwind-tables
+# ── Java→Native 心跳:默认关闭(2026-12-09) ─────────────────────────────
+# 与 inject-javacheck.py 的 NC_ENABLE_HEARTBEAT 是同一个开关的两侧,
+# 必须同时开关(只关一侧 = 协议失配)。
+# 论证见 scripts/guard/src/env_check.c 顶部「Java→Native 心跳」段:
+#   它堵不住"删 loadLibrary → so 不加载"这个目标场景(armed==0 直接放行),
+#   却会造成后台冻结/doze/GC 停顿 > 8s 就 SIGABRT ——
+#   唯一的「用一会后闪退」来源。
+# 恢复方式:export NC_ENABLE_HEARTBEAT=1
+# ⚠️ 用 shell 条件展开而非 make 函数:mk 里没有等价手段,
+#    且这里必须"不定义就不输出任何东西",避免给产物留指纹。
 # ⚠️ 2026-10-21 加固 flag 补齐（白嫖清单）：
 #   · -fstack-protector-strong：NDK 默认弱版（只护含 char 数组的函数），
 #     strong 版把取用栈地址的函数全护上——密钥处理函数全是 uint8_t[]

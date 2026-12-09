@@ -260,6 +260,25 @@ def render_bridge(so_name):
     return MARKER + '\n' + text
 
 
+# ── Java→Native 心跳:默认【关闭】(2026-12-09) ─────────────────────────
+#
+# 与 env_check.c 的 NC_DISABLE_HEARTBEAT 是【同一个开关的两侧】：
+#   C 侧不开判定  ←→  Java 侧不注入喂食
+# 只关一侧会造成协议失配(C 侧等 8s 判死、Java 侧还在喂 / 或反之)。
+#
+# 为什么关(完整论证见 env_check.c 顶部「Java→Native 心跳」段)：
+#   · 它堵不住设计目标那个场景 —— 攻击者把 loadLibrary 一起删掉时,
+#     so 不加载 → armed==0 → 判定直接放行,心跳根本不生效;
+#   · 代价是实打实的:后台冻结/doze/GC 停顿 > 8s 就 SIGABRT,
+#     是唯一的「用一会后闪退」来源;历史上还造成过
+#     「Guard$1 → NoClassDefFoundError → 反复重启进不去主页」。
+#
+# 要恢复:环境变量 NC_ENABLE_HEARTBEAT=1(同时给 C 侧加
+# -DNC_ENABLE_HEARTBEAT=1,后者由 protect.sh 按同一变量转发)。
+import os as _os
+_HEARTBEAT_ON = _os.environ.get("NC_ENABLE_HEARTBEAT", "") not in ("", "0", "false")
+
+
 def render_guard(wrapper_desc):
     """Guard 逻辑类（测量 PackageManager + 执行 kill）。
 
@@ -276,7 +295,74 @@ def render_guard(wrapper_desc):
     _base = wrapper_desc[:-1]          # Lcom/xxx/NativeGuard; → Lcom/xxx/NativeGuard
     text = text.replace('Lcom/test/placeholder/Guard$Hb;', _base + '$Hb;')
     text = text.replace('Lcom/test/placeholder/Guard;', wrapper_desc)
+    if not _HEARTBEAT_ON:
+        # 关闭心跳:剥掉两处调用 + startHeartbeat 方法体。
+        # ⚠️ 不在这里手写 smali —— 用**精确的行级删除**，删不中就让
+        #    _strip_heartbeat 抛错，而不是静默留下半个协议（那会导致
+        #    「Java 喂食但 C 侧不判」的僵尸状态，比不关更糟）。
+        text = _strip_heartbeat(text)
     return MARKER + '\n' + text
+
+
+def _strip_heartbeat(text):
+    """从 Guard 的 smali 里移除心跳喂食(默认路径)。
+
+    要移除三样东西:
+      ① `invoke-static {}, L.../NcLink;->heartbeat()V`
+      ② `invoke-static {}, L.../Guard;->startHeartbeat()V`
+      ③ `startHeartbeat()` 方法定义本身(否则它引用 Guard$Hb,而关闭时
+         不生成那个类 → 一旦被调用就 NoClassDefFoundError)
+
+    ⚠️ 删除必须【精确且可验证】:任何一条没删到就 raise。
+       历史(2026-11-22)正是「smali 形态对不上」导致的静默失配。
+    """
+    lines = text.split('\n')
+    out, removed = [], {'beat': 0, 'start': 0}
+    i = 0
+    while i < len(lines):
+        ln = lines[i]
+        if 'NcLink;->heartbeat()V' in ln:
+            removed['beat'] += 1
+            i += 1
+            continue
+        # ⚠️ 只匹配方法名，不匹配类名（2026-12-09）：
+        #    render_guard 里 _strip_heartbeat 的调用点在【类名替换之前】吗？
+        #    ——不，是在之后（先 replace 再 strip）。但第 8 步「自适应命名」
+        #    测试会先用不同包名走一遍 render_guard，类名形态随之变化，
+        #    写死 'Guard;->startHeartbeat' 会漏匹配 → 抛错中止。
+        #    用 '->startHeartbeat()V' 就与包名/类名解耦。
+        if '->startHeartbeat()V' in ln:
+            removed['start'] += 1
+            i += 1
+            continue
+        out.append(ln)
+        i += 1
+
+    # ③ 删 startHeartbeat 方法定义：从 .method 行到对应 .end method
+    text2 = '\n'.join(out)
+    lines2 = text2.split('\n')
+    res, skip = [], False
+    dropped_method = 0
+    for ln in lines2:
+        st = ln.strip()
+        if st.startswith('.method') and 'startHeartbeat()V' in st:
+            skip = True
+            dropped_method += 1
+            continue
+        if skip:
+            if st == '.end method':
+                skip = False
+            continue
+        res.append(ln)
+
+    if removed['beat'] != 1 or removed['start'] != 1 or dropped_method != 1:
+        raise SystemExit(
+            "❌ 剥离心跳失败：期望各命中 1 处，实际 "
+            f"heartbeat={removed['beat']} startHeartbeat调用={removed['start']} "
+            f"方法定义={dropped_method}。\n"
+            "   Guard.java 的 smali 形态可能变了（重新 build-guard.sh 后要核对）。\n"
+            "   宁可构建失败，也不要留下半个心跳协议（Java 喂食但 C 侧不判，或反之）。")
+    return '\n'.join(res)
 
 
 def render_hb(wrapper_desc):
@@ -514,10 +600,14 @@ def do_inject(decompiled_dir, so_name, wrapper_override=None, apk_path=None):
     with open(bridge_path, 'w', encoding='utf-8') as fp:
         fp.write(render_bridge(so_name))
     # 心跳喂食循环(daemon Thread 子类,与 Guard 同目录)
-    hb_path = os.path.join(target_root,
-                           (wrapper[1:-1] + '$Hb') + '.smali')
-    with open(hb_path, 'w', encoding='utf-8') as fp:
-        fp.write(render_hb(wrapper))
+    # ⚠️ 关闭心跳时【不生成】这个类:render_guard 已把 startHeartbeat 连同
+    #    对 Guard$Hb 的引用一起删掉,留着这个文件只会让产物多一个无人引用
+    #    的类(且暴露「这里有个心跳设计」这条情报)。
+    if _HEARTBEAT_ON:
+        hb_path = os.path.join(target_root,
+                               (wrapper[1:-1] + '$Hb') + '.smali')
+        with open(hb_path, 'w', encoding='utf-8') as fp:
+            fp.write(render_hb(wrapper))
 
     # 调用点:LAUNCHER 优先(必在),Application 可选;双保险
     sites, notes = [], []
@@ -550,12 +640,18 @@ def do_inject(decompiled_dir, so_name, wrapper_override=None, apk_path=None):
         json.dump({'bridge': BRIDGE_DESC, 'wrapper': wrapper, 'so_name': so_name,
                    'marker': MARKER, 'call_marker': CALL_MARKER,
                    'sites': sites,
-                   'generated': [bridge_path, wrapper_path, hb_path]},
+                   # ⚠️ 心跳关闭时不生成 Guard$Hb（见 render_guard 的推导），
+                   #    这里也就不能把它的路径列进 generated —— 否则后续按
+                   #    清单读文件会 FileNotFoundError（本地测试实测过）。
+                   'generated': ([bridge_path, wrapper_path, hb_path]
+                                 if _HEARTBEAT_ON
+                                 else [bridge_path, wrapper_path])},
                   fp, ensure_ascii=False, indent=1)
 
     for n in notes:
         print(f'  · {n}')
-    print(f'✅ 注入完成: 2 个新类 + {len(sites)} 个调用点(判决式,标准值不出 so)')
+    _cls = '2 个新类' if _HEARTBEAT_ON else '2 个新类(心跳关闭,不含 Guard$Hb)'
+    print(f'✅ 注入完成: {_cls} + {len(sites)} 个调用点(判决式,标准值不出 so)')
     return 0
 
 

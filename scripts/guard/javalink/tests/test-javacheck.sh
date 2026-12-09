@@ -168,18 +168,34 @@ ok "注入器退出 0"
 # → env_watchdog 8 秒杀进程 → App 反复重启、进不去主页。
 # 「编译出几个 class 由源码决定」，所以这里反过来验：
 #   stub-src 里的每个 .smali 都必须被注入，且注入的类都要能汇编。
-_missing=""
+# ⚠️ 心跳默认关闭（2026-12-09）时 Guard$Hb **不应**被注入 ——
+#    注入端会连 startHeartbeat 一起剥掉（理由见 inject-javacheck.py 的
+#    _HEARTBEAT_ON 段）。所以这里的期望清单要跟着开关走，
+#    否则「已关闭」这个正确行为会被测试判成失败。
+_HB_ON=0
+case "${NC_ENABLE_HEARTBEAT:-}" in ""|0|false) _HB_ON=0 ;; *) _HB_ON=1 ;; esac
+_missing=""; _expect=0
 for _f in "$JL"/stub-src/*.smali; do
     _c="$(basename "$_f" .smali)"
     case "$_c" in
       NcLink) _want="com/nc/link/NcLink.smali" ;;
       Guard)  _want="com/test/jc/NativeGuard.smali" ;;
+      'Guard$Hb')
+        # 心跳关闭 → 跳过（不生成，也不该存在）
+        [ "$_HB_ON" -eq 1 ] || { _want=""; } ; _want="${_want:-com/test/jc/NativeGuard\$Hb.smali}" ;;
       *)      _want="com/test/jc/NativeGuard\$${_c#Guard\$}.smali" ;;
     esac
+    if [ "$_c" = 'Guard$Hb' ] && [ "$_HB_ON" -eq 0 ]; then
+        # 反向断言：关闭时它必须【不存在】——残留说明剥离没生效
+        [ ! -f "$T/app/smali/com/test/jc/NativeGuard\$Hb.smali" ] || {
+            echo "❌ 心跳已关闭，但 Guard\$Hb.smali 仍被注入" >&2; exit 1; }
+        continue
+    fi
+    _expect=$((_expect+1))
     [ -f "$T/app/smali/$_want" ] || _missing="$_missing $_c"
 done
 [ -z "$_missing" ] || { echo "❌ 这些 smali 没被注入:$ _missing" >&2; exit 1; }
-ok "stub-src 全部 smali 都已注入($(ls "$JL"/stub-src/*.smali | wc -l) 个)"
+ok "stub-src smali 已按开关注入($_expect 个，心跳=$([ "$_HB_ON" -eq 1 ] && echo 开 || echo 关))"
 
 echo "[4/11] SmaliBuilder 真汇编(语法+寄存器合法性裁决)"
 javac -nowarn -cp "$APKTOOL" -d "$T/probe" "$JL/tests/AsmProbe.java"
@@ -256,6 +272,7 @@ echo "[5/11] androguard 读回(dex 层结构断言)"
 python3 - "$T/out.dex" <<'PY'
 import sys
 sys.path.insert(0, 'tools/Dex2C')
+import os
 from androguard.core.bytecodes.dvm import DalvikVMFormat
 dvm = DalvikVMFormat(open(sys.argv[1], 'rb').read())
 classes = {c.get_name(): c for c in dvm.get_classes()}
@@ -310,12 +327,24 @@ def _idx(needle):
     return next((k for k, o in enumerate(invokes) if needle in o), -1)
 i_load, i_beat, i_start, i_verify = (_idx('ensureLoaded'), _idx('heartbeat'),
                                      _idx('startHeartbeat'), _idx('ncVerify'))
-check(i_beat > i_load, f'heartbeat 不在 ensureLoaded 之后(报错四十九): {invokes}')
-check(i_start > i_load, f'startHeartbeat 不在 ensureLoaded 之后(报错四十九): {invokes}')
-check(0 < i_verify and i_beat < i_verify,
-      f'heartbeat 未前置到 ncVerify 之前,测量异常会误杀(报错四十九): {invokes}')
-check(0 < i_verify and i_start < i_verify,
-      f'startHeartbeat 未前置到 ncVerify 之前(报错四十九): {invokes}')
+# ⚠️ 心跳默认关闭（2026-12-09）时 Guard.java 里已无 heartbeat/startHeartbeat
+#    调用（inject 端剥掉了）。下面四条断言是「心跳存在时」的顺序约束，
+#    关闭时应校验的是**它们确实不存在**——否则等于测试替代码做了决定。
+HB_ON = os.environ.get('NC_ENABLE_HEARTBEAT', '') not in ('', '0', 'false')
+if HB_ON:
+    check(i_beat > i_load, f'heartbeat 不在 ensureLoaded 之后(报错四十九): {invokes}')
+    check(i_start > i_load, f'startHeartbeat 不在 ensureLoaded 之后(报错四十九): {invokes}')
+    check(0 < i_verify and i_beat < i_verify,
+          f'heartbeat 未前置到 ncVerify 之前,测量异常会误杀(报错四十九): {invokes}')
+    check(0 < i_verify and i_start < i_verify,
+          f'startHeartbeat 未前置到 ncVerify 之前(报错四十九): {invokes}')
+else:
+    # 反向断言：关闭时两条喂食调用必须已被剥离干净。
+    check(i_beat < 0, f'心跳已关闭，但 Guard.c 里仍有 heartbeat 调用: {invokes}')
+    check(i_start < 0, f'心跳已关闭，但 Guard.c 里仍有 startHeartbeat 调用: {invokes}')
+    # ensureLoaded 仍是第一条（这条与心跳无关，始终要验）
+    check(i_load == 0 or i_load < i_verify,
+          f'ensureLoaded 顺序异常(报错四十二): {invokes}')
 if fails:
     print('\n'.join('❌ ' + f for f in fails)); sys.exit(1)
 print('  ✅ 读回断言全部通过')
