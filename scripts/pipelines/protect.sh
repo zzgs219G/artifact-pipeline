@@ -2241,6 +2241,33 @@ if [[ -n "${D2C_SHELL_CPP_DIR:-}" && -d "${D2C_SHELL_CPP_DIR:-/nonexistent}" ]];
 const char *dynamic_register_compile_methods(JNIEnv *) { return nullptr; }
 DREOF
     log_info "Dex2C.cpp 已拷入壳工程（JNI_OnLoad 改名 + 空 DynamicRegister）"
+
+    # ⚠️⚠️ dpt_peer_verify.c 也要拷源码进壳工程重编（2026-12-09）：
+    #   它带编译期宏（DPT_EXPECT_NC_SHA256），而 .a 里那份是在 dpt-shell
+    #   自己的 CMake 里编的 —— 宏传不进去，永远是空实现（见拆包处的注释）。
+    #   源码来自 dpt-shell 仓，随 .a 一起发（shell-files/src/）。
+    _pv_src=""
+    for _c in "$ROOT/tools/executable/shell-files/src/dpt_peer_verify.c" \
+              "$_dpt_libs/../../src/dpt_peer_verify.c"; do
+      [[ -f "$_c" ]] && { _pv_src="$_c"; break; }
+    done
+    if [[ -z "$_pv_src" ]]; then
+      log_err "找不到 dpt_peer_verify.c 源码 —— 壳无法重编带哈希的校验实现"
+      log_err "  dpt bundle 需 >= v1.7.1 才会把该源码放进 shell-files/src/"
+      exit 1
+    fi
+    cp "$_pv_src" "$_shellproj/jni/dpt_peer_verify.c"
+    # 它 include "mbedtls/sha256.h" —— 头随 shell-files/src/mbedtls_include 发出
+    _mb_inc="$(dirname "$_pv_src")/mbedtls_include"
+    if [[ -d "$_mb_inc" ]]; then
+      mkdir -p "$_shellproj/jni/mbedtls_include"
+      cp -r "$_mb_inc"/* "$_shellproj/jni/mbedtls_include/" 2>/dev/null || true
+      _pv_inc=1
+    else
+      # 回落到 .a 拆出的第三方头（如果有）或直接让编译失败（宁可早失败）
+      _pv_inc=0
+    fi
+    log_info "dpt_peer_verify.c 已拷入壳工程（重编以应用 SHA256 宏，mbedtls 头=${_pv_inc}）"
   else
     log_err "找不到 Dex2C.cpp —— 业务 cpp 依赖它，编译会失败"
     exit 1
@@ -2342,6 +2369,14 @@ DREOF
         *_a__*) _lib="${_m%%_a__*}"
                 mkdir -p "$_lib_dir/$_lib"
                 "$_ar_bin" p "$_a" "$_m" > "$_lib_dir/$_lib/$_m" 2>/dev/null || true ;;
+        # ⚠️⚠️ dpt_peer_verify.c.o 必须【跳过】（2026-12-09 实测）：
+        #   它带编译期宏 DPT_EXPECT_NC / DPT_EXPECT_NC_SHA256，而 .a 是在
+        #   dpt-shell 自己的 CMake 里编好的 —— 那两个宏对 .a 的构建不可见，
+        #   所以 .a 里那份永远是 DPT_EXPECT_NC=0 的空实现。
+        #   实测：从 .a 取出该 .o 是 3,176 B、无任何 sha256 引用；
+        #   而带哈希编译应为 5,048 B。也就是说宏传进消费方 CMake【没用】。
+        #   做法：跳过它，改由下面拷源码进壳工程重编（宏就能生效）。
+        dpt_peer_verify.c.o) _skip_peer=1 ;;
         # 壳自己的成员：.o 直接作为链接输入
         *)      "$_ar_bin" p "$_a" "$_m" > "$_core_dir/$_m" 2>/dev/null \
                   && _n_core=$((_n_core+1)) ;;
@@ -2383,7 +2418,9 @@ file(GLOB THIRD_LIBS      "${CMAKE_CURRENT_SOURCE_DIR}/lib/*.a")
 
 add_library(xixin SHARED ${D2C_SOURCES} ${SHELL_CORE_OBJS})
 set_target_properties(xixin PROPERTIES LINK_DEPENDS "${SHELL_CORE_OBJS}")
-target_include_directories(xixin PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/jni")
+target_include_directories(xixin PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/jni"
+    "${CMAKE_CURRENT_SOURCE_DIR}/jni/mbedtls_include")
 
 # ── nc 完整性校验（P0，2026-12-09）─────────────────────────────────
 # 由 protect.sh 逐 ABI 传入（基准 = 本 ABI 这次构建产出的 libnc.so 的 SHA256）。
