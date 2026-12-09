@@ -91,14 +91,35 @@ def main():
         raw = fp.read()
 
     # 去掉注释行（`#` 开头）——注释里提到 $VAR 不应算使用
+    #
+    # ⚠️⚠️ 还要跳过【heredoc 正文】（2026-12-09 加）：
+    #    protect.sh 里有大量 `cat > X <<'EOF' ... EOF` 块，写的是
+    #    Android.mk / CMakeLists.txt / Java / C 源码。那些语言的变量语法
+    #    与 shell 无关（CMake 的 ${DPT_EXPECT_NC} 是 CMake 变量），
+    #    但本检查器会当成 shell 变量并报「赋值早于使用」——纯误报，
+    #    且会逼着业务代码为了过检查而写成反自然的形态（已踩过）。
+    #    heredoc 正文不是 shell 代码，应当整体跳过。
     lines = raw.split('\n')
     code_lines = []
+    hd_end = None          # 非 None 表示正在 heredoc 正文里，值是结束标记
     for i, ln in enumerate(lines):
+        if hd_end is not None:
+            if ln.strip() == hd_end:
+                hd_end = None
+            code_lines.append((i, ''))
+            continue
         st = ln.strip()
         if st.startswith('#'):
             code_lines.append((i, ''))
-        else:
+            continue
+        # 检测 heredoc 起始：<<'EOF' / <<EOF / <<-EOF / <<"EOF"
+        m = re.search(r'<<-?\s*[\'"]?([A-Za-z_][A-Za-z0-9_]*)[\'"]?', ln)
+        if m:
+            hd_end = m.group(1)
+            # 起始行本身仍是 shell（可能有 cat > "$x" 这类），保留
             code_lines.append((i, ln))
+            continue
+        code_lines.append((i, ln))
 
     print("[1/3] 提取变量赋值点")
     # 赋值形态：VAR=... / VAR+=... / local VAR= / readonly VAR= / declare VAR=
