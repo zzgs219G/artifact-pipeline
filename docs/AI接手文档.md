@@ -514,11 +514,16 @@ CI 的 `setup-toolchain` action 会校验，源码形态会直接失败：
 | 本地 Termux 产出坏 so 的根因 | 22 字节 SIMD 栈偏移差异，原因未查清。见 §8.4.1 |
 | **ChaCha20 真机耗时** | 未单独测量。TotalTime 差异在噪声内 —— 只能说"没有可测的代价"，不能说"更快" |
 | ChaCha20 SIMD | 未做。v7a 的 NEON 是可选扩展，且 §8.4.1 的 SIMD 栈布局问题未查清 |
+| **壳的签名校验走弱路径（可被 hook）** | `JniBridge.clinit()` → `veritySignature()` → `verifyAppSignature()`（`dpt_risk.cpp`）经 `PackageManager.getPackageInfo` → `SigningInfo.getApkContentsSigners` 取证书，**全程 Java 接口**，hook 这三处即可绕过。⚠️ 同一个壳里已有强实现 `dpt_cert_first_signer()`（`dpt_cert.c`：`open` APK + 解析 EOCD/Signing Block/v2-v3，**只依赖 `open`/`pread`**，且已被 `dpt.cpp:1082`、`dpt_keyladder.c:1001` 使用）。改法：`veritySignature` 改用 `dpt_cert_first_signer` 取 DER + SHA256 比对，不需要 `JNIEnv`，也就不必依赖 1467 个 `<clinit>` 反射注入触发。**对比**：nox 侧 `sig_collect_fp()` 是 6 路直读 + 内联 svc 交叉比对（真机日志 `ok=6/6 mismatch=0`），那才是抗 hook 的 |
+| **`load_peer_lib("nc")` 必然失败** | 壳 `JNI_OnLoad` 里 `System.loadLibrary("nc")` 的调用栈只有 `core-oj.jar`，走 ART 的 APEX namespace → `dlopen failed`。nc 实际是被业务 dex 带起来的（`caller=code_cache/xixin_dexes.zip`）。两个可行修法见 `壳防御改造方案.md` §3.5：绝对路径 dlopen / 推迟到 attachBaseContext 之后。⚠️ 由此 `dpt_peer_verify_nc` 即使打开 `DPT_EXPECT_NC` 也无效（那时 nc 还没加载） |
+| **「删壳必崩」「删 nc 必崩」未单独实测** | 运行时栈已证明壳里的 `onCreate` 在跑、并反射调用了 nc 里的 `l۟`；但没做过「解包删 so → 重签 → 装机」这一步。见 `壳防御改造方案.md` §3.7 |
+| **x86 / x86_64 的壳 so 未验证** | 当前构建用 `--exclude-abi` 只出 arm64 + arm。另两个 ABI 的产物从未在真机/模拟器验过 |
 
 ### 千万别做的事
 
 | 别做 | 原因 |
 |---|---|
+| **删壳 dex 里的「垃圾类」（随机包名，如 `CGrt/LDm/lwVhG-N`）** | 它们**不是无用代码**，是壳的完整性哨兵：`dpt_risk.cpp:216` 的 `junkCodeDexProtect()` 在壳初始化时 `FindClass(g_shell_config.junk_cls_name)`，**找不到就 `dpt_die_3()`**。看着像诱饵（类里全是 `throw NPE`/`System.exit`，必然无调用者），但删了 App 直接起不来。名称由 `JunkCodeGenerator`（dpt 上游 `ecad43e` 2025-05-05 引入）在加壳时随机生成，每次构建不同 —— 别按上一次的包名去 grep |
 | **本地 Termux 构建后装机验证** | 产物必 SIGILL，连纯 sigcheck 也崩。见 §8.4.1 |
 | 删 Java 桩代码 | **已归档**（2026-11-22，`docs/备份/java桩-归档-2026-11-22/`），`stub_impl` 选项已从 schema 删除。`--dex2c-stub` 联动实现保留给将来的 Java 插桩模块 |
 | 给 `nc_strdec.c` 加计算量来"提升强度" | 加轮数不解决可逆性，白慢 |
