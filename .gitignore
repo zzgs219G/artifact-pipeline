@@ -59,3 +59,4 @@ scripts/uncheck/tools/*.class
 #
 # / 开头锚定仓库根，避免误伤其它同名目录。
 /.tmp/
+simtest/
