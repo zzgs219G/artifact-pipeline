@@ -242,5 +242,46 @@ try:
 except M.ElfError as exc:
     check('拒绝大端', '小端' in str(exc), str(exc))
 
+print('\n═══ 8. 段名被抹零的 so（加固壳常见，实测 12/758 个真实样本）═══')
+# 把 build_elf 造出来的 so 的段名全部抹成 name_off=0，模拟加固壳
+import copy
+raw_named = build_elf(True, needed=('libc.so',))
+e = M.Elf(raw_named)
+buf = bytearray(raw_named)
+shoff = e.shoff
+for i in range(e.shnum):
+    struct.pack_into('<I', buf, shoff + i * e.shentsize, 0)   # name_off = 0
+raw_anon = bytes(buf)
+ea = M.Elf(raw_anon)
+check('段名全空仍能解析', len(ea._secs) == e.shnum, f'{len(ea._secs)} vs {e.shnum}')
+check('按名字查不到 .dynstr', ea.sec.get('.dynstr') is None)
+check('按 DT_STRTAB 能反查到 dynstr',
+      ea.dynstr_info()['off'] == e.dynstr_info()['off'],
+      f"{ea.dynstr_info()['off']} vs {e.dynstr_info()['off']}")
+o_anon, how_anon = M.inject(raw_anon, 'libnc.so')
+eb = M.Elf(o_anon)
+check('无名段 so 也能注入', 'libnc.so' in eb.needed(), eb.needed())
+check('无名段 so 保留原 NEEDED', 'libc.so' in eb.needed(), eb.needed())
+check('无名段 so 幂等', M.inject(o_anon, 'libnc.so')[0] is o_anon)
+
+print('\n═══ 9. 字符串表被剥离（连 DT_STRTAB 都没有）═══')
+# 真正的「字符串表被剥离」是两件事【同时】成立：
+#   ① 段名被抹零（读不到 .dynstr 这个名字）
+#   ② DT_STRTAB 也没了（反查不到）
+# 缺一不可 —— 只抹 DT_STRTAB 时仍能走段表分支（实测真实样本
+# libSecShell.so 就是两者同时满足才无解）。
+buf2 = bytearray(build_elf(True, needed=('libc.so',)))
+e2 = M.Elf(bytes(buf2))
+for i in range(e2.shnum):
+    struct.pack_into('<I', buf2, e2.shoff + i * e2.shentsize, 0)   # 抹段名
+for o, t, v in e2.dyn_entries():
+    if t == M.DT_STRTAB:
+        struct.pack_into('<qQ', buf2, o, 24, 0)             # 24 = DT_BIND_NOW
+try:
+    M.inject(bytes(buf2), 'libnc.so')
+    check('缺 DT_STRTAB 应拒绝', False, '没有抛异常')
+except M.ElfError as exc:
+    check('缺 DT_STRTAB 应拒绝', 'DT_STRTAB' in str(exc), str(exc))
+
 print(f'\n{"─" * 50}\n通过 {_pass}，失败 {_fail}')
 sys.exit(0 if _fail == 0 else 1)

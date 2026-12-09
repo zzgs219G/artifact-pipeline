@@ -55,7 +55,10 @@ import sys
 
 # DT_*
 DT_NULL, DT_NEEDED, DT_STRTAB, DT_STRSZ = 0, 1, 5, 10
+DT_SONAME = 14
 PT_LOAD, PT_DYNAMIC = 1, 2
+# 段类型（SHT_*）—— 段名被抹掉的 so 只能靠它认段
+SHT_STRTAB, SHT_DYNAMIC = 3, 6
 
 
 class ElfError(Exception):
@@ -93,6 +96,7 @@ class Elf:
                            f'文件只有 {len(data)} B')
         if self.phnum and self.phoff + self.phnum * self.phentsize > len(data):
             raise ElfError('程序头表越界（文件不完整）')
+        self._secs = []
         self._read_sections()
 
     # ── 段头表 ────────────────────────────────────────────────────
@@ -113,7 +117,8 @@ class Elf:
             e = d.find(b'\0', shstr_off + nmoff)
             if e < 0:
                 continue
-            nm = d[shstr_off + nmoff:e].decode('ascii', 'replace')
+            nm = (d[shstr_off + nmoff:e].decode('ascii', 'replace')
+                  if e >= 0 and nmoff < len(d) - shstr_off else '')
             typ = struct.unpack_from('<I', d, o + 0x04)[0]
             if self.is64:
                 addr = struct.unpack_from('<Q', d, o + 0x10)[0]
@@ -124,8 +129,26 @@ class Elf:
                 off = struct.unpack_from('<I', d, o + 0x10)[0]
                 size = struct.unpack_from('<I', d, o + 0x14)[0]
             # SHT_NOBITS(8) 在文件里没有内容
-            self.sec[nm] = dict(hdr=o, type=typ, addr=addr, off=off, size=size,
-                                has_data=(typ != 8 and size > 0))
+            entry = dict(hdr=o, type=typ, addr=addr, off=off, size=size,
+                         has_data=(typ != 8 and size > 0), name=nm)
+            self._secs.append(entry)
+            if nm:
+                # ⚠️ 名字为空时【绝不能】用空串当键：加固壳 so 的段名被
+                # 全部抹零，用 '' 当键会让 25 个段互相覆盖成 1 个（实测踩过）。
+                self.sec[nm] = entry
+
+    def sec_by_type(self, sh_type: int):
+        """按段类型找，不依赖名字。
+
+        ⚠️ 必须支持这条路：加固壳 so 常把段头表的 name 全部置 0
+        （实测样本：libsupport.so / libSecShell.so 等 12 个真实 so，
+        段名全空，readelf -S 读不出任何名字）。这类 so 的 PT_DYNAMIC
+        和 .dynamic/.dynstr 内容完好，只是名字被抹掉 —— 照样能注入。
+        """
+        for s in self._secs:
+            if s['type'] == sh_type and s['has_data']:
+                return s
+        return None
 
     # ── 程序头表 ──────────────────────────────────────────────────
     def segments(self):
@@ -163,6 +186,52 @@ class Elf:
                 return True
         return False
 
+    def dynstr_info(self):
+        """返回 .dynstr 的 {off, size, hdr} —— 名字可用走段表，否则靠 DT_STRTAB。
+
+        段名被抹掉的加固 so（实测 12 个真实样本）只能靠 DT_STRTAB 反查。
+        """
+        sec = self.sec.get('.dynstr')
+        if sec is not None:
+            return sec
+        info = {t: v for _, t, v in self.dyn_entries() if t in (DT_STRTAB, DT_STRSZ)}
+        if DT_STRTAB not in info or DT_STRSZ not in info:
+            raise ElfError('没有 .dynstr 段，且 DT_STRTAB/DT_STRSZ 不全'
+                           '（该 so 的字符串表被剥离/加密，静态注入不可行）')
+        return dict(off=self.offset_of(info[DT_STRTAB]), size=info[DT_STRSZ],
+                    hdr=None, type=SHT_STRTAB, addr=info[DT_STRTAB], has_data=True)
+
+    def next_data_start(self, tail: int) -> int:
+        """`tail` 之后第一个"有内容的东西"的起始偏移。
+
+        用途：算 .dynstr 后面的真实空隙。候选有三种，取最小：
+          ① 段头表起点（它本身在文件尾，也可能夹在中间）
+          ② 程序头表起点
+          ③ 文件里的其它段的起点
+        ⚠️ 不能用"下一个段的 off"就完事：段名被抹掉的加固 so，段表里
+        一堆 name_off=0 的段落，有的 off 字段是 0 或异常值，直接取 min
+        会算出 700 万字节的假空隙（实测踩过）。
+        """
+        cands = [len(self.d)]
+        if self.shoff:
+            cands.append(self.shoff)
+        if self.phoff:
+            cands.append(self.phoff)
+        for s in self._secs:
+            if s['has_data'] and s['off'] > tail:
+                cands.append(s['off'])
+        for s in self.loads():
+            if s['off'] > tail:
+                cands.append(s['off'])
+        return min(cands)
+
+    def offset_of(self, vaddr: int) -> int:
+        """虚拟地址 → 文件偏移（DT_STRTAB 用的是虚址）。"""
+        for s in self.loads():
+            if s['va'] <= vaddr < s['va'] + max(s['fsz'], 1):
+                return s['off'] + (vaddr - s['va'])
+        raise ElfError(f'虚址 0x{vaddr:x} 不在任何 PT_LOAD 内')
+
     def vaddr_of(self, offset: int) -> int:
         """文件偏移 → 虚拟地址（要求该偏移落在某条 LOAD 内）。"""
         for s in self.loads():
@@ -172,10 +241,18 @@ class Elf:
 
     # ── .dynamic ──────────────────────────────────────────────────
     def dyn_entries(self):
-        """[(文件偏移, tag, val)]，含 DT_NULL。"""
-        sec = self.sec.get('.dynamic')
+        """[(文件偏移, tag, val)]，含 DT_NULL。
+
+        段名可用时走 .dynamic 段；名字被抹掉时回落到 SHT_DYNAMIC 类型；
+        再不行走 PT_DYNAMIC（linker 只认程序头，所以这条永远可用）。
+        """
+        sec = self.sec.get('.dynamic') or self.sec_by_type(SHT_DYNAMIC)
         if sec is None:
-            raise ElfError('没有 .dynamic 段')
+            seg = next((s for s in self.segments() if s['type'] == PT_DYNAMIC), None)
+            if seg is None:
+                raise ElfError('没有 .dynamic / PT_DYNAMIC（这不是可加载的 so）')
+            sec = dict(off=seg['off'], size=seg['fsz'], hdr=None, type=SHT_DYNAMIC,
+                       addr=seg['va'], has_data=True)
         out = []
         for k in range(sec['size'] // self.esz):
             o = sec['off'] + k * self.esz
@@ -194,9 +271,20 @@ class Elf:
         （S2 刻意不改段头，避免动更多字节）。此时若按段头 size 截断，
         新加的字符串读不到 → needed() 返回空串 → 幂等判据失效，重复注入。
         """
+        # 名字可用走 .dynstr；被抹掉时用 DT_STRTAB 从 .dynamic 反查
         sec = self.sec.get('.dynstr')
         if sec is None:
-            raise ElfError('没有 .dynstr 段')
+            strtab_va = strsz = None
+            for _, t, v in self.dyn_entries():
+                if t == DT_STRTAB:
+                    strtab_va = v
+                elif t == DT_STRSZ:
+                    strsz = v
+            if strtab_va is None or strsz is None:
+                raise ElfError('没有 .dynstr 段，且 DT_STRTAB/DT_STRSZ 不全')
+            off = self.offset_of(strtab_va)
+            sec = dict(off=off, size=strsz, hdr=None, type=SHT_STRTAB,
+                       addr=strtab_va, has_data=True)
         size = sec['size']
         for _, t, v in self.dyn_entries():
             if t == DT_STRSZ:
@@ -218,8 +306,8 @@ class Elf:
     def gaps(self, min_len: int = 2):
         """段间空隙 [(起始偏移, 长度)]，只保留被 PT_LOAD 覆盖的。
         按长度降序 —— 调用方优先用大空隙。"""
-        real = sorted(((nm, s) for nm, s in self.sec.items() if s['has_data']),
-                      key=lambda x: x[1]['off'])
+        real = sorted(((s['name'] or f'#{i}', s) for i, s in enumerate(self._secs)
+                       if s['has_data']), key=lambda x: x[1]['off'])
         out = []
         for i in range(len(real) - 1):
             nm, a = real[i]
@@ -266,10 +354,9 @@ def inject(data: bytes, name: str):
     if name in ds_names:
         raise ElfError(f'拒绝自依赖：本 so 的 DT_SONAME 就是 {name}')
 
-    ds = e.sec['.dynstr']
+    ds = e.dynstr_info()          # 段名被抹掉时也能拿到 off/size
     raw_name = name.encode('ascii') + b'\0'
     ents = e.dyn_entries()
-    # 目标 DT_NEEDED 值 = 名字在 .dynstr 内的偏移
     nulls = [o for o, t, _ in ents if t == DT_NULL]
 
     # ── S2 已下线（2026-12-09）─────────────────────────────────
@@ -348,12 +435,32 @@ def inject(data: bytes, name: str):
         struct.pack_into('<I', d, last['hdr'] + 0x10, new_fsz)
         struct.pack_into('<I', d, last['hdr'] + 0x14, new_msz)
 
-    # 段头同步（只影响 readelf 显示）
+    # 段头同步（只影响 readelf 显示，运行期不读段表）
+    #
+    # ⚠️ 只同步"段头与程序头本来就一致"的段。加固壳 so 里段表常被做手脚
+    # （名字抹零、SHT_DYNAMIC 的 off 与 PT_DYNAMIC 不一致），此时若强行同步
+    # 会制造出 "section header and PT_DYNAMIC program header disagree" 的
+    # 新 warning —— 而原文件本来没有。宁可不动它，也不要凭空造出差异。
     for key, off, va, sz in (('.dynstr', new_str_off, new_str_va, len(new_str)),
                              ('.dynamic', new_dy_off, new_dy_va, new_dy_sz)):
         sec = e.sec.get(key)
         if sec is None:
+            # 段名被抹掉了 —— 按类型 + 与程序头吻合来反查
+            if key == '.dynamic':
+                sec = next((v for v in e._secs
+                            if v['type'] == SHT_DYNAMIC and v['has_data']
+                            and v['off'] == dyn_seg['off']
+                            and v['size'] == dyn_seg['fsz']), None)
+            else:
+                sec = next((v for v in e._secs
+                            if v['type'] == SHT_STRTAB and v['has_data']
+                            and v['off'] == ds['off']), None)
+        if sec is None or sec.get('hdr') is None:
             continue
+        if key == '.dynamic':
+            # 段头描述的区间必须与 PT_DYNAMIC 完全吻合才敢同步
+            if not (sec['off'] == dyn_seg['off'] and sec['size'] == dyn_seg['fsz']):
+                continue
         if e.is64:
             struct.pack_into('<Q', d, sec['hdr'] + 0x10, va)
             struct.pack_into('<Q', d, sec['hdr'] + 0x18, off)
@@ -404,9 +511,10 @@ def main() -> int:
                 if name in e.needed():
                     print(f'  {p}: S1 已有')
                     continue
-                tail = e.sec['.dynstr']['off'] + e.sec['.dynstr']['size']
-                nxt = min((s['off'] for nm, s in e.sec.items()
-                           if s['has_data'] and s['off'] > tail), default=len(e.d))
+                _ds_off = e.offset_of(next(v for _, t, v in e.dyn_entries()
+                                           if t == DT_STRTAB))
+                tail = _ds_off + len(e.dynstr())
+                nxt = e.next_data_start(tail)
                 gaps = e.gaps()
                 print(f'  {p}: dynstr 尾隙={nxt-tail}B  '
                       f'可用空隙={sum(g[1] for g in gaps)}B/{len(gaps)}处  '
