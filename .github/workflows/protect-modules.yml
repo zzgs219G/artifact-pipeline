@@ -61,6 +61,11 @@ on:
         required: false
         type: boolean
         default: false
+      hide_load:
+        description: '【实验】用 DT_NEEDED 替代 loadLibrary 插桩：dex 里不出现 System.loadLibrary("nc")，改由 linker 在加载业务 so 时自动带起 libnc.so。产物断言会校验真的挂上了'
+        required: false
+        type: boolean
+        default: false
       no_lock:
         description: '【测试用】跳过 so 锁箱（.ncx/.ncxr/.ncxh 保持明文）。产物能跑但静态可读，不可发给终端用户'
         required: false
@@ -908,6 +913,9 @@ jobs:
       # 为什么用 env 而不是 CLI 参数：它不该出现在 protect.sh 的
       # usage 里（那会让人以为它是正式选项），也不进 config-schema
       # （App 端看不到，不会被误勾）。
+      # NC_HIDE_LOAD（2026-12-10）：用 DT_NEEDED 替代 loadLibrary 插桩。
+      # 见 protect.sh 里 NC_HIDE_LOAD 的注释（三处改动 + 四条纪律）。
+      NC_HIDE_LOAD: ${{ inputs.hide_load && '1' || '0' }}
       TMP_NOLOCK: ${{ inputs.no_lock && '1' || '0' }}
       # 与 TMP_NOLOCK 不是一回事：这个连 nox 的 .c 都不编进 so。
       # 见 protect.sh 里 TMP_NONOX 的注释（量模块体积用的那一段）。
