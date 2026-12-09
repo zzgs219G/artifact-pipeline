@@ -675,6 +675,26 @@ if [[ $WANT_ENGINE -eq 1 ]]; then
   # CLI: -i/-o 旗标式且 -o 必填(no-build 下 -o 不落地产物,传哑值),
   # 另传 --allow-global 对齐规则语义、--disable-signing 防御性关签名(no-build 下本就不执行)。
   #
+  # ── --string-table：抽取名单密文化（2026-12-09 补，此前一直漏传）─────
+  # 不加这个，生成的 C++ 里 D2C_RESOLVE_* / FindClass / RegisterNatives 的
+  # 类名/方法名/签名全是明文字面量，`strings libxixin.so` 直接拿到完整抽取
+  # 名单 —— 等于把 compiled_methods.txt 原样交付，削掉"代码进 so 就看不见"
+  # 这个卖点。实测本仓产物（未开时）壳 so 里有 10 条类描述符 + 16 条签名，
+  # 反汇编 onCreate 能直接读出三元组：
+  #     android/app/Activity + getIntent + ()Landroid/content/Intent;
+  #
+  # 引擎 v1.0.6 已实现（提交 1ac9cb6，dex2c/strings.py），但 --string-table
+  # 默认 False，本脚本一直没传 → 等于没生效。实测样本 5 类 33 方法：
+  # so 53,632 → 61,192 B（+14.1%），明文类名/签名归零。
+  #
+  # ⚠️ 它和 --obfuscate 是两回事，别混：
+  #    --string-table → 集中密文表 + 单个 noinline 解密函数（基础设施字符串，
+  #                     数量大，几千个调用点）
+  #    --obfuscate    → AY_OBFUSCATE（每个调用点各带一份 thread_local 解密代码，
+  #                     只适合数量少的业务字符串常量）
+  # 引擎侧实测过：用 AY_OBFUSCATE 处理基础设施字符串，4674 个调用点会让
+  # so 从 696 KB 涨到 6.2 MB（8.93 倍），所以那边没用它。
+  #
   # ── --dynamic-register：业务方法名不进 .dynsym（2026-11-02）────────────
   # 不开这个开关时 writer.py:111 生成 `extern "C" JNIEXPORT ... Java_xxx`，
   # 而 JNIEXPORT 自带 visibility("default") → 对 -fvisibility=hidden 免疫 →
@@ -711,6 +731,7 @@ if [[ $WANT_ENGINE -eq 1 ]]; then
     --no-build \
     --disable-signing \
     --allow-global \
+    --string-table \
     ${_D2C_REG_ARG:+"$_D2C_REG_ARG"} \
     --filter "$DCC_FILTER"
 
