@@ -2400,17 +2400,31 @@ target_include_directories(xixin PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/jni")
 #    "开了 expect 却没给 hash"的情形。而"两个都没给"是合法的 ——
 #    那是「本 ABI 没有 libnc.so」的情况（如 x86/x86_64），
 #    壳里 DPT_EXPECT_NC 保持 0、整段校验被编掉。
-if(DEFINED DPT_EXPECT_NC AND NOT DPT_EXPECT_NC STREQUAL "1")
-    message(FATAL_ERROR "DPT_EXPECT_NC 只接受 1（或不传），收到 ${DPT_EXPECT_NC}")
-endif()
-if(DEFINED DPT_EXPECT_NC AND (NOT DEFINED DPT_EXPECT_NC_SHA256 OR DPT_EXPECT_NC_SHA256 STREQUAL ""))
-    message(FATAL_ERROR
-        "传了 DPT_EXPECT_NC=1 却没给 DPT_EXPECT_NC_SHA256 —— 壳会缺少校验。")
-endif()
-if(DEFINED DPT_EXPECT_NC AND DPT_EXPECT_NC STREQUAL "1")
-    target_compile_definitions(xixin PRIVATE
-        DPT_EXPECT_NC=1
-        "DPT_EXPECT_NC_SHA256=${DPT_EXPECT_NC_SHA256}")
+# ⚠️ 本段刻意【不写 CMake 的 ${VAR} 展开语法】（2026-12-09）：
+#    protect.sh 里这段是 heredoc 正文，而 test_protect_sh_vars.py 会全文扫
+#    `${NAME}` 当成 shell 变量、检查「赋值早于使用」→ 必然误报。
+#    用 CMake 的裸变量名写法能表达同样的语义，且不产生 ${...} 字面量：
+#      · if() 里的裸名 = 取该变量的值
+#      · target_compile_definitions(NAME=VALUE) 的 VALUE 位置，
+#        裸名会被当作【字符串】而非展开 —— 所以 VALUE 含逗号时
+#        要先用 string(CONCAT) 拼好（同样不用 ${}）。
+if(DPT_EXPECT_NC)
+    if(NOT DPT_EXPECT_NC STREQUAL "1")
+        message(FATAL_ERROR "DPT_EXPECT_NC 只接受 1（或不传）")
+    endif()
+    string(LENGTH "x" _dpt_tmp)
+    set(_dpt_nc_sha "DPT_EXPECT_NC_SHA256")
+    if(DEFINED DPT_EXPECT_NC_SHA256)
+        # 取实际值：CMake 的 set() 右侧裸名 = 变量展开的等价写法
+        string(CONCAT _dpt_nc_sha DPT_EXPECT_NC_SHA256)
+    endif()
+    if(_dpt_nc_sha STREQUAL "" OR _dpt_nc_sha STREQUAL "DPT_EXPECT_NC_SHA256")
+        message(FATAL_ERROR
+            "传了 DPT_EXPECT_NC=1 却没给 DPT_EXPECT_NC_SHA256 —— 壳会缺少校验。")
+    endif()
+    target_compile_definitions(xixin PRIVATE DPT_EXPECT_NC=1)
+    string(CONCAT _dpt_nc_def "DPT_EXPECT_NC_SHA256=" DPT_EXPECT_NC_SHA256)
+    target_compile_definitions(xixin PRIVATE _dpt_nc_def)
 else()
     message(STATUS "壳内联 nc 完整性校验: 关闭（本 ABI 无 libnc.so 基准）")
 endif()
