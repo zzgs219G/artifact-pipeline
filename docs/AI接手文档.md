@@ -519,6 +519,7 @@ CI 的 `setup-toolchain` action 会校验，源码形态会直接失败：
 | **`load_peer_lib("nc")` 必然失败** | 壳 `JNI_OnLoad` 里 `System.loadLibrary("nc")` 的调用栈只有 `core-oj.jar`，走 ART 的 APEX namespace → `dlopen failed`。nc 实际是被业务 dex 带起来的（`caller=code_cache/xixin_dexes.zip`）。两个可行修法见 `壳防御改造方案.md` §3.5：绝对路径 dlopen / 推迟到 attachBaseContext 之后。⚠️ 由此 `dpt_peer_verify_nc` 即使打开 `DPT_EXPECT_NC` 也无效（那时 nc 还没加载） |
 | **「删壳必崩」「删 nc 必崩」未单独实测** | 运行时栈已证明壳里的 `onCreate` 在跑、并反射调用了 nc 里的 `l۟`；但没做过「解包删 so → 重签 → 装机」这一步。见 `壳防御改造方案.md` §3.7 |
 | **x86 / x86_64 的壳 so 未验证** | 当前构建用 `--exclude-abi` 只出 arm64 + arm。另两个 ABI 的产物从未在真机/模拟器验过 |
+| ~~Java→Native 心跳的误杀风险~~ → **已默认关闭（2026-12-09）** | 原设计想堵「删 `Guard.c()` 调用 → so 不加载 → 全防失效」，但**堵不住**：武装点在 so 的 constructor，攻击者把 `loadLibrary` 一起删掉时 so 根本不加载、`armed==0` 判定直接放行（`nc_link.c` 的防御性兜底）。而代价是实打实的 —— **后台冻结 / doze / GC 停顿 > 8s 就 SIGABRT**，是唯一的「用一会后闪退」来源；历史上还造成过「`Guard$1` → `NoClassDefFoundError` → 反复重启进不去主页」（2026-11-22）与「5s 宽限误杀冷启动超 5 秒设备」（2026-10-16）。<br>**关闭方式**：C 侧开关落在 `nc_link.c`——它是心跳的唯一实现点（武装/喂食/判定三个函数都在那），关闭时三个函数为空实现或恒返回 0，**符号保留**（`env_check.c` 用 weak 声明调用，符号缺失会跳 PLT→0 → SIGSEGV，2026-11-08 真机实证）。`env_check.c` 一行未改，保持「纯环境检测」职责。Java 侧由 `inject-javacheck.py` 读同名环境变量决定：关闭时**不生成 `Guard$Hb`、剥掉 `heartbeat`/`startHeartbeat` 调用**，剥离失败直接 raise（宁可构建失败也不留半个协议）。<br>**恢复**：`NC_ENABLE_HEARTBEAT=1`，两侧必须同开同关。测试已按开关派生期望（关闭注入 2 类 / 开启 3 类）。 |
 
 ### 千万别做的事
 
