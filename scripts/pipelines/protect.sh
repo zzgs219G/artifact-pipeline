@@ -2400,31 +2400,30 @@ target_include_directories(xixin PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/jni")
 #    "开了 expect 却没给 hash"的情形。而"两个都没给"是合法的 ——
 #    那是「本 ABI 没有 libnc.so」的情况（如 x86/x86_64），
 #    壳里 DPT_EXPECT_NC 保持 0、整段校验被编掉。
-# ⚠️ 本段刻意【不写 CMake 的 ${VAR} 展开语法】（2026-12-09）：
-#    protect.sh 里这段是 heredoc 正文，而 test_protect_sh_vars.py 会全文扫
-#    `${NAME}` 当成 shell 变量、检查「赋值早于使用」→ 必然误报。
-#    用 CMake 的裸变量名写法能表达同样的语义，且不产生 ${...} 字面量：
-#      · if() 里的裸名 = 取该变量的值
-#      · target_compile_definitions(NAME=VALUE) 的 VALUE 位置，
-#        裸名会被当作【字符串】而非展开 —— 所以 VALUE 含逗号时
-#        要先用 string(CONCAT) 拼好（同样不用 ${}）。
-if(DPT_EXPECT_NC)
+# ── 壳内联 nc 完整性校验（P0，2026-12-09）────────────────────────
+# 由 protect.sh 逐 ABI 传入（基准 = 本 ABI 这次构建产出的 libnc.so 的 SHA256）。
+# 壳在 JNI_OnLoad 里核对 nc 的存在性 + 哈希，不符则 fail-closed。
+#
+# ⚠️ 用编译期常量而不是读 config：它落在 .text，而 .text 有 CRC32 自绑定
+#    （master = SHA256(seed ‖ CRC32(.text) ‖ bid)）→ 攻击者改这个检查
+#    就解不开自己的 .bitcode。这是「删个 so 就绕过」与「必须提供正确 so」
+#    之间的那道门槛。
+#
+# ⚠️ 两个变量必须成对：dpt_peer_verify.c 有 #error 拦住
+#    「开了 expect 却没给 hash」。而「都没给」是合法的 ——
+#    那是「本 ABI 没有 libnc.so」的情况（x86/x86_64 走 dpt 自带通用 so），
+#    此时 DPT_EXPECT_NC 保持 0、整段校验被编掉。
+if(DEFINED DPT_EXPECT_NC)
     if(NOT DPT_EXPECT_NC STREQUAL "1")
-        message(FATAL_ERROR "DPT_EXPECT_NC 只接受 1（或不传）")
+        message(FATAL_ERROR "DPT_EXPECT_NC 只接受 1（或不传），收到 ${DPT_EXPECT_NC}")
     endif()
-    string(LENGTH "x" _dpt_tmp)
-    set(_dpt_nc_sha "DPT_EXPECT_NC_SHA256")
-    if(DEFINED DPT_EXPECT_NC_SHA256)
-        # 取实际值：CMake 的 set() 右侧裸名 = 变量展开的等价写法
-        string(CONCAT _dpt_nc_sha DPT_EXPECT_NC_SHA256)
-    endif()
-    if(_dpt_nc_sha STREQUAL "" OR _dpt_nc_sha STREQUAL "DPT_EXPECT_NC_SHA256")
+    if(NOT DEFINED DPT_EXPECT_NC_SHA256 OR DPT_EXPECT_NC_SHA256 STREQUAL "")
         message(FATAL_ERROR
             "传了 DPT_EXPECT_NC=1 却没给 DPT_EXPECT_NC_SHA256 —— 壳会缺少校验。")
     endif()
-    target_compile_definitions(xixin PRIVATE DPT_EXPECT_NC=1)
-    string(CONCAT _dpt_nc_def "DPT_EXPECT_NC_SHA256=" DPT_EXPECT_NC_SHA256)
-    target_compile_definitions(xixin PRIVATE _dpt_nc_def)
+    target_compile_definitions(xixin PRIVATE
+        DPT_EXPECT_NC=1
+        "DPT_EXPECT_NC_SHA256=${DPT_EXPECT_NC_SHA256}")
 else()
     message(STATUS "壳内联 nc 完整性校验: 关闭（本 ABI 无 libnc.so 基准）")
 endif()
