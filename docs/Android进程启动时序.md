@@ -19,6 +19,15 @@
 
 想要更隐蔽，只能换**同一时机或更早**的挂载点 —— 换到更晚的点是净损失。
 
+> **本文两部分，别混读：**
+> · §1~§6 讲 **Android 系统**的时序 —— 回答"我们的注入点能挂在哪"；
+> · **§7 讲我们产物自己的时序** —— 装上加固包后，壳 so / nc / dex /
+>   assets 按什么顺序加载、各自跑到哪一步。数据来自真机 logcat
+>   （`scripts/dev/trace-startup.sh`），不是推演。
+>
+> §7 记录了**两个已确认的缺陷**：壳的 `load_peer_lib("nc")` 必然失败
+> （namespace 不匹配），以及由此导致 `dpt_peer_verify_nc` 即使接线也无效。
+
 ---
 
 ## 1. 完整时序（进程启动 → 首页可见）
@@ -155,3 +164,113 @@ public class X extends androidx.core.app.CoreComponentFactory {
 | ❌ 挂在 `Activity.onCreate` 足够早 | 太晚。`Application.onCreate` 和 Provider 都已经跑完了 |
 | ❌ `<clinit>` 和 `onCreate` 双保险，`<clinit>` 是冗余 | 不冗余。`<clinit>` 覆盖「Application 类自己的静态初始化」，比任何 Application 方法都早 |
 | ❌ 注入点越早，能拦的越多 | 时序只是前提。能拦什么取决于 hook 了哪些接口（见 §3） |
+
+---
+
+## 7. 加固包的运行期时序（2026-12-09 真机实测）
+
+§1 讲的是**系统**的时序，回答"能挂在哪"。本节讲的是**我们产物**装上后
+实际发生了什么 —— 两者不是一回事。
+
+数据来源：`scripts/dev/trace-startup.sh com.xixin.box .MainActivity <serial>`
+在 Xiaomi 2602BRT18C / Android 17 / arm64 上抓的 logcat（ART 的
+`nativeloader` 标签 + 壳/nc 自己的日志）。
+
+### 7.1 实际顺序
+
+```
+① zygote fork → ActivityThread.main()
+    com.xixin.box: Process 30422 created
+
+② ClassLoader 配置（ART nativeloader）
+    Configuring clns-10 for other apk ...base.apk
+      library_path = .../lib/arm64 : ...base.apk!/lib/arm64-v8a
+      permitted_path = /data:/mnt/expand:/data/user/0/com.xixin.box
+
+③ 壳 so 加载（从 dpt-libs，不是从 lib/）
+    nativeloader: Load /data/user/0/com.xixin.box/dpt-libs/arm64/libxixin.so
+                  using class loader ns clns-10 : ok
+
+④ 壳的 JNI_OnLoad
+    ├─ read_shell_config(assets/xixin_config)
+    ├─ 密钥派生成功：
+    │    dpt_native: [kl] apk=... cert_len=666 crc_rc=0
+    │                text_crc=0x799952c1 derive_rc=0
+    │    （= 证书 DER + CRC32(.text) + seed → master → 段密钥）
+    ├─ load_peer_lib("nc")                       ❌ 失败（见 §7.2）
+    │    nativeloader: Load libnc.so using **APEX ns com_android_art**
+    │                  for caller core-oj.jar → dlopen failed: not found
+    │    dpt_native: peer lib(nc) not loaded — its constructor defence will NOT run
+    └─ JNI_OnLoad 返回 JNI_VERSION_1_6
+
+⑤ libnc.so 由【业务路径】加载（不是壳）
+    nativeloader: Load .../lib/arm64/libnc.so using class loader ns clns-10
+                  (caller=/data/user/0/com.xixin.box/code_cache/xixin_dexes.zip) : ok
+
+⑥ nc 的防御链（nox 侧，完整在跑）
+    nc: 【成功】APK 已打开 / maps 直接定位到 APK
+    nc: 【数据】多路取证书 ok=6/6 mismatch=0
+         4 条路径各有：open / openat / openat64 / svc / syscall
+    nc: actual_fp=d82e48dae7ce6268ebcefd61feb8128fdf1a55f574cbbbc788db7be4491b689e
+    nc: 【流程】so 已加载,进入签名校验 sig_verify
+
+⑦ xxxApplication.attachBaseContext → Application.onCreate
+    （壳 so 里的 dex2c 转译方法）
+
+⑧ Activity.performCreate → MainActivity.onCreate（壳 so）
+    栈里可见：com.xixin.box.MainActivity.onCreate:-2
+              com.xixin.box.MainActivity.l۟:-2
+    ↓ onCreate 反射调用 l۟（libnc.so，已在 ⑥ 注册）
+    ↓ l۟ 解 assets/xixin_data → 还原业务 dex
+```
+
+### 7.2 已知缺陷：壳加载 nc 这条链没生效
+
+`dpt.cpp` 的 `load_peer_lib` 用 `System.loadLibrary("nc")`，实测必失败：
+
+```
+Load libnc.so using APEX ns com_android_art for caller core-oj.jar
+  → dlopen failed: library "libnc.so" not found
+```
+
+**根因**：`System.loadLibrary` 依赖**调用栈上的 classloader 上下文**决定
+namespace。壳的 `JNI_OnLoad` 由 ART 直接调用，栈上只有 `core-oj.jar`，
+于是走了 ART 自己的 APEX namespace，那里没有 App 的 `libnc.so`。
+
+**后果**：
+
+| 影响 | 说明 |
+|---|---|
+| nc 的 constructor 防御不由壳触发 | nc 是被业务路径（⑤）带起来的 |
+| `dpt_peer_verify_nc` 即使接线也无效 | 它想在壳的 JNI_OnLoad 里校验 nc 的 SHA256，但**那时 nc 还没加载、路径也拿不到** |
+
+可行修法（未实施，需单独决策）：
+
+- **绝对路径 dlopen**：从壳自身路径（`dladdr`）推出 `lib/arm64/libnc.so`，
+  直接 `dlopen("<绝对路径>", RTLD_NOW)`，绕开 namespace 查找
+- **推迟加载**：不在 JNI_OnLoad 里做，改由 `attachBaseContext` 之后的某个
+  时点触发（那时 App classloader 已就绪）
+
+⚠️ 但要注意：**nc 现在是被业务 dex 正常带起来的**（⑤ 就是 ok 的），
+所以"删 nc 会崩"这条依赖**依然成立** —— 只是不经过壳。
+
+### 7.3 怎么自己抓一遍
+
+```bash
+# 设备连上后
+scripts/dev/trace-startup.sh <包名> [Activity简名] [设备序列号]
+
+# 例
+scripts/dev/trace-startup.sh com.xixin.box .MainActivity 192.168.1.5:42647
+```
+
+输出 5 段（so 加载 / JNI 入口 / 加固设施日志 / 失败项 / 存活状态），
+原始完整 logcat 存到 `./startup-<pkg>-<时间>.log`，同时推一份到设备
+`/sdcard/Download/`。
+
+**它能证明什么**：so 的实际加载顺序、namespace、壳/nc 各自的防御链是否
+真的执行、有没有 `UnsatisfiedLinkError`。
+
+**它不能证明什么**：壳/nc 内部的细粒度步骤（那些是 `DLOGI`，Release 构建
+被 `LOGGING_DISABLE` 编掉了）。要看细粒度得另编一版打开日志的包。
+
