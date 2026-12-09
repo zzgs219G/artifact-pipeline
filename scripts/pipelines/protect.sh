@@ -2169,6 +2169,16 @@ ndk_build "$WORK/project" 2>&1 | tee "$WORK/ndk-build.log"
 
 _size_report "编译后"
 
+# ── STEP 5: 解包 → smali 处理 → 放 so → 回编（全组合只做这一次） ────
+# ── STEP 5: 解包 → smali 处理 → 放 so → 回编（全组合只做这一次） ────
+# 联动路径(stringenc↔dex2c)必须解【前置加密后的 APK'】而非原始 IN_APK ——
+# stringenc 已在 STEP2 前跑完并回编成 APK',解原始包会把密文+桩全部丢掉,
+# 只剩 mark-native 把 dn() 改壳后指向一个不存在的桩类 → UnsatisfiedLinkError。
+STEP5_APK="$IN_APK"
+if [[ $LINK_STUB -eq 1 ]]; then
+  STEP5_APK="$WORK/pre-encrypted.apk"
+fi
+
 log_step 5 6 "解包注入重打包"
 repack_unpack "$WORK/decompiled" "$STEP5_APK"
 
@@ -3135,16 +3145,6 @@ PYEOF
   fi
 fi
 fi   # 有 so 需求的组合才执行 STEP 3/4(报错二十三:纯 stringenc 组合跳过)
-
-# ── STEP 5: 解包 → smali 处理 → 放 so → 回编（全组合只做这一次） ────
-# ── STEP 5: 解包 → smali 处理 → 放 so → 回编（全组合只做这一次） ────
-# 联动路径(stringenc↔dex2c)必须解【前置加密后的 APK'】而非原始 IN_APK ——
-# stringenc 已在 STEP2 前跑完并回编成 APK',解原始包会把密文+桩全部丢掉,
-# 只剩 mark-native 把 dn() 改壳后指向一个不存在的桩类 → UnsatisfiedLinkError。
-STEP5_APK="$IN_APK"
-if [[ $LINK_STUB -eq 1 ]]; then
-  STEP5_APK="$WORK/pre-encrypted.apk"
-fi
 
 # ── TMP_NOLOCK 的产物断言（2026-11-13）───────────────────────────────
 # 为什么需要：开关失效没人发现 = 最危险的那类 bug（以为没锁，实际锁了；
