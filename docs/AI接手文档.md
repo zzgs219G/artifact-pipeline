@@ -510,6 +510,7 @@ CI 的 `setup-toolchain` action 会校验，源码形态会直接失败：
 | 项 | 状态 |
 |---|---|
 | **UI 层不拦 `dex2c_stub` × 纯 C 桩的互斥** | `dex2c_stub` 已从 UI 隐藏（`hidden: true`，2026-11-27），但若有人直传 CLI，仍靠 `trigger_build.py` / `protect.sh` 两层 fail-fast 兜底。schema 没有表达"互斥"的能力（`required.unless` 只能表达"必填豁免"） |
+| **🔴 P0：`libnc.so` 可被替换成空 so，壳感知不到 —— 防御整体可被摘除** | **实测结论：把 1.2 MB 的 `lib/arm64-v8a/libnc.so` 换成 5 KB 的空 so（只导出 `JNI_OnLoad` + `l9.ir`），App 照常启动。** 四道潜在检测全部不工作：① 壳主动加载 `load_peer_lib("nc")` 必然失败（APEX namespace）；② `dpt_peer_verify_nc` 是空实现（`DPT_EXPECT_NC` 从没传过）；③ nc 的构造器防御壳触发不到；④ 业务侧 `Lx3/ax/zo/l9;` 与 `ir()` **无任何外部引用**（`l9` 只在自身 smali 里出现 2 次，业务 dex 里只有 1 个字符串池条目）。后果：nc 的全部防御（6 路取证书 / 段解密 / `sig_check`）消失，壳的签名校验仍照常跑 → **看起来一切正常**。<br>**修复需三件事，缺一不可**：① 壳拿到 nc 的真实路径（`dladdr` 壳自身路径推 `<dataDir>/../lib/<abi>/libnc.so`，或 Java 侧传 `ApplicationInfo.nativeLibraryDir`）—— ⚠️ 注意壳在 `dpt-libs/<abi>/`、nc 在 `lib/<abi>/`，**目录不同**，现在 `dpt_peer_verify.c` 的"so 同目录回落"根本找不到；② 打开 `DPT_EXPECT_NC` + 把 nc 的 SHA256 编进壳（**需两阶段构建**：先编 nc → 算哈希 → 再编壳，存在循环依赖）；③ 校验失败 fail-closed（`_exit(1)` 逻辑已有，接上即可） |
 | `armeabi-v7a` 真机验证 | 本机只有 arm64 |
 | 本地 Termux 产出坏 so 的根因 | 22 字节 SIMD 栈偏移差异，原因未查清。见 §8.4.1 |
 | **ChaCha20 真机耗时** | 未单独测量。TotalTime 差异在噪声内 —— 只能说"没有可测的代价"，不能说"更快" |
