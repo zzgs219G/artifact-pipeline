@@ -2384,6 +2384,27 @@ file(GLOB THIRD_LIBS      "${CMAKE_CURRENT_SOURCE_DIR}/lib/*.a")
 add_library(xixin SHARED ${D2C_SOURCES} ${SHELL_CORE_OBJS})
 set_target_properties(xixin PROPERTIES LINK_DEPENDS "${SHELL_CORE_OBJS}")
 target_include_directories(xixin PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/jni")
+
+# ── nc 完整性校验（P0，2026-12-09）─────────────────────────────────
+# 由 protect.sh 逐 ABI 传入（基准 = 本 ABI 这次构建产出的 libnc.so 的 SHA256）。
+# 壳在 JNI_OnLoad 里核对 nc 的存在性 + 哈希，不符则 fail-closed。
+#
+# ⚠️ 用编译期常量而不是读 config：它落在 .text，而 .text 有 CRC32 自绑定
+#    （master = SHA256(seed ‖ CRC32(.text) ‖ bid)）→ 攻击者改这个检查
+#    就解不开自己的 .bitcode。这是"删个 so 就绕过"与"必须提供正确 so"
+#    之间的那道门槛。
+#
+# ⚠️ 两个变量必须成对出现：dpt_peer_verify.c 有 #error 拦住
+#    "开了 expect 却没给 hash"的情形。
+if(NOT DEFINED DPT_EXPECT_NC_SHA256 OR DPT_EXPECT_NC_SHA256 STREQUAL "")
+    message(FATAL_ERROR
+        "DPT_EXPECT_NC_SHA256 未提供 —— 壳会缺少 nc 完整性校验。"
+        "protect.sh 应在本 ABI 的 cmake 配置里传 -DDPT_EXPECT_NC_SHA256=...")
+endif()
+target_compile_definitions(xixin PRIVATE
+    DPT_EXPECT_NC=1
+    "DPT_EXPECT_NC_SHA256=${DPT_EXPECT_NC_SHA256}")
+
 # ⚠️ **不覆盖 D2C_METHOD_SECTION**（2026-12-09 对照 tools/工具包版本.md 后修正）：
 #   dex2c 已是 v1.0.6，其 Dex2C.h 默认值就是
 #     #define D2C_METHOD_SECTION extern "C" __attribute__((section(".text.ncc")))
@@ -2433,12 +2454,38 @@ CMEOF
       log_err "找不到 cmake —— 壳构建需要它（CI 的 runner 自带）"
       exit 1
     fi
+    # ── nc 的完整性基准（P0，2026-12-09）──────────────────────────
+    # 壳里 dpt_peer_verify.c 要在运行期校验 libnc.so 的 SHA256。
+    # 基准必须是【本 ABI 这次构建产出的那个 .so】—— 不同 ABI 的 nc 不同。
+    #
+    # 顺序上没问题：STEP4（ndk_build 编 nc）在 STEP3.5 之前，产物已就位。
+    #
+    # ⚠️ 失败即 fail-fast：算不出 nc 的哈希，就没法给壳提供基准。
+    #    此时若静默跳过，壳会永远缺少这条防线，而构建照样"成功"——
+    #    正是本项目反复吃亏的那种静默失效。
+    _nc_so="$WORK/project/libs/$_abi/libnc.so"
+    if [[ ! -f "$_nc_so" ]]; then
+      log_err "找不到 $_nc_so —— 壳的 nc 完整性校验需要它的 SHA256"
+      log_err "  （STEP4 的 ndk_build 应该已产出；检查 ABI 名是否对上）"
+      exit 1
+    fi
+    _nc_sha=$(sha256sum "$_nc_so" | cut -d' ' -f1)
+    if [[ ! $_nc_sha =~ ^[0-9a-f]{64}$ ]]; then
+      log_err "算 nc 的 sha256 失败（$_abi）: '$_nc_sha'"
+      exit 1
+    fi
+    # 转成 C 数组字面量：ab,cd,ef,... 逗号分隔的字节
+    _nc_sha_c=$(printf '%s' "$_nc_sha" | fold -w2 | paste -sd, - | sed 's/,/,0x/g; s/^/0x/')
+    log_info "nc 完整性基准（$_abi）: ${_nc_sha:0:16}…  ($(stat -c%s "$_nc_so") B)"
+
     _cmake_build="$_shellproj/build"
     rm -rf "$_cmake_build"; mkdir -p "$_cmake_build"
     if ! "$_cmake_bin" -G "Unix Makefiles" \
           -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
           -DANDROID_ABI="$_abi" -DANDROID_PLATFORM=android-21 \
           -DCMAKE_BUILD_TYPE=MinSizeRel \
+          -DDPT_EXPECT_NC=1 \
+          -DDPT_EXPECT_NC_SHA256="$_nc_sha_c" \
           -S "$_shellproj" -B "$_cmake_build" > "$WORK/shell-cmake-$_abi.log" 2>&1; then
       log_err "壳 CMake 配置失败（$_abi），日志尾部:"
       tail -20 "$WORK/shell-cmake-$_abi.log" >&2
