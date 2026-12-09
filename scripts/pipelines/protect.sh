@@ -2334,8 +2334,7 @@ set(CMAKE_C_FLAGS   "${CMAKE_C_FLAGS} -Oz -fno-unwind-tables -fno-asynchronous-u
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Oz -fno-exceptions -fno-rtti -fno-unwind-tables -fno-asynchronous-unwind-tables")
 # ⚠️ 不加 -fvisibility=hidden：dex2c 的方法靠 ART 的 JNI 短名绑定，
 #   按 Java_<mangled> 去 .dynsym 里 dlsym，HIDDEN 就找不到
-#   → 运行期 UnsatisfiedLinkError。D2C_METHOD_SECTION 已显式
-#   visibility("default")，是双保险。
+#   → 运行期 UnsatisfiedLinkError。
 
 # 壳自己的成员：.o 直接作为链接输入（不走 whole-archive），
 # 这样 --gc-sections 能回收 .o 内未被引用的函数
@@ -2346,8 +2345,23 @@ file(GLOB THIRD_LIBS      "${CMAKE_CURRENT_SOURCE_DIR}/lib/*.a")
 add_library(xixin SHARED ${D2C_SOURCES} ${SHELL_CORE_OBJS})
 set_target_properties(xixin PROPERTIES LINK_DEPENDS "${SHELL_CORE_OBJS}")
 target_include_directories(xixin PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/jni")
-target_compile_definitions(xixin PRIVATE
-    "D2C_METHOD_SECTION=extern \"C\" __attribute__((section(\".text.ncc\"), visibility(\"default\")))")
+# ⚠️ **不覆盖 D2C_METHOD_SECTION**（2026-12-09 对照 tools/工具包版本.md 后修正）：
+#   dex2c 已是 v1.0.6，其 Dex2C.h 默认值就是
+#     #define D2C_METHOD_SECTION extern "C" __attribute__((section(".text.ncc")))
+#   且文档明确写着「消费方无需传 -DD2C_METHOD_SECTION，行为与 v1.0.3 一致」。
+#
+#   段名 `.text.ncc`（不是 `.ncc`）是 v1.0.6 专门为【消除加固指纹】选的：
+#   它以 `.text.` 开头 → 链接后自动并入 `.text` → 产物段表里搜不到 ncc。
+#   我此前按 v1.0.3 的旧认知覆盖成同一段名 + visibility("default")，
+#   段名没写错（`.text.ncc`），但纯属冗余：
+#   壳工程本来就不加 -fvisibility=hidden，默认宏展开后 visibility 就是 DEFAULT
+#   （实测：不传宏 → DEFAULT；传宏 → DEFAULT；误加 hidden 且不传宏 → HIDDEN）。
+#
+#   保留这条注释而非代码，是因为 detox：一旦有人给这个 target 加了
+#   -fvisibility=hidden，就必须重新加回 visibility("default") 覆盖，
+#   否则运行期 UnsatisfiedLinkError。那时请用：
+#     target_compile_definitions(xixin PRIVATE
+#       "D2C_METHOD_SECTION=extern \"C\" __attribute__((section(\".text.ncc\"), visibility(\"default\")))")
 # 与 dpt 自己的 LINK_FLAGS 对齐：--exclude-libs,ALL 把静态库符号本地化，
 # 配合 --gc-sections 才是体积下限的成因（不加会多留约 250 KB）
 target_link_options(xixin PRIVATE
@@ -2358,12 +2372,16 @@ target_link_options(xixin PRIVATE
 # ⚠️ 必须用 --start-group/--end-group 包住第三方静态库（2026-12-09 实测）：
 #   静态库内部允许循环依赖（minizip 的 13 个成员之间互相引用
 #   mz_crypt_crc32_update / mz_stream_mem_create 等），单遍扫描解不开，
-#   报 undefined symbol。dpt 自己用 CMake 的 target_link_libraries 时
-#   链接器会自己处理顺序；这里直接给 .a 文件列表，必须显式分组。
-target_link_options(xixin PRIVATE -Wl,--start-group)
-target_link_libraries(xixin ${THIRD_LIBS})
-target_link_options(xixin PRIVATE -Wl,--end-group)
-target_link_libraries(xixin log z android m dl)
+#   报 undefined symbol。
+#
+# ⚠️ 必须写在【同一个 target_link_libraries 调用】里：
+#   分两次调用 target_link_options 夹住 target_link_libraries 是不行的 ——
+#   CMake 会把链接项重排，实测生成的是
+#     -Wl,--start-group -Wl,--end-group ... -llog -lz
+#   分组标志相邻、库全跑到组外，等于没分组。
+target_link_libraries(xixin
+    -Wl,--start-group ${THIRD_LIBS} -Wl,--end-group
+    log z android m dl)
 CMEOF
 
     _cmake_bin=""
