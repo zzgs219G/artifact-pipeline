@@ -193,6 +193,13 @@ PY
 }
 
 WANT_SIGCHECK=0; WANT_DEX2C=0; WANT_PACKER=0; WANT_ENVCHECK=0; DEX2C_RULES=""
+# NC_HIDE_LOAD（2026-12-10）：用 DT_NEEDED 替代 loadLibrary 插桩，隐藏"加载 nc"
+# 这个动作。dex 里不再出现 System.loadLibrary("nc")，改由 linker 在加载业务
+# so 时按 DT_NEEDED 自动带起 libnc.so。
+#   · 只对【非 dex2c】组合有意义：dex2c 场景 nc 的强依赖来自"native 方法只在
+#     nc 里"，删了会 UnsatisfiedLinkError，本来就不需要 loadLibrary 兜底
+#   · 环境变量 NC_HIDE_LOAD=1 开启（调试开关，暂不进 config-schema）
+NC_HIDE_LOAD="${NC_HIDE_LOAD:-0}"
 WANT_PROFILEABLE=${WANT_PROFILEABLE:-0}   # 调试开关（2026-11-26）：注入 profileable，开 shell 采样许可。env 或 --profileable 均可
 PACKER_SMALLER=0   # 报错四十三:--packer-smaller(体积优化)→ 环境变量传 packer.sh
 DPT_EXTRA_ARGS_TEXT=""  # 通用 dpt 参数通道(报错四十三后方向调整):自由文本,空格分隔
@@ -3241,8 +3248,15 @@ elif [[ $WANT_SIGCHECK -eq 1 || $WANT_ENVCHECK -eq 1 ]]; then
   #    这是「功能整体失效但构建全绿」——AGENTS.md §3.3 那类最危险的失败。
   #    修法：条件加 `|| $WANT_ENVCHECK -eq 1`。两模块同勾时只跑一次
   #    （脚本本身幂等，但没必要执行两遍）。
-  python3 "$ROOT/scripts/inject/inject-loadlib.py" "$WORK/decompiled" \
-    --launcher --entrypoints --so-name nc
+  if [[ "$NC_HIDE_LOAD" == "1" ]]; then
+    # NC_HIDE_LOAD=1：不插 loadLibrary，改由 DT_NEEDED 让 linker 带起 nc。
+    # 插桩点留在这里显式跳过而不是删掉条件 —— 让人一眼看到"这里本该有插桩，
+    # 是被开关跳过的"，而不是以为代码丢了。
+    echo "🔇 NC_HIDE_LOAD=1：跳过 loadLibrary 插桩（改用 DT_NEEDED 隐式加载）"
+  else
+    python3 "$ROOT/scripts/inject/inject-loadlib.py" "$WORK/decompiled" \
+      --launcher --entrypoints --so-name nc
+  fi
 fi
 
 # ── Java 层判决式签名联动(§3.11,随 --sigcheck 自动生效,无独立勾选) ──
@@ -3445,6 +3459,66 @@ fi
 if [[ $WANT_SIGCHECK -eq 1 || $WANT_TRANSPILE -eq 1 || $WANT_ENVCHECK -eq 1 \
       || $WANT_NATIVE_STUB -eq 1 ]]; then
   repack_install_so "$WORK/decompiled" "$WORK/project/libs"
+
+  # ── NC_HIDE_LOAD：给业务 so 挂 DT_NEEDED libnc.so（2026-12-10）────────
+  #
+  # 位置必须在 repack_install_so 之后：这时解包目录的 lib/<abi>/ 里既有
+  # 业务原有的 so，也有刚拷进去的 libnc.so。
+  #
+  # 为什么这样做（用户需求）：dex 里 System.loadLibrary("nc") 这行指令
+  # 本身就是路标 —— 攻击者不需要知道参数是什么，dump 出"调用了
+  # loadLibrary 的地方"就够了。参数加密、so 改名都不解决问题。
+  # DT_NEEDED 让加载动作从 dex 消失：业务 so 被加载时，linker 读它的
+  # NEEDED 列表，自动把 libnc.so 一起拉起来 → nc 的 constructor 照常执行。
+  #
+  # ⚠️ 四条硬纪律：
+  #   ① 只改【业务】so，不改 libnc.so 自己（自依赖是未定义行为；
+  #      inject-needed.py 会按 DT_SONAME 拒绝，这里是显式跳过）
+  #   ② 逐 ABI 配对：arm64 的 so 只能 NEEDED arm64 的 nc（同目录，天然成立）
+  #   ③ 某个 so 失败【不阻断构建】—— 那些是段表被剥离/加密的加固 so，
+  #      静态注入不可行，属合理跳过；其余 so 照样挂上，nc 仍会被加载
+  #   ④ 改完体积变了，zipalign 由 repack_build 负责，这里不重复做
+  if [[ "$NC_HIDE_LOAD" == "1" ]]; then
+    echo ""
+    echo "🔇 NC_HIDE_LOAD=1：给业务 so 挂 DT_NEEDED libnc.so"
+    _hide_total=0
+    _hide_fail=0
+    for _abi_dir in "$WORK/decompiled"/lib/*/; do
+      [[ -d "$_abi_dir" ]] || continue
+      _abi="$(basename "$_abi_dir")"
+      # 本 ABI 必须有 libnc.so，否则挂了也没用（x86 等 ABI 可能没有）
+      if [[ ! -f "$_abi_dir/libnc.so" ]]; then
+        echo "  ⏭️  $_abi：无 libnc.so，跳过（该 ABI 不覆盖）"
+        continue
+      fi
+      _targets=()
+      for _so in "$_abi_dir"/*.so; do
+        [[ -f "$_so" ]] || continue
+        # 纪律①：不碰 nc 自己，也不碰壳 so
+        case "$(basename "$_so")" in
+          libnc.so|libxixin.so) continue ;;
+        esac
+        _targets+=("$_so")
+      done
+      if [[ ${#_targets[@]} -eq 0 ]]; then
+        echo "  ⏭️  $_abi：没有可挂的业务 so"
+        continue
+      fi
+      _out="$(python3 "$ROOT/scripts/repack/inject-needed.py" libnc.so "${_targets[@]}" 2>&1)"
+      echo "$_out" | sed 's/^/  /'
+      _hide_total=$(( _hide_total + $(echo "$_out" | grep -c '✅') ))
+      _hide_fail=$(( _hide_fail + $(echo "$_out" | grep -c '❌') ))
+    done
+    echo "  → 成功挂载 $_hide_total 个，跳过/失败 $_hide_fail 个"
+    # 纪律③的反面：一个都没挂上 = 开关失效，必须红（静默失效最危险）
+    if [[ $_hide_total -eq 0 ]]; then
+      log_err "NC_HIDE_LOAD=1 但没有任何 so 挂上 DT_NEEDED —— 开关失效"
+      log_err "  此时 dex 里也没有 loadLibrary 插桩 → nc 永远不会被加载"
+      log_err "  构建终止（继续下去会产出「看起来加固了但防御全无」的包）"
+      exit 1
+    fi
+  fi
+
   # 强制解压 so 加载（本方案唯一允许的 Manifest 修改）——只在有 so 的组合执行;
   # 纯 dex 组合(仅 stringenc 且用 Java 桩)没有 libnc.so,manifest 无需改写(报错二十三)
   repack_force_extractnativelibs "$WORK/decompiled"
@@ -3500,6 +3574,68 @@ python3 "$ROOT/scripts/repack/dex-rebalance.py" "$WORK/decompiled" \
   || log_warn "[dex-split] 拆分失败，继续（若回编报 out of range 请查此项）"
 
 repack_build "$WORK/decompiled" "$WORK/unsigned.apk"
+
+# ── NC_HIDE_LOAD 的产物断言（2026-12-10）─────────────────────────────
+#
+# 为什么必须验产物而不是信日志：开关失效是静默的 —— 日志打"跳过 loadLibrary
+# 插桩"，但如果 DT_NEEDED 那一步因为路径写错/权限问题没真正改到文件，产物
+# 就是「dex 里没有加载动作 + so 里没有 DT_NEEDED」= 防御整体不存在，而构建
+# 全绿。这是 AGENTS.md §3.3 那类最危险的失败。
+#
+# 判据（两条都要）：
+#   ① 产物里至少有一个业务 so 的 DT_NEEDED 含 libnc.so
+#   ② 该 ABI 的 libnc.so 确实在包里（否则 ① 挂了个不存在的依赖 → 装不上）
+if [[ "$NC_HIDE_LOAD" == "1" && -f "$WORK/unsigned.apk" ]]; then
+  echo ""
+  echo "🔍 NC_HIDE_LOAD 产物断言"
+  _assert_out="$(ROOT="$ROOT" python3 - "$WORK/unsigned.apk" <<'PYASSERT'
+import sys, zipfile
+import importlib.util, os
+_spec = importlib.util.spec_from_file_location(
+    'inj', os.path.join(os.environ['ROOT'], 'scripts/repack/inject-needed.py'))
+_m = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_m)
+
+apk = sys.argv[1]
+z = zipfile.ZipFile(apk)
+names = [n for n in z.namelist() if n.startswith('lib/') and n.endswith('.so')]
+hit = []
+nc_present = set()
+for n in names:
+    abi = n.split('/')[1]
+    if n.endswith('/libnc.so'):
+        nc_present.add(abi)
+for n in names:
+    abi = n.split('/')[1]
+    if n.endswith('/libnc.so'):
+        continue
+    try:
+        e = _m.Elf(z.read(n))
+    except Exception:
+        continue
+    if 'libnc.so' in e.needed():
+        hit.append((abi, n))
+print(f"  含 DT_NEEDED libnc.so 的业务 so: {len(hit)} 个")
+for abi, n in hit:
+    print(f"    {n}")
+abis_hit = {a for a, _ in hit}
+missing_nc = sorted(abis_hit - nc_present)
+if not hit:
+    print("  ❌ 没有任何业务 so 挂上 DT_NEEDED")
+    sys.exit(2)
+if missing_nc:
+    print(f"  ❌ 这些 ABI 挂了依赖但包里没有 libnc.so: {missing_nc}")
+    sys.exit(3)
+print(f"  ✅ 覆盖 ABI: {sorted(abis_hit)}")
+PYASSERT
+)" || _assert_rc=$?
+  echo "$_assert_out"
+  if [[ "${_assert_rc:-0}" != "0" ]]; then
+    log_err "NC_HIDE_LOAD 产物断言失败（rc=${_assert_rc:-0}）—— 产物不可用"
+    log_err "  继续下去会产出「看起来加固了但 nc 永远不会被加载」的包"
+    exit 1
+  fi
+fi
 
 # ── 输出 ────────────────────────────────────────────────────────────
 # 先把回编产物对齐好，再决定加壳是否接手最后一步（全程不签名，签名由开发者完成）。
