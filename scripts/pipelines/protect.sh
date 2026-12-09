@@ -2396,14 +2396,24 @@ target_include_directories(xixin PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/jni")
 #
 # ⚠️ 两个变量必须成对出现：dpt_peer_verify.c 有 #error 拦住
 #    "开了 expect 却没给 hash"的情形。
-if(NOT DEFINED DPT_EXPECT_NC_SHA256 OR DPT_EXPECT_NC_SHA256 STREQUAL "")
-    message(FATAL_ERROR
-        "DPT_EXPECT_NC_SHA256 未提供 —— 壳会缺少 nc 完整性校验。"
-        "protect.sh 应在本 ABI 的 cmake 配置里传 -DDPT_EXPECT_NC_SHA256=...")
+# ⚠️ 两个变量必须成对：dpt_peer_verify.c 有 #error 拦住
+#    "开了 expect 却没给 hash"的情形。而"两个都没给"是合法的 ——
+#    那是「本 ABI 没有 libnc.so」的情况（如 x86/x86_64），
+#    壳里 DPT_EXPECT_NC 保持 0、整段校验被编掉。
+if(DEFINED DPT_EXPECT_NC AND NOT DPT_EXPECT_NC STREQUAL "1")
+    message(FATAL_ERROR "DPT_EXPECT_NC 只接受 1（或不传），收到 ${DPT_EXPECT_NC}")
 endif()
-target_compile_definitions(xixin PRIVATE
-    DPT_EXPECT_NC=1
-    "DPT_EXPECT_NC_SHA256=${DPT_EXPECT_NC_SHA256}")
+if(DEFINED DPT_EXPECT_NC AND (NOT DEFINED DPT_EXPECT_NC_SHA256 OR DPT_EXPECT_NC_SHA256 STREQUAL ""))
+    message(FATAL_ERROR
+        "传了 DPT_EXPECT_NC=1 却没给 DPT_EXPECT_NC_SHA256 —— 壳会缺少校验。")
+endif()
+if(DEFINED DPT_EXPECT_NC AND DPT_EXPECT_NC STREQUAL "1")
+    target_compile_definitions(xixin PRIVATE
+        DPT_EXPECT_NC=1
+        "DPT_EXPECT_NC_SHA256=${DPT_EXPECT_NC_SHA256}")
+else()
+    message(STATUS "壳内联 nc 完整性校验: 关闭（本 ABI 无 libnc.so 基准）")
+endif()
 
 # ⚠️ **不覆盖 D2C_METHOD_SECTION**（2026-12-09 对照 tools/工具包版本.md 后修正）：
 #   dex2c 已是 v1.0.6，其 Dex2C.h 默认值就是
@@ -2464,19 +2474,30 @@ CMEOF
     #    此时若静默跳过，壳会永远缺少这条防线，而构建照样"成功"——
     #    正是本项目反复吃亏的那种静默失效。
     _nc_so="$WORK/project/libs/$_abi/libnc.so"
-    if [[ ! -f "$_nc_so" ]]; then
-      log_err "找不到 $_nc_so —— 壳的 nc 完整性校验需要它的 SHA256"
-      log_err "  （STEP4 的 ndk_build 应该已产出；检查 ABI 名是否对上）"
-      exit 1
+    #
+    # ⚠️ 不是每个 ABI 都有 nc（2026-12-09 CI 实测）：
+    #   ndk_write_mk 的 APP_ABI 默认只编 `armeabi-v7a arm64-v8a`，
+    #   而壳的 _shell_abi_map 跑 4 个。x86/x86_64 上壳用 dpt bundle 自带的
+    #   通用 so 覆盖即可（那两个 ABI 的 nc 本来就不存在）。
+    #   所以这里按「nc 是否存在」分两条路，而不是无条件 fail-fast。
+    #
+    # ⚠️ 但存在就必须校验通过：算出畸形哈希要 fail-fast，
+    #   否则等于给壳一个永远匹配不上的基准 → 运行期必然 fail-closed。
+    if [[ -f "$_nc_so" ]]; then
+      _nc_sha=$(sha256sum "$_nc_so" | cut -d' ' -f1)
+      if [[ ! $_nc_sha =~ ^[0-9a-f]{64}$ ]]; then
+        log_err "算 nc 的 sha256 失败（$_abi）: '$_nc_sha'"
+        exit 1
+      fi
+      _nc_sha_c=$(printf '%s' "$_nc_sha" | fold -w2 | paste -sd, - | sed 's/,/,0x/g; s/^/0x/')
+      log_info "nc 完整性基准（$_abi）: ${_nc_sha:0:16}…  ($(stat -c%s "$_nc_so") B)"
+    else
+      # 该 ABI 没有 nc → 不注入校验（壳里 DPT_EXPECT_NC 保持 0）。
+      # 注意：这意味着 x86/x86_64 上「换空 so 摘除防御」这条仍然敞着，
+      # 但那两个 ABI 本来就没有 nc 可换 —— 见壳防御改造方案 §3.9 的边界。
+      _nc_sha_c=""
+      log_warn "该 ABI 没有 libnc.so（$_abi）—— 跳过壳内联的 nc 完整性校验"
     fi
-    _nc_sha=$(sha256sum "$_nc_so" | cut -d' ' -f1)
-    if [[ ! $_nc_sha =~ ^[0-9a-f]{64}$ ]]; then
-      log_err "算 nc 的 sha256 失败（$_abi）: '$_nc_sha'"
-      exit 1
-    fi
-    # 转成 C 数组字面量：ab,cd,ef,... 逗号分隔的字节
-    _nc_sha_c=$(printf '%s' "$_nc_sha" | fold -w2 | paste -sd, - | sed 's/,/,0x/g; s/^/0x/')
-    log_info "nc 完整性基准（$_abi）: ${_nc_sha:0:16}…  ($(stat -c%s "$_nc_so") B)"
 
     _cmake_build="$_shellproj/build"
     rm -rf "$_cmake_build"; mkdir -p "$_cmake_build"
@@ -2484,8 +2505,8 @@ CMEOF
           -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
           -DANDROID_ABI="$_abi" -DANDROID_PLATFORM=android-21 \
           -DCMAKE_BUILD_TYPE=MinSizeRel \
-          -DDPT_EXPECT_NC=1 \
-          -DDPT_EXPECT_NC_SHA256="$_nc_sha_c" \
+          ${_nc_sha_c:+-DDPT_EXPECT_NC=1} \
+          ${_nc_sha_c:+-DDPT_EXPECT_NC_SHA256=$_nc_sha_c} \
           -S "$_shellproj" -B "$_cmake_build" > "$WORK/shell-cmake-$_abi.log" 2>&1; then
       log_err "壳 CMake 配置失败（$_abi），日志尾部:"
       tail -20 "$WORK/shell-cmake-$_abi.log" >&2
