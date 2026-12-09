@@ -2194,6 +2194,17 @@ if [[ -n "${D2C_SHELL_CPP_DIR:-}" && -d "${D2C_SHELL_CPP_DIR:-/nonexistent}" ]];
   cp "$D2C_SHELL_CPP_DIR"/*.cpp "$_shellproj/jni/" 2>/dev/null || true
   cp "$WORK/project/jni/nc/"*.h "$_shellproj/jni/" 2>/dev/null || true
 
+  # ⚠️⚠️ D2CStringTable.cpp 必须一并拷进来（2026-12-09 CI 实测）：
+  #   开了 --string-table 后，业务 cpp 里的类名/方法名/签名全部变成
+  #   d2c_str(idx)，而 d2c_str 的【定义】在 D2CStringTable.cpp 里。
+  #   它不参与分流（不按方法拆分，是全局共享的），所以不会出现在
+  #   $D2C_SHELL_CPP_DIR 里 → 只拷分流目录会漏掉它，
+  #   链接期报 `undefined symbol: d2c_str`。
+  if [[ -f "$WORK/project/jni/nc/D2CStringTable.cpp" ]]; then
+    cp "$WORK/project/jni/nc/D2CStringTable.cpp" "$_shellproj/jni/"
+    log_info "D2CStringTable.cpp 已拷入壳工程（d2c_str 解密实现）"
+  fi
+
   # ⚠️⚠️ Dex2C.cpp 必须一并拷进来（业务 cpp 依赖它的辅助函数
   #   d2c_is_instance_of / cache_* / D2C_RESOLVE_* 等），但它自带一个
   #   `JNIEXPORT jint JNI_OnLoad(...)`，与壳的 libxixin.a 里那个**重名**
