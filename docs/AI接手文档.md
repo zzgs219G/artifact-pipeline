@@ -525,6 +525,10 @@ CI 的 `setup-toolchain` action 会校验，源码形态会直接失败：
 
 | 别做 | 原因 |
 |---|---|
+| **用「体积变了」判断「功能进去了」** | 2026-12-09 实例：给壳传 `-DDPT_EXPECT_NC_SHA256` 后 so 涨了 8 KB，我据此认为 nc 校验生效。实际那 8 KB 是**路径探测代码**，哈希根本没进产物（逐字节搜索 0 次命中）。<br>**根因**：`.a` 里的 `.o` 是在 dpt-shell 自己的 CMake 编好的，消费方 CMake 传宏只影响**编译**，不影响**链接已编好的 `.o`** → 那份永远是旧宏状态。<br>**正确验法**：在产物里找那个字节序列。<br>`python3 -c "d=open('x.so','rb').read(); print(d.count(bytes.fromhex('5412da0a')))"`<br>凡「编译期常量/宏控制的行为」，都必须这样验 —— 因为宏的生效范围是编译单元，不是链接产物。 |
+
+| 别做 | 原因 |
+|---|---|
 | **删壳 dex 里的「垃圾类」（随机包名，如 `CGrt/LDm/lwVhG-N`）** | 它们**不是无用代码**，是壳的完整性哨兵：`dpt_risk.cpp:216` 的 `junkCodeDexProtect()` 在壳初始化时 `FindClass(g_shell_config.junk_cls_name)`，**找不到就 `dpt_die_3()`**。看着像诱饵（类里全是 `throw NPE`/`System.exit`，必然无调用者），但删了 App 直接起不来。名称由 `JunkCodeGenerator`（dpt 上游 `ecad43e` 2025-05-05 引入）在加壳时随机生成，每次构建不同 —— 别按上一次的包名去 grep |
 | **本地 Termux 构建后装机验证** | 产物必 SIGILL，连纯 sigcheck 也崩。见 §8.4.1 |
 | 删 Java 桩代码 | **已归档**（2026-11-22，`docs/备份/java桩-归档-2026-11-22/`），`stub_impl` 选项已从 schema 删除。`--dex2c-stub` 联动实现保留给将来的 Java 插桩模块 |
