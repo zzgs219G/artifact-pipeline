@@ -939,7 +939,14 @@ def filter_dr(text, keep):
     for arr in set(re.findall(r'const JNINativeMethod (\w+)\[\]', text)):
         block = re.search(r'const JNINativeMethod ' + arr + r'\[\] = \{(.*?)\};', text, re.S)
         if not block: continue
-        n = len(re.findall(r'\{\s*"', block.group(1)))
+        # ⚠️⚠️ 条目计数不能靠 `{"` 匹配（2026-12-09 真机崩溃实测）：
+        #   未开 --string-table 时条目是 {"l۟", "(...)V", (void *)Java_...},
+        #   开了之后变成 {d2c_str(120), d2c_str(69), (void *)Java_...},
+        #   —— 开头不再是 {"。原写法 len(re.findall(r'\{\s*"', ...)) 于是数出 0，
+        #   生成 RegisterNatives(clazz, export_method_0, 0)，一条都不注册，
+        #   运行期 UnsatisfiedLinkError: No implementation found for ...l۟。
+        #   所以改数「含 (void *)Java_ 的条目行」，与是否密文化无关。
+        n = len(re.findall(r'\{\s*[^\n}]*\(void \*\)\s*Java_', block.group(1)))
         text = re.sub(r'(env->RegisterNatives\([^,]+,\s*' + arr + r',\s*)\d+(\))',
                       lambda mm: mm.group(1) + str(n) + mm.group(2), text)
         if n == 0:
