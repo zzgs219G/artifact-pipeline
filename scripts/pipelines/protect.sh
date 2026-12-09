@@ -2413,7 +2413,11 @@ set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Oz -fno-exceptions -fno-rtti -fno-unwin
 # 壳自己的成员：.o 直接作为链接输入（不走 whole-archive），
 # 这样 --gc-sections 能回收 .o 内未被引用的函数
 file(GLOB SHELL_CORE_OBJS "${CMAKE_CURRENT_SOURCE_DIR}/core/*.o")
-file(GLOB D2C_SOURCES     "${CMAKE_CURRENT_SOURCE_DIR}/jni/*.cpp")
+# ⚠️ 必须同时收 .c（2026-12-09）：dpt_peer_verify.c 是纯 C，
+#    只写 *.cpp 会让它被漏掉 → 链接期 undefined symbol: dpt_peer_verify_nc
+#    （因为拆包时已把 .a 里那份跳过了，等它重编）。
+file(GLOB D2C_SOURCES     "${CMAKE_CURRENT_SOURCE_DIR}/jni/*.cpp"
+                          "${CMAKE_CURRENT_SOURCE_DIR}/jni/*.c")
 file(GLOB THIRD_LIBS      "${CMAKE_CURRENT_SOURCE_DIR}/lib/*.a")
 
 add_library(xixin SHARED ${D2C_SOURCES} ${SHELL_CORE_OBJS})
