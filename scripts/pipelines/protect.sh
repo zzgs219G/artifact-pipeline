@@ -822,40 +822,26 @@ if [[ $WANT_TRANSPILE -eq 1 ]]; then
         [[ -z "$_ln" ]] && continue
         # Lcom/p/Class;method(proto)Ret → cpp 文件名编码规则同 dcc
         _cpp="$(python3 - "$_ln" <<'PY'
-import sys, re
+import sys, re, os, importlib.util
 line = sys.argv[1].strip()
 m = re.match(r'^(L[^;]+;)([^(]+)(\(.*\)\S+)$', line)
 if not m:
     sys.exit(0)
 cls, name, proto = m.group(1), m.group(2), m.group(3)
 
-# ⚠️⚠️ 必须与 dcc 的 dex2c/util.py:MangleForJni 逐字一致
-#   （2026-12-09 实测：我最初按"非字母数字 → _<hex>"猜，全错）。
-# 真实规则：
-#   字母数字     → 原样
-#   '.' 或 '/'   → '_'
-#   '_'          → '_1'
-#   ';'          → '_2'
-#   '['          → '_3'
-#   其余         → '_0%04x'
-# 文件名 = JniLongName(cls, method, proto) + '.cpp'
-#   其中 proto 去掉开头的 '('，再截到 ')' 前
-def mangle(s):
-    out = []
-    for ch in s:
-        if ('A' <= ch <= 'Z') or ('a' <= ch <= 'z') or ('0' <= ch <= '9'):
-            out.append(ch)
-        elif ch == '.' or ch == '/':
-            out.append('_')
-        elif ch == '_':
-            out.append('_1')
-        elif ch == ';':
-            out.append('_2')
-        elif ch == '[':
-            out.append('_3')
-        else:
-            out.append('_0%04x' % ord(ch))
-    return ''.join(out)
+# ⚠️⚠️ JNI 名 mangling 的【单一真相】在 scripts/repack/split-dex2c-for-shell.py
+#   （2026-12-09 合并）。本文件原先内嵌了一份逐字副本，注释写着"必须与 dcc
+#   的 MangleForJni 逐字一致" —— 也就是三处实现（dcc / 本文件 / split-dex2c）
+#   靠人眼保证一致。已在 split-dex2c 侧用 8/8 用例验证与 dcc 完全一致
+#   （含阿拉伯字符、'_'/'$'/'[' 边界），并把它作为唯一来源。
+_sp = importlib.util.spec_from_file_location(
+    "split_d2c",
+    os.path.join(os.environ.get("NOX_REPO", ""), "scripts/repack/split-dex2c-for-shell.py"))
+if _sp is None:
+    sys.exit(2)
+_sm = importlib.util.module_from_spec(_sp)
+_sp.loader.exec_module(_sm)
+mangle = _sm.mangle_for_jni
 
 cls_body = cls[1:-1]                      # 去掉 L...;
 short = 'Java_' + mangle(cls_body) + '_' + mangle(name)
@@ -888,19 +874,19 @@ import sys, os
 sys.path.insert(0, os.path.join(os.environ.get("NOX_REPO", ""), "scripts/repack"))
 dr_path, shell_list, nc_list, shell_dir = sys.argv[1:5]
 
-# 直接内联最小实现，不 import（保持 protect.sh 自包含）
+# ⚠️ JNI 名 mangling 的单一真相在 split-dex2c-for-shell.py（2026-12-09 合并）。
+#   本处原先内联了第三份副本 —— 三处（dcc / 上面那段 / 这里）靠人眼同步。
+#   已在 split-dex2c 侧验证与 dcc 的 MangleForJni 8/8 一致，统一到那里。
 import re
 LINE_RE = re.compile(r"^(L[^;]+;)([^(]+)(\(.*\)\S+)$")
-def mangle(s):
-    out=[]
-    for ch in s:
-        if ('A'<=ch<='Z') or ('a'<=ch<='z') or ('0'<=ch<='9'): out.append(ch)
-        elif ch=='.' or ch=='/': out.append('_')
-        elif ch=='_': out.append('_1')
-        elif ch==';': out.append('_2')
-        elif ch=='[': out.append('_3')
-        else: out.append('_0%04x'%ord(ch))
-    return ''.join(out)
+
+import importlib.util as _ilu
+_sp = _ilu.spec_from_file_location(
+    "split_d2c2",
+    os.path.join(os.environ.get("NOX_REPO", ""), "scripts/repack/split-dex2c-for-shell.py"))
+_sm = _ilu.module_from_spec(_sp)
+_sp.loader.exec_module(_sm)
+mangle = _sm.mangle_for_jni
 def sym(line):
     m = LINE_RE.match(line.strip())
     if not m: return None
