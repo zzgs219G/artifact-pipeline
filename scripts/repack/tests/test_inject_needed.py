@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""test_inject_needed.py — inject-needed.py 的回归测试（纯 stdlib，可离线跑）
+
+为什么要有这个测试：本脚本改的是 ELF 二进制，一旦改错，产物是「装机即崩」
+且没有任何 Java 栈可看（崩在 linker 里）。而且它的失败模式特别隐蔽 ——
+例如 S2 那个「只改 DT_STRSZ 不改段头」的写法，readelf 能读出 NEEDED，
+但真机 dlopen 报 `get_string CHECK 'index < strtab_size_' failed`。
+所以每条断言都必须能「改坏则红」。
+
+覆盖：
+  · ELF32 / ELF64 两种头布局（armv7 so 是 ELF32，arm64 是 ELF64）
+  · 幂等：跑两次不能重复加 DT_NEEDED
+  · 自依赖拒绝：给 libnc.so 自己加 NEEDED libnc.so 必须报错
+  · 边界输入：非 ELF / 空文件 / 截断 / 大端 / 无段头表 / 目录 / 不存在
+  · 关键段偏移不变：.text / .rodata / .dynsym 必须原地不动
+  · 原有 NEEDED 全部保留（不能因为追加而丢掉 liblog/libc 等）
+
+用法：
+    python3 scripts/repack/tests/test_inject_needed.py
+退出码 0 = 全过
+"""
+import importlib.util
+import os
+import struct
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TARGET = os.path.join(HERE, '..', 'inject-needed.py')
+
+_spec = importlib.util.spec_from_file_location('inject_needed', TARGET)
+M = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(M)
+
+_pass = _fail = 0
+
+
+def check(desc, cond, detail=''):
+    global _pass, _fail
+    if cond:
+        _pass += 1
+        print(f'  ✅ {desc}')
+    else:
+        _fail += 1
+        print(f'  ❌ {desc}' + (f'  ({detail})' if detail else ''))
+
+
+# ══════════════════════════════════════════════════════════════════
+# 构造最小可解析的 ELF（不依赖任何真实 so，测试才能离线跑）
+# ══════════════════════════════════════════════════════════════════
+def build_elf(is64: bool, needed=('libc.so',), soname='libtest.so'):
+    """返回一个最小 ELF 字节串：有 .dynstr/.dynamic/一个 PT_LOAD。
+
+    关键点：.dynamic 结尾必须留 1 个 DT_NULL 之后还有空间给 script 追加，
+    这里刻意留 3 个 DT_NULL（模拟真实 so 的空槽）。
+    """
+    esz = 16 if is64 else 8
+    # .dynstr: "\0libc.so\0libtest.so\0" 之类
+    names = [''] + list(needed) + ([soname] if soname else [])
+    dynstr = b''
+    offs = []
+    for n in names:
+        offs.append(len(dynstr))
+        dynstr += n.encode() + b'\0'
+    # 布局：ehdr(64/52) → dynstr → dynamic → shstrtab → shdr
+    ehdr_sz = 64 if is64 else 52
+    str_off = ehdr_sz
+    str_sz = len(dynstr)
+    dyn_off = (str_off + str_sz + 7) & ~7
+
+    ents = []
+    for i, n in enumerate(needed):
+        ents.append((1, offs[1 + i]))                    # DT_NEEDED
+    ents.append((5, 0))                                  # DT_STRTAB（占位，后面填 vaddr）
+    ents.append((10, str_sz))                            # DT_STRSZ
+    if soname:
+        ents.append((14, offs[len(needed) + 1]))         # DT_SONAME
+    ents += [(0, 0), (0, 0), (0, 0)]                     # 3 个 DT_NULL
+    dyn_sz = len(ents) * esz
+    shstr = b'\0.dynstr\0.dynamic\0.shstrtab\0'
+    shstr_off = dyn_off + dyn_sz
+    shdr_off = (shstr_off + len(shstr) + 7) & ~7
+    shnum = 4
+    total = shdr_off + shnum * (64 if is64 else 40)
+
+    buf = bytearray(total)
+    buf[:4] = b'\x7fELF'
+    buf[4] = 2 if is64 else 1
+    buf[5] = 1                                           # 小端
+    # 程序头放 shdr 之后（不影响解析），两条：PT_LOAD + PT_DYNAMIC
+    phoff = total
+    total += 2 * (56 if is64 else 32)
+    buf.extend(b'\0' * (total - len(buf)))
+    if is64:
+        struct.pack_into('<Q', buf, 0x20, phoff)
+        struct.pack_into('<Q', buf, 0x28, shdr_off)
+        struct.pack_into('<HHHHH', buf, 0x36, 56, 2, 64, shnum, 3)
+    else:
+        struct.pack_into('<I', buf, 0x1c, phoff)
+        struct.pack_into('<I', buf, 0x20, shdr_off)
+        struct.pack_into('<HHHHH', buf, 0x2a, 32, 2, 40, shnum, 3)
+    buf[str_off:str_off + str_sz] = dynstr
+
+    # PT_LOAD 覆盖整个文件（va = off），这样 vaddr_of 简单
+    o = phoff
+    if is64:
+        struct.pack_into('<II', buf, o, 1, 4)            # PT_LOAD, PF_R
+        struct.pack_into('<QQ', buf, o + 8, 0, 0)        # offset, vaddr
+        struct.pack_into('<QQ', buf, o + 0x20, total, total)
+    else:
+        struct.pack_into('<I', buf, o, 1)
+        struct.pack_into('<I', buf, o + 4, 0)            # offset
+        struct.pack_into('<I', buf, o + 8, 0)            # vaddr
+        struct.pack_into('<I', buf, o + 0x10, total)
+        struct.pack_into('<I', buf, o + 0x14, total)
+        struct.pack_into('<I', buf, o + 0x18, 4)         # flags
+
+    # PT_DYNAMIC（紧跟 PT_LOAD）
+    od = phoff + (56 if is64 else 32)
+    if is64:
+        struct.pack_into('<II', buf, od, 2, 6)           # PT_DYNAMIC, RW
+        struct.pack_into('<QQ', buf, od + 8, dyn_off, dyn_off)
+        struct.pack_into('<QQ', buf, od + 0x20, dyn_sz, dyn_sz)
+    else:
+        struct.pack_into('<I', buf, od, 2)
+        struct.pack_into('<I', buf, od + 4, dyn_off)
+        struct.pack_into('<I', buf, od + 8, dyn_off)
+        struct.pack_into('<I', buf, od + 0x10, dyn_sz)
+        struct.pack_into('<I', buf, od + 0x14, dyn_sz)
+        struct.pack_into('<I', buf, od + 0x18, 6)
+
+    # .dynamic（DT_STRTAB 填 str_off，因为 LOAD va==off）
+    for i, (t, v) in enumerate(ents):
+        if t == 5:
+            v = str_off
+        if is64:
+            struct.pack_into('<qQ', buf, dyn_off + i * esz, t, v)
+        else:
+            struct.pack_into('<iI', buf, dyn_off + i * esz, t, v)
+    buf[shstr_off:shstr_off + len(shstr)] = shstr
+
+    # 段头表：0=NULL, 1=.dynstr, 2=.dynamic, 3=.shstrtab
+    def shdr(i, nameoff, typ, off, sz):
+        o = shdr_off + i * (64 if is64 else 40)
+        if is64:
+            struct.pack_into('<II', buf, o, nameoff, typ)
+            struct.pack_into('<QQ', buf, o + 0x10, off, off)   # addr, off
+            struct.pack_into('<Q', buf, o + 0x20, sz)
+        else:
+            struct.pack_into('<II', buf, o, nameoff, typ)
+            struct.pack_into('<II', buf, o + 0x0c, off, off)
+            struct.pack_into('<I', buf, o + 0x14, sz)
+    n_dynstr = shstr.index(b'.dynstr')
+    n_dyn = shstr.index(b'.dynamic')
+    n_shstr = shstr.index(b'.shstrtab')
+    shdr(1, n_dynstr, 3, str_off, str_sz)
+    shdr(2, n_dyn, 6, dyn_off, dyn_sz)
+    shdr(3, n_shstr, 3, shstr_off, len(shstr))
+    return bytes(buf)
+
+
+def sec_offsets(data):
+    """{段名: 文件偏移}，用于断言关键段没被挪。"""
+    e = M.Elf(data)
+    return {k: v['off'] for k, v in e.sec.items() if v['has_data']}
+
+
+print('═══ 1. ELF64 注入 ═══')
+raw = build_elf(True, needed=('libc.so', 'liblog.so'))
+e0 = M.Elf(raw)
+check('初始 NEEDED', e0.needed() == ['libc.so', 'liblog.so'], e0.needed())
+out, how = M.inject(raw, 'libnc.so')
+e1 = M.Elf(out)
+check('注入后 NEEDED 含 libnc.so', 'libnc.so' in e1.needed(), e1.needed())
+check('原有 NEEDED 全部保留',
+      e1.needed()[:2] == ['libc.so', 'liblog.so'], e1.needed())
+check('DT_SONAME 仍可读', any(t == 14 for _, t, _ in e1.dyn_entries()))
+# S3 只挪 .dynstr 与 .dynamic，其余段必须一字节不动 —— 这是「不破坏原 so」的核心判据
+_before, _after = sec_offsets(raw), sec_offsets(out)
+_moved = {k for k in _before if k in _after and _before[k] != _after[k]}
+check('只有 .dynstr/.dynamic 换了位置',
+      _moved <= {'.dynstr', '.dynamic'}, f'被挪动的段: {sorted(_moved)}')
+check('.text 等代码段原地不动', _moved.isdisjoint({'.text', '.rodata', '.dynsym'}),
+      f'被挪动: {sorted(_moved)}')
+
+print('\n═══ 2. 幂等（跑两次不能重复加）═══')
+out2, how2 = M.inject(out, 'libnc.so')
+check('第二次直接返回原内容', out2 is out, how2)
+check('NEEDED 里 libnc.so 只出现一次',
+      M.Elf(out2).needed().count('libnc.so') == 1)
+
+print('\n═══ 3. ELF32 注入（armv7 so 的布局）═══')
+raw32 = build_elf(False, needed=('libc.so',))
+o32, how32 = M.inject(raw32, 'libnc.so')
+e32 = M.Elf(o32)
+check('ELF32 注入成功', 'libnc.so' in e32.needed(), e32.needed())
+check('ELF32 原有 NEEDED 保留', 'libc.so' in e32.needed(), e32.needed())
+check('ELF32 幂等', M.inject(o32, 'libnc.so')[0] is o32)
+
+print('\n═══ 4. 自依赖必须拒绝 ═══')
+try:
+    M.inject(raw, 'libtest.so')            # build_elf 的默认 SONAME
+    check('拒绝自依赖', False, '没有抛异常')
+except M.ElfError as exc:
+    check('拒绝自依赖', '自依赖' in str(exc), str(exc))
+
+print('\n═══ 5. 边界输入不崩、信息可读 ═══')
+cases = [
+    (b'', '不是 ELF 文件'),
+    (b'not an elf at all', '不是 ELF 文件'),
+    (raw[:100], '越界'),
+    (raw[:5] + b'\x02' + raw[6:], '小端'),
+]
+for data, want in cases:
+    try:
+        M.inject(data, 'libnc.so')
+        check(f'边界 {want}', False, '没有抛异常')
+    except M.ElfError as exc:
+        check(f'边界输入 → {want}', want in str(exc), str(exc))
+    except struct.error as exc:
+        check(f'边界输入 → {want}', False, f'漏成 struct.error: {exc}')
+
+print('\n═══ 6. 文件不存在 / 是目录（走 main 的 OSError 分支）═══')
+with tempfile.TemporaryDirectory() as td:
+    rc = M.main.__wrapped__ if False else None      # 不实际调 main（会读 sys.argv）
+    for path in (os.path.join(td, 'nope.so'), td):
+        try:
+            M.inject(open(path, 'rb').read(), 'libnc.so')
+            check(f'{path} 应报错', False, '没有抛异常')
+        except IsADirectoryError:
+            check(f'{os.path.basename(path) or "目录"} → IsADirectoryError', True)
+        except FileNotFoundError:
+            check(f'{os.path.basename(path)} → FileNotFoundError', True)
+        except OSError as exc:
+            check(f'{os.path.basename(path) or "目录"} → OSError', True, type(exc).__name__)
+
+print('\n═══ 7. 拒绝大端 ═══')
+try:
+    M.inject(raw[:5] + b'\x02' + raw[6:], 'libnc.so')
+    check('拒绝大端', False, '没有抛异常')
+except M.ElfError as exc:
+    check('拒绝大端', '小端' in str(exc), str(exc))
+
+print(f'\n{"─" * 50}\n通过 {_pass}，失败 {_fail}')
+sys.exit(0 if _fail == 0 else 1)

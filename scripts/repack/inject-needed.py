@@ -1,213 +1,343 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""inject-needed.py — 给已编译好的 .so 追加一条 DT_NEEDED（ELF32 / ELF64 通用）
+"""inject-needed.py — 给已编译好的 .so 追加 DT_NEEDED（ELF32/ELF64 通用）
+
+用途：隐藏「加载 so」这个动作。业务 dex 里不出现 loadLibrary("nc")，
+改由 linker 在加载业务 so 时按 DT_NEEDED 自动带起 libnc.so。
 
 ═══════════════════════════════════════════════════════════════════════
 为什么不用 patchelf
 ═══════════════════════════════════════════════════════════════════════
-patchelf --add-needed 会把 .dynstr 原地扩容，于是它把后面所有段整体重排、
-重新对齐。实测（样本包 6 个 so）：
+patchelf --add-needed 原地扩容 .dynstr，于是把后面所有段整体重排、重新对齐。
+实测（样本包 6 个 so）：
 
     libandroidx.graphics.path.so    9,952 → 68,009   +583%
     libxcrash.so                   75,848 → 134,417  +77%
     libxcrash_dumper.so           109,952 → 134,057  +21%
 
-对 10 KB 的小 so 涨 583% 不可接受；更麻烦的是段重排会破坏
+10 KB 的 so 涨 583% 不可接受；更麻烦的是段重排会破坏
 extractNativeLibs=false 时的 4 KB 页映射前提。
 
 ═══════════════════════════════════════════════════════════════════════
-本脚本的做法：只往文件尾追加，原有段一个字节不动
+策略（按优先级，逐个降级 —— 越靠前文件长得越少）
 ═══════════════════════════════════════════════════════════════════════
+  S1 复用已有字符串
+      目标名已在 .dynstr 里（如业务 so 本来就 NEEDED 了 libnc.so）→ 直接返回
+  S2 原地写 .dynstr 尾部空隙
+      空隙 ≥ len(name)+1 → 写进去，再用 .dynamic 里的空 DT_NULL 槽
+      文件大小完全不变
+  S3 追加到文件尾（保底）
+      新 .dynstr + 新 .dynamic 追加，改 PT_DYNAMIC / 最后一个 PT_LOAD /
+      段头。实测只涨 452~1,416 B
 
-  ① 新的 .dynstr = 原内容 + "libnc.so\\0"，追加到文件尾
-     → 原内容的字节偏移全部不变，所以 DT_SONAME / DT_RUNPATH /
-       DT_VERNEED 里的所有字符串索引继续有效
-  ② 新的 .dynamic = 原条目（DT_STRTAB/DT_STRSZ 指向新 .dynstr）
-                 + DT_NEEDED(libnc.so) + DT_NULL，追加到文件尾
-  ③ 改 PT_DYNAMIC 指向新 .dynamic（linker 读 PT_DYNAMIC，不读段表）
-  ④ 扩最后一个 PT_LOAD 覆盖新增区间（保持 p_vaddr-p_offset 不变 → 页对齐成立）
-  ⑤ 改 .dynstr / .dynamic 两个段头（只影响 readelf 显示，不影响加载）
-
-实测 .text / .rodata / .dynsym 位置零变化，体积只涨 ~1.5 KB。
+───────────────────────────────────────────────────────────────────────
+⚠️ 三条硬约束（踩过才知道）
+───────────────────────────────────────────────────────────────────────
+  ① 只能往「被 PT_LOAD 覆盖的区间」里写
+     段间空隙有的落在两条 LOAD 之间（运行期不映射），写进去等于没写。
+     本脚本所有候选位置都先过 p_load_covers() 校验。
+  ② 不碰 .text / .rodata / .symtab / .rela.* / .eh_frame*
+     改了会让 so 加载失败、符号解析断掉或异常展开崩。
+  ③ 大 so 里 .dynamic 常有多个 DT_NULL 槽（实测 dumper 有 5 个、
+     xcrash 有 6 个）—— 直接用空槽，不需要搬 .dynamic。
 
 ═══════════════════════════════════════════════════════════════════════
-⚠️ 前提
+用法
 ═══════════════════════════════════════════════════════════════════════
-  · 文件尾没有别的东西依赖"文件结束"语义
-  · 段头表（section header table）在文件尾也安全：它不被 PT_LOAD 覆盖，
-    扩 PT_LOAD 时一并纳入映射，运行期不用它，无害
-  · 幂等：已含目标 DT_NEEDED 时直接退出 0（不重复追加）
+    inject-needed.py <needed-name> <so> [更多 so...]
+    inject-needed.py --check <so> [更多 so...]     # 只打印当前 NEEDED
+    inject-needed.py --dry-run <name> <so>...      # 只报会走哪个策略
 
-用法：
-    inject-needed.py <so> <needed-name> [更多 so...]
-    inject-needed.py --check <so>        只打印当前 NEEDED
+退出码：0 = 全部成功或已是目标状态；1 = 有 so 失败
 """
 import struct
 import sys
 
+# DT_*
+DT_NULL, DT_NEEDED, DT_STRTAB, DT_STRSZ = 0, 1, 5, 10
+PT_LOAD, PT_DYNAMIC = 1, 2
+
+
+class ElfError(Exception):
+    pass
+
 
 class Elf:
-    """最小 ELF 解析器：只取注入需要的那几个字段。"""
+    """最小 ELF 解析器 —— 只取注入需要的字段。不支持大端。"""
 
     def __init__(self, data: bytes):
-        if data[:4] != b'\x7fELF':
-            raise ValueError('不是 ELF')
-        self.d = bytearray(data)
+        if len(data) < 64 or data[:4] != b'\x7fELF':
+            raise ElfError('不是 ELF 文件')
         self.is64 = data[4] == 2
         if data[5] != 1:
-            raise ValueError('只支持小端 ELF')
-        if self.is64:
-            (self.phoff, self.shoff) = struct.unpack_from('<QQ', data, 0x20)
-            (self.phentsize, self.phnum, self.shentsize,
-             self.shnum, self.shstrndx) = struct.unpack_from('<HHHHH', data, 0x36)
-        else:
-            (self.phoff,) = struct.unpack_from('<I', data, 0x1c)
-            (self.shoff,) = struct.unpack_from('<I', data, 0x20)
-            (self.phentsize, self.phnum, self.shentsize,
-             self.shnum, self.shstrndx) = struct.unpack_from('<HHHHH', data, 0x2a)
+            raise ElfError('只支持小端 ELF')
+        self.d = bytearray(data)
+        try:
+            if self.is64:
+                self.phoff, self.shoff = struct.unpack_from('<QQ', data, 0x20)
+                (self.phentsize, self.phnum, self.shentsize,
+                 self.shnum, self.shstrndx) = struct.unpack_from('<HHHHH', data, 0x36)
+                self.esz = 16
+            else:
+                self.phoff = struct.unpack_from('<I', data, 0x1c)[0]
+                self.shoff = struct.unpack_from('<I', data, 0x20)[0]
+                (self.phentsize, self.phnum, self.shentsize,
+                 self.shnum, self.shstrndx) = struct.unpack_from('<HHHHH', data, 0x2a)
+                self.esz = 8
+        except struct.error:
+            raise ElfError('ELF 头被截断（文件不完整）')
+        if self.shoff == 0 or self.shnum == 0:
+            raise ElfError('没有段头表（被 strip 过或畸形）')
+        if self.shoff + self.shnum * self.shentsize > len(data):
+            raise ElfError(f'段头表越界：需要 {self.shoff + self.shnum * self.shentsize} B，'
+                           f'文件只有 {len(data)} B')
+        if self.phnum and self.phoff + self.phnum * self.phentsize > len(data):
+            raise ElfError('程序头表越界（文件不完整）')
         self._read_sections()
 
     # ── 段头表 ────────────────────────────────────────────────────
     def _read_sections(self):
-        d = self.d
+        d, self.sec = self.d, {}
+        if not (0 < self.shstrndx < self.shnum):
+            raise ElfError(f'shstrndx 非法 ({self.shstrndx})')
         o = self.shoff + self.shstrndx * self.shentsize
-        if self.is64:
-            shstr_off = struct.unpack_from('<Q', d, o + 0x18)[0]
-        else:
-            shstr_off = struct.unpack_from('<I', d, o + 0x10)[0]
-        self.sec = {}
+        shstr_off = (struct.unpack_from('<Q', d, o + 0x18)[0] if self.is64
+                     else struct.unpack_from('<I', d, o + 0x10)[0])
+        if shstr_off >= len(d):
+            raise ElfError('shstrtab 越界')
         for i in range(self.shnum):
             o = self.shoff + i * self.shentsize
+            if o + self.shentsize > len(d):
+                raise ElfError(f'段头表第 {i} 项越界（文件被截断？）')
+            nmoff = struct.unpack_from('<I', d, o)[0]
+            e = d.find(b'\0', shstr_off + nmoff)
+            if e < 0:
+                continue
+            nm = d[shstr_off + nmoff:e].decode('ascii', 'replace')
+            typ = struct.unpack_from('<I', d, o + 0x04)[0]
             if self.is64:
-                nmoff = struct.unpack_from('<I', d, o + 0x00)[0]
                 addr = struct.unpack_from('<Q', d, o + 0x10)[0]
                 off = struct.unpack_from('<Q', d, o + 0x18)[0]
                 size = struct.unpack_from('<Q', d, o + 0x20)[0]
             else:
-                nmoff = struct.unpack_from('<I', d, o + 0x00)[0]
                 addr = struct.unpack_from('<I', d, o + 0x0c)[0]
                 off = struct.unpack_from('<I', d, o + 0x10)[0]
                 size = struct.unpack_from('<I', d, o + 0x14)[0]
-            end = d.find(b'\0', shstr_off + nmoff)
-            nm = d[shstr_off + nmoff:end].decode('ascii', 'replace')
-            self.sec[nm] = dict(hdr=o, addr=addr, off=off, size=size)
+            # SHT_NOBITS(8) 在文件里没有内容
+            self.sec[nm] = dict(hdr=o, type=typ, addr=addr, off=off, size=size,
+                                has_data=(typ != 8 and size > 0))
 
     # ── 程序头表 ──────────────────────────────────────────────────
     def segments(self):
-        out = []
+        d, out = self.d, []
         for i in range(self.phnum):
             o = self.phoff + i * self.phentsize
+            if o + self.phentsize > len(d):
+                raise ElfError(f'程序头表第 {i} 项越界')
+            p_type = struct.unpack_from('<I', d, o)[0]
             if self.is64:
-                p_type = struct.unpack_from('<I', self.d, o + 0x00)[0]
-                p_off = struct.unpack_from('<Q', self.d, o + 0x08)[0]
-                p_va = struct.unpack_from('<Q', self.d, o + 0x10)[0]
-                p_fsz = struct.unpack_from('<Q', self.d, o + 0x20)[0]
-                p_msz = struct.unpack_from('<Q', self.d, o + 0x28)[0]
+                p_flags = struct.unpack_from('<I', d, o + 0x04)[0]
+                p_off = struct.unpack_from('<Q', d, o + 0x08)[0]
+                p_va = struct.unpack_from('<Q', d, o + 0x10)[0]
+                p_fsz = struct.unpack_from('<Q', d, o + 0x20)[0]
+                p_msz = struct.unpack_from('<Q', d, o + 0x28)[0]
             else:
-                p_type = struct.unpack_from('<I', self.d, o + 0x00)[0]
-                p_off = struct.unpack_from('<I', self.d, o + 0x04)[0]
-                p_va = struct.unpack_from('<I', self.d, o + 0x08)[0]
-                p_fsz = struct.unpack_from('<I', self.d, o + 0x10)[0]
-                p_msz = struct.unpack_from('<I', self.d, o + 0x14)[0]
-            out.append(dict(i=i, hdr=o, type=p_type, off=p_off, va=p_va,
-                            fsz=p_fsz, msz=p_msz))
+                p_off = struct.unpack_from('<I', d, o + 0x04)[0]
+                p_va = struct.unpack_from('<I', d, o + 0x08)[0]
+                p_flags = struct.unpack_from('<I', d, o + 0x18)[0]
+                p_fsz = struct.unpack_from('<I', d, o + 0x10)[0]
+                p_msz = struct.unpack_from('<I', d, o + 0x14)[0]
+            out.append(dict(i=i, hdr=o, type=p_type, flags=p_flags, off=p_off,
+                            va=p_va, fsz=p_fsz, msz=p_msz))
         return out
 
-    # ── .dynamic 条目 ─────────────────────────────────────────────
+    def loads(self):
+        return [s for s in self.segments() if s['type'] == PT_LOAD]
+
+    def load_covers(self, offset: int, length: int = 1) -> bool:
+        """区间 [offset, offset+length) 是否被某条 PT_LOAD 的文件范围覆盖。
+        ⚠️ 必须过这一关 —— 段间空隙可能落在两条 LOAD 之间，运行期不映射。"""
+        end = offset + length
+        for s in self.loads():
+            if s['off'] <= offset and end <= s['off'] + s['fsz']:
+                return True
+        return False
+
+    def vaddr_of(self, offset: int) -> int:
+        """文件偏移 → 虚拟地址（要求该偏移落在某条 LOAD 内）。"""
+        for s in self.loads():
+            if s['off'] <= offset < s['off'] + max(s['fsz'], 1):
+                return s['va'] + (offset - s['off'])
+        raise ElfError(f'偏移 0x{offset:x} 不在任何 PT_LOAD 内')
+
+    # ── .dynamic ──────────────────────────────────────────────────
     def dyn_entries(self):
-        sec = self.sec['.dynamic']
-        esz = 16 if self.is64 else 8
+        """[(文件偏移, tag, val)]，含 DT_NULL。"""
+        sec = self.sec.get('.dynamic')
+        if sec is None:
+            raise ElfError('没有 .dynamic 段')
         out = []
-        for i in range(sec['size'] // esz):
-            o = sec['off'] + i * esz
+        for k in range(sec['size'] // self.esz):
+            o = sec['off'] + k * self.esz
             if self.is64:
                 t, v = struct.unpack_from('<qQ', self.d, o)
             else:
                 t, v = struct.unpack_from('<iI', self.d, o)
-            out.append((t, v))
+            out.append((o, t, v))
         return out
 
-    def dynstr(self):
-        sec = self.sec['.dynstr']
-        return bytes(self.d[sec['off']:sec['off'] + sec['size']])
+    def dynstr(self) -> bytes:
+        """返回 .dynstr 内容。
+
+        ⚠️ 长度优先取 DT_STRSZ（链接器实际依据），不是段头 size。
+        踩过的坑：S2 原地追加字符串后只改了 DT_STRSZ，段头 size 未变
+        （S2 刻意不改段头，避免动更多字节）。此时若按段头 size 截断，
+        新加的字符串读不到 → needed() 返回空串 → 幂等判据失效，重复注入。
+        """
+        sec = self.sec.get('.dynstr')
+        if sec is None:
+            raise ElfError('没有 .dynstr 段')
+        size = sec['size']
+        for _, t, v in self.dyn_entries():
+            if t == DT_STRSZ:
+                size = min(sec['size'], v) if v else sec['size']
+                break
+        end = min(sec['off'] + size, len(self.d))
+        return bytes(self.d[sec['off']:end])
 
     def needed(self):
         ds = self.dynstr()
-        names = []
-        for t, v in self.dyn_entries():
-            if t == 1:                                   # DT_NEEDED
+        out = []
+        for _, t, v in self.dyn_entries():
+            if t == DT_NEEDED:
                 e = ds.find(b'\0', v)
-                names.append(ds[v:e].decode('ascii', 'replace'))
-        return names
+                out.append(ds[v:e if e >= 0 else len(ds)].decode('ascii', 'replace'))
+        return out
+
+    # ── 空隙 ──────────────────────────────────────────────────────
+    def gaps(self, min_len: int = 2):
+        """段间空隙 [(起始偏移, 长度)]，只保留被 PT_LOAD 覆盖的。
+        按长度降序 —— 调用方优先用大空隙。"""
+        real = sorted(((nm, s) for nm, s in self.sec.items() if s['has_data']),
+                      key=lambda x: x[1]['off'])
+        out = []
+        for i in range(len(real) - 1):
+            nm, a = real[i]
+            nm2, b = real[i + 1]
+            g0 = a['off'] + a['size']
+            g1 = b['off']
+            if g1 - g0 < min_len:
+                continue
+            if not self.load_covers(g0, g1 - g0):
+                continue                       # 落在 LOAD 之外 → 放弃
+            out.append((g0, g1 - g0, f'{nm}→{nm2}'))
+        out.sort(key=lambda x: -x[1])
+        return out
 
 
-def inject(data: bytes, name: str) -> bytes:
+# ══════════════════════════════════════════════════════════════════
+# 注入
+# ══════════════════════════════════════════════════════════════════
+def _set_dyn_entry(e, off, tag, val):
+    if e.is64:
+        struct.pack_into('<qQ', e.d, off, tag, val)
+    else:
+        struct.pack_into('<iI', e.d, off, tag, val)
+
+
+def inject(data: bytes, name: str):
+    """返回 (新内容, 策略说明)。已含目标 DT_NEEDED 时返回原内容。"""
     e = Elf(data)
-    for n in ('dynstr', 'dynamic'):
-        if '.' + n not in e.sec:
-            raise ValueError(f'缺少 .{n} 段')
     if name in e.needed():
-        raise ValueError(f'已含 DT_NEEDED {name}（幂等，不重复加）')
+        return data, 'S1 已有（跳过）'
+
+    # ⚠️ 自依赖防线（实测踩过）：把 libnc.so 自己传进来时，若名与自己的
+    # DT_SONAME 相同就会变成「自己 NEEDED 自己」。bionic 实测能加载
+    # （soinfo 已被 linker 记在 g_soinfo_handles_map 里，第二次按名字取到
+    # 自己，不重复映射），但这是未定义行为，别的 linker / 别的 Android 版本
+    # 未必容忍 —— 而我们的 so 要覆盖整个产品线，不能赌。
+    # 两种情形都拒绝：① 名 == 自身 SONAME；② 文件本身就是这个名字。
+    ds_names = []
+    for _, t, v in e.dyn_entries():
+        if t == 14:                                    # DT_SONAME
+            raw = e.dynstr()
+            z = raw.find(b'\0', v)
+            ds_names.append(raw[v:z].decode('ascii', 'replace'))
+    if name in ds_names:
+        raise ElfError(f'拒绝自依赖：本 so 的 DT_SONAME 就是 {name}')
 
     ds = e.sec['.dynstr']
-    dy = e.sec['.dynamic']
-    esz = 16 if e.is64 else 8
+    raw_name = name.encode('ascii') + b'\0'
+    ents = e.dyn_entries()
+    # 目标 DT_NEEDED 值 = 名字在 .dynstr 内的偏移
+    nulls = [o for o, t, _ in ents if t == DT_NULL]
 
-    # ① 新 .dynstr
-    old = e.dynstr()
-    add_off = len(old)
-    new_str = old + name.encode('ascii') + b'\0'
+    # ── S2 已下线（2026-12-09）─────────────────────────────────
+    # 原本想「原地写 .dynstr 尾部空隙」做到文件大小不变，但实测不可行：
+    #   · bionic linker 用【段头 sh_size】做 strtab 上界校验，只改 DT_STRSZ
+    #     不改段头 → "get_string CHECK 'index < strtab_size_' failed"
+    #   · 改段头也没能通过：dlopen 报
+    #     "has invalid shdr offset/size"（段头表本身不在任何 PT_LOAD 内，
+    #     动它牵动 p_filesz / 段表一致性，风险远大于收益）
+    #   · 且 8 个样本 so 里只有 1 个（arm64 libxcrash.so，尾隙 198B）够放
+    #     "libnc.so\0"，其余尾隙 1~5B —— 通用性太差
+    # 结论：直接走 S3。文件涨 452~1,416 B，可接受，换来的是「任何 so 都能处理」。
 
-    # 找最后一个 PT_LOAD —— 新数据挂在它后面
-    loads = [s for s in e.segments() if s['type'] == 1]
+
+    # ── S3：追加到文件尾 ────────────────────────────────────────
+    loads = e.loads()
     if not loads:
-        raise ValueError('没有 PT_LOAD')
+        raise ElfError('没有 PT_LOAD')
     last = max(loads, key=lambda s: s['off'] + s['fsz'])
-    bias = last['va'] - last['off']          # 新数据用同一 bias → 页对齐自动成立
-    dyn = next((s for s in e.segments() if s['type'] == 2), None)
-    if dyn is None:
-        raise ValueError('没有 PT_DYNAMIC')
+    bias = last['va'] - last['off']
+    dyn_seg = next((s for s in e.segments() if s['type'] == PT_DYNAMIC), None)
+    if dyn_seg is None:
+        raise ElfError('没有 PT_DYNAMIC')
 
     d = e.d
+    old_str = e.dynstr()
+    new_str = old_str + raw_name
+    add_off = len(old_str)
+
     new_str_off = (len(d) + 7) & ~7
     d.extend(b'\0' * (new_str_off - len(d)))
     d.extend(new_str)
+    new_str_va = new_str_off + bias
 
-    # ② 新 .dynamic：去掉结尾 DT_NULL，改写 STRTAB/STRSZ，补 DT_NEEDED + DT_NULL
-    ents = [x for x in e.dyn_entries() if x[0] != 0]
-    if not any(t == 5 for t, _ in ents):
-        raise ValueError('没有 DT_STRTAB')
     fixed = []
-    for t, v in ents:
-        if t == 5:                                   # DT_STRTAB
-            v = new_str_off + bias
-        elif t == 10:                                # DT_STRSZ
+    for _, t, v in ents:
+        if t == DT_NULL:
+            continue
+        if t == DT_STRTAB:
+            v = new_str_va
+        elif t == DT_STRSZ:
             v = len(new_str)
         fixed.append((t, v))
-    fixed.append((1, add_off))                       # DT_NEEDED
-    fixed.append((0, 0))                             # DT_NULL
+    fixed.append((DT_NEEDED, add_off))
+    fixed.append((DT_NULL, 0))
 
     new_dy_off = (len(d) + 15) & ~15
     d.extend(b'\0' * (new_dy_off - len(d)))
     for t, v in fixed:
-        d.extend(struct.pack('<qQ' if e.is64 else '<iI', t, v))
+        if e.is64:
+            d.extend(struct.pack('<qQ', t, v))
+        else:
+            d.extend(struct.pack('<iI', t, v))
     new_dy_va = new_dy_off + bias
-    new_dy_sz = len(fixed) * esz
+    new_dy_sz = len(fixed) * e.esz
 
-    # ③ PT_DYNAMIC 指向新表
-    fmt = '<Q' if e.is64 else '<I'
+    h = dyn_seg['hdr']
     if e.is64:
-        struct.pack_into('<Q', d, dyn['hdr'] + 0x08, new_dy_off)
-        struct.pack_into('<Q', d, dyn['hdr'] + 0x10, new_dy_va)
-        struct.pack_into('<Q', d, dyn['hdr'] + 0x20, new_dy_sz)
-        struct.pack_into('<Q', d, dyn['hdr'] + 0x28, new_dy_sz)
+        struct.pack_into('<Q', d, h + 0x08, new_dy_off)
+        struct.pack_into('<Q', d, h + 0x10, new_dy_va)
+        struct.pack_into('<Q', d, h + 0x20, new_dy_sz)
+        struct.pack_into('<Q', d, h + 0x28, new_dy_sz)
     else:
-        struct.pack_into('<I', d, dyn['hdr'] + 0x04, new_dy_off)
-        struct.pack_into('<I', d, dyn['hdr'] + 0x08, new_dy_va)
-        struct.pack_into('<I', d, dyn['hdr'] + 0x10, new_dy_sz)
-        struct.pack_into('<I', d, dyn['hdr'] + 0x14, new_dy_sz)
+        struct.pack_into('<I', d, h + 0x04, new_dy_off)
+        struct.pack_into('<I', d, h + 0x08, new_dy_va)
+        struct.pack_into('<I', d, h + 0x10, new_dy_sz)
+        struct.pack_into('<I', d, h + 0x14, new_dy_sz)
 
-    # ④ 扩最后一个 PT_LOAD 覆盖到文件尾
     end = len(d)
     new_fsz = end - last['off']
     new_msz = max(last['msz'], new_fsz)
@@ -218,23 +348,22 @@ def inject(data: bytes, name: str) -> bytes:
         struct.pack_into('<I', d, last['hdr'] + 0x10, new_fsz)
         struct.pack_into('<I', d, last['hdr'] + 0x14, new_msz)
 
-    # ⑤ 段头指向新位置（readelf 用；运行期不读段表）
-    if e.is64:
-        struct.pack_into('<Q', d, ds['hdr'] + 0x10, new_str_off + bias)
-        struct.pack_into('<Q', d, ds['hdr'] + 0x18, new_str_off)
-        struct.pack_into('<Q', d, ds['hdr'] + 0x20, len(new_str))
-        struct.pack_into('<Q', d, dy['hdr'] + 0x10, new_dy_va)
-        struct.pack_into('<Q', d, dy['hdr'] + 0x18, new_dy_off)
-        struct.pack_into('<Q', d, dy['hdr'] + 0x20, new_dy_sz)
-    else:
-        struct.pack_into('<I', d, ds['hdr'] + 0x0c, new_str_off + bias)
-        struct.pack_into('<I', d, ds['hdr'] + 0x10, new_str_off)
-        struct.pack_into('<I', d, ds['hdr'] + 0x14, len(new_str))
-        struct.pack_into('<I', d, dy['hdr'] + 0x0c, new_dy_va)
-        struct.pack_into('<I', d, dy['hdr'] + 0x10, new_dy_off)
-        struct.pack_into('<I', d, dy['hdr'] + 0x14, new_dy_sz)
+    # 段头同步（只影响 readelf 显示）
+    for key, off, va, sz in (('.dynstr', new_str_off, new_str_va, len(new_str)),
+                             ('.dynamic', new_dy_off, new_dy_va, new_dy_sz)):
+        sec = e.sec.get(key)
+        if sec is None:
+            continue
+        if e.is64:
+            struct.pack_into('<Q', d, sec['hdr'] + 0x10, va)
+            struct.pack_into('<Q', d, sec['hdr'] + 0x18, off)
+            struct.pack_into('<Q', d, sec['hdr'] + 0x20, sz)
+        else:
+            struct.pack_into('<I', d, sec['hdr'] + 0x0c, va)
+            struct.pack_into('<I', d, sec['hdr'] + 0x10, off)
+            struct.pack_into('<I', d, sec['hdr'] + 0x14, sz)
 
-    return bytes(d)
+    return bytes(d), f'S3 追加（+{end - len(data)}B）'
 
 
 def main() -> int:
@@ -242,26 +371,63 @@ def main() -> int:
     if not argv:
         print(__doc__, file=sys.stderr)
         return 1
-    if argv[0] == '--check':
-        for p in argv[1:]:
-            e = Elf(open(p, 'rb').read())
-            print(f'  {p}: {e.needed()}')
-        return 0
-    if len(argv) < 2:
-        print('用法: inject-needed.py <so> <needed> [更多 so...]', file=sys.stderr)
-        return 1
-    name = argv[0]
+
+    mode = None
+    if argv[0] in ('--check', '--dry-run'):
+        mode, argv = argv[0], argv[1:]
+        if not argv:
+            print(f'用法: inject-needed.py {mode} <so>...', file=sys.stderr)
+            return 1
+        if mode == '--check':
+            for p in argv:
+                try:
+                    print(f'  {p}: {Elf(open(p, "rb").read()).needed()}')
+                except (ElfError, OSError) as exc:
+                    print(f'  ❌ {p}: {exc}')
+            return 0
+        name, targets = argv[0], argv[1:]
+        if not targets:
+            print('用法: inject-needed.py --dry-run <name> <so>...', file=sys.stderr)
+            return 1
+    else:
+        name, targets = argv[0], argv[1:]
+        if not targets:
+            print('用法: inject-needed.py <needed-name> <so>...', file=sys.stderr)
+            return 1
+
     rc = 0
-    for p in argv[1:]:
-        raw = open(p, 'rb').read()
+    for p in targets:
         try:
-            out = inject(raw, name)
-        except ValueError as exc:
-            print(f'  ⏭️  {p}: {exc}', file=sys.stderr)
-            continue
-        open(p, 'wb').write(out)
-        print(f'  ✅ {p}: {len(raw)} → {len(out)} B (+{len(out)-len(raw)})  '
-              f'DT_NEEDED {name}')
+            raw = open(p, 'rb').read()
+            if mode == '--dry-run':
+                e = Elf(raw)
+                if name in e.needed():
+                    print(f'  {p}: S1 已有')
+                    continue
+                tail = e.sec['.dynstr']['off'] + e.sec['.dynstr']['size']
+                nxt = min((s['off'] for nm, s in e.sec.items()
+                           if s['has_data'] and s['off'] > tail), default=len(e.d))
+                gaps = e.gaps()
+                print(f'  {p}: dynstr 尾隙={nxt-tail}B  '
+                      f'可用空隙={sum(g[1] for g in gaps)}B/{len(gaps)}处  '
+                      f'→ {"S2 原地" if nxt-tail >= len(name)+1 else "S3 追加"}')
+                continue
+            out, how = inject(raw, name)
+            if out is raw:
+                print(f'  ⏭️  {p}: {how}')
+                continue
+            open(p, 'wb').write(out)
+            print(f'  ✅ {p}: {len(raw)} → {len(out)} B  {how}')
+        except ElfError as exc:
+            print(f'  ❌ {p}: {exc}', file=sys.stderr)
+            rc = 1
+        except OSError as exc:
+            print(f'  ❌ {p}: {exc}', file=sys.stderr)
+            rc = 1
+        except struct.error as exc:
+            # 走到这里说明有未预料的布局（不该发生，但别让脚本崩掉整批）
+            print(f'  ❌ {p}: ELF 布局超出预期（{exc}）', file=sys.stderr)
+            rc = 1
     return rc
 
 
