@@ -3506,8 +3506,12 @@ if [[ $WANT_SIGCHECK -eq 1 || $WANT_TRANSPILE -eq 1 || $WANT_ENVCHECK -eq 1 \
       fi
       _out="$(python3 "$ROOT/scripts/repack/inject-needed.py" libnc.so "${_targets[@]}" 2>&1)"
       echo "$_out" | sed 's/^/  /'
-      _hide_total=$(( _hide_total + $(echo "$_out" | grep -c '✅') ))
-      _hide_fail=$(( _hide_fail + $(echo "$_out" | grep -c '❌') ))
+      # ⚠️ grep -c 无匹配时退出码 1 → 在 $(...) 里会被 set -e 杀掉整个脚本
+      # （CI 实测踩过：rc=1 行号指向这行）。必须 || true 兜住。
+      _n_ok=$(echo "$_out" | grep -c '✅' || true)
+      _n_bad=$(echo "$_out" | grep -c '❌' || true)
+      _hide_total=$(( _hide_total + _n_ok ))
+      _hide_fail=$(( _hide_fail + _n_bad ))
     done
     echo "  → 成功挂载 $_hide_total 个，跳过/失败 $_hide_fail 个"
     # 纪律③的反面：一个都没挂上 = 开关失效，必须红（静默失效最危险）
