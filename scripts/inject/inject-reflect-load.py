@@ -123,7 +123,7 @@ def _inject_into_method(content, method_re, desc):
     if body_end < 0:
         return content, 'malformed'
     body = content[body_start:body_end]
-    if desc + '->load()V' in body:
+    if desc + '->load(Landroid/content/Context;)V' in body:
         return content, 'already'
 
     # ⚠️ 在【每一个】return-void 前都插，不是只插最后一个。
@@ -145,7 +145,10 @@ def _inject_into_method(content, method_re, desc):
     new_body = body
     for mm in reversed(rets):
         indent = mm.group(1)
-        ins = f'{indent}invoke-static {{}}, {desc}->load()V\n'
+        # ⚠️ 必须传 Context（p0）：LoaderInit 要靠它取 nativeLibraryDir
+        # 拼绝对路径调用 System.load。传空寄存器列表会编不过（签名不符）。
+        # onCreate 的 p0 就是 this（Activity 本身是 Context），零额外寄存器。
+        ins = f'{indent}invoke-static {{p0}}, {desc}->load(Landroid/content/Context;)V\n'
         new_body = new_body[:mm.start()] + ins + new_body[mm.start():]
     return (content[:body_start] + new_body + content[body_end:],
             f'appended x{len(rets)}')

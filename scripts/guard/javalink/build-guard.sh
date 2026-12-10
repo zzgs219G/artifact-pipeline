@@ -110,8 +110,8 @@ import re, sys
 src = open(sys.argv[1], encoding='utf-8').read()
 K = 0x5A
 want = {'C_SYSTEM': 'java.lang.System',
-        'C_METHOD': 'loadLibrary',
-        'C_SONAME': 'nc'}
+        'C_METHOD': 'load',
+        'C_SUFFIX': '/libnc.so'}
 bad = []
 for field, expect in want.items():
     m = re.search(re.escape(field) + r'\s*=\s*\{([^}]*)\}', src, re.S)
