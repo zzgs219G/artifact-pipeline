@@ -661,16 +661,37 @@ static int apk_locate_env(char *out, size_t outlen) {
 SIG_SEC_MARKED_NOVMP
 /* APK 路径是否属于【自己】（2026-12-10，与 nox 的 ncg_path_from_maps_line 同规则）。
  *
- * 判据：路径里必须出现 `/<self_pkg>-`。
+ * ═══ 为什么需要这个函数（真机事故，囧次元 1.0.17）═══
+ *
+ * apk_locate_maps 原本只认「maps 里第一个含 base.apk 的行」，不校验归属。
+ * 第三方 SDK 会在自己进程里映射别人的 APK，于是同一份包两次解锁读到不同 APK：
+ *
+ *     21:01:13  第 1 次解锁（App 启动）
+ *               命中 com.dskiow.cjsq.p1/.../base.apk              ✅ mismatch=0
+ *     21:01:25  第 2 次解锁（快手 SDK 加载自己的 so，它带 DT_NEEDED libnc.so）
+ *               命中 com.google.android.webview/.../base.apk      ❌ mismatch=1
+ *               → 读的是 WebView 的证书 → 「确认被重签」→ 延时 abort
+ *
+ * 实测同一份包先后读到过 com.youdao.dict / com.google.android.webview /
+ * com.azure.authenticator —— 都是第三方 SDK 映射进本进程的别人的 APK。
+ *
+ * 这不只是兼容问题，是【安全漏洞】：攻击者在自己进程里 mmap 任意一个用
+ * 相同证书签名的 APK，就能让校验读到「正确」的证书而放行。
+ *
+ * ═══ 判据 ═══
+ *
+ * 路径里必须出现 `/<self_pkg>-`。Android 安装目录命名是固定的：
  *     /data/app/~~<base64>/<包名>-<base64>/base.apk
  *
- * ⚠️ 不能裸 strstr(path, pkg)：包名可能互为前缀
- *     （com.a 与 com.a.b，或 com.p1 与 com.p10），
- *     必须同时要求左边是 '/'、右边是 '-'。
- * ⚠️ self_pkg 为空 → 一律返回「是」（退回旧行为，不过滤）。
- *     宁可弱一点也不让正常包全 fail-closed（宿主测试没有 cmdline）。
+ * ⚠️ 不能裸 strstr(path, pkg)：包名可能互为前缀（com.a 与 com.a.b，
+ *    或 com.p1 与 com.p10），必须同时要求左边是 '/'、右边是 '-'。
+ * ⚠️ self_pkg 为空 → 返回「是」（退回旧行为，不过滤）。宁可弱一点也不让
+ *    正常包全 fail-closed（宿主测试没有 cmdline）。
  *
- * 返回 1 = 是自己的（或无法判定，放行）；0 = 是别人的（跳过）。 */
+ * 返回 1 = 是自己的（或无法判定，放行）；0 = 是别人的（跳过）。
+ *
+ * 单测：scripts/guard/tests/test-apk-locate-pkg-filter.py（13 断言，
+ * 含事故里实际读到的那三个别人 APK）。 */
 static int sig_apk_is_self(const char *path, const char *self_pkg) {
     size_t pl;
     const char *q;
@@ -693,28 +714,7 @@ static int apk_locate_maps(char *out, size_t outlen) {
     char line[512];
     char *p;
 
-    /* ⚠️⚠️ 2026-12-10 安全修复：候选 APK 必须是【自己的】。
-     *
-     * 真机事故（囧次元 1.0.17）：本函数只认「maps 里第一个含 base.apk 的行」，
-     * 不校验这个 APK 是不是自己的。而第三方 SDK 会在自己进程里映射别人的 APK：
-     *
-     *     21:01:13  第 1 次解锁（App 启动）   命中 com.dskiow.cjsq.p1/.../base.apk   ✅
-     *     21:01:25  第 2 次解锁（快手 SDK 加载自己的 so，其 DT_NEEDED libnc.so）
-     *               命中 com.google.android.webview/.../base.apk                   ❌
-     *               → 读的是 WebView 的证书 → 【失败】确认被重签 → 延时 abort
-     *
-     * 实测同一份包先后读到过 com.youdao.dict / com.google.android.webview /
-     * com.azure.authenticator —— 都是别人映射进来的 APK。
-     *
-     * 这不只是兼容问题，是【安全漏洞】：攻击者在自己进程里 mmap 任意一个
-     * 用相同证书签名的 APK，就能让校验读到「正确」的证书而放行。
-     *
-     * 判据 = 路径里必须出现 `/<自己的包名>-`：Android 的安装目录命名固定为
-     *     /data/app/~~<base64>/<包名>-<base64>/base.apk
-     * ⚠️ 不能裸 strstr(path, pkg)：包名可能互为前缀（com.a 与 com.a.b），
-     *    必须同时要求左边 '/' 与右边 '-'（nox 侧 ncg_path_from_maps_line 同规则）。
-     * ⚠️ 拿不到包名时不拦截 —— 退回旧行为。宁可弱一点也不让正常包全 fail-closed
-     *    （宿主测试没有 cmdline）。 */
+    /* 2026-12-10 安全修复：候选必须是自己的 APK（详见 sig_apk_is_self）。 */
     char self_pkg[256];
     self_pkg[0] = '\0';
     if (get_pkg_name(self_pkg, sizeof(self_pkg)) != 0) self_pkg[0] = '\0';
