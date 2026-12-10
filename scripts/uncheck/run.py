@@ -121,21 +121,21 @@ def assemble_smali(decompiled_dir, out_dex, api):
 
 # ───────────────────────── zip 组装 ─────────────────────────
 
-def _load_module(name, relpath):
-    """加载文件名带连字符、不能常规 import 的模块。
+# 依赖加载统一走 scripts/lib/lib-loader.py（2026-12-10 去重）。
+# 本文件此前自己算 root（退两级），与 inject.py 的 _ROOT 各写一份。
+# ⚠️ 加载器无法自举，下面几行是唯一允许的重复。
+# _HERE = scripts/uncheck，往上退两级 = 仓库根。
+_ROOT = os.path.dirname(os.path.dirname(_HERE))
 
-    与 inject.py 的同名函数保持一致的语义（路径按本文件位置推算）。
-    """
-    # relpath 形如 ('scripts', 'uncheck', 'zip-reuse.py')，相对**仓库根**。
-    # _HERE = scripts/uncheck，所以往上退两级。
-    root = os.path.dirname(os.path.dirname(_HERE))
-    path = os.path.join(root, *relpath)
-    if not os.path.isfile(path):
-        raise RuntimeError(f'找不到依赖模块: {path}')
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+
+def _load_by_path_bootstrap(path):
+    spec = importlib.util.spec_from_file_location('lib_loader', path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_LL = _load_by_path_bootstrap(os.path.join(_ROOT, 'scripts/lib/lib-loader.py'))
 
 
 def _extract_sig_block(apk_path):
@@ -584,7 +584,9 @@ def run(in_apk, out_apk, keep_work=None, api=30):
             print('⚠️ 输入包没有 APK Signing Block（v1-only？），origin.apk 将不含签名块')
 
         print('==> 数据复用打包（origin.apk 与整包共享字节）')
-        reuse_mod = _load_module('zip_reuse', ('scripts', 'uncheck', 'zip-reuse.py'))
+        reuse_mod = _LL.import_by_relpath(
+            'zip_reuse', ('scripts', 'uncheck', 'zip-reuse.py'),
+            repo_root=_ROOT)
         reused = os.path.join(work, 'reused.apk')
         st = reuse_mod.build(tmp_apk, reused)
         print(f'    中间包 {st["src_size"]/1e6:.2f} MB '

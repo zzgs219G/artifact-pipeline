@@ -82,22 +82,29 @@ _ONCREATE_ACT_RE = re.compile(
     r'^\.method\s[^\n]*\bonCreate\s*\(\s*Landroid/os/Bundle;\s*\)V', re.M)
 
 
-def _load_module(name, path):
-    spec = importlib.util.spec_from_file_location(name, path)
+# ── 依赖加载：统一走 scripts/lib/lib-loader.py（2026-12-10 去重）──────
+# ⚠️ 加载器无法自举，这几行是**唯一允许的重复**（详见 lib-loader.py 文末）。
+#    ⚠️ 必须先定义函数再调用（Python 执行到赋值那行时函数得存在）。
+def _load_by_path_bootstrap(path):
+    """把 lib-loader.py 自身加载进来（它不能用自己加载自己）。"""
+    spec = importlib.util.spec_from_file_location('lib_loader', path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
 
 
-def _inject_loadlib():
-    return _load_module('inject_loadlib',
-                        os.path.join(_HERE, 'inject-loadlib.py'))
+_LIB_LOADER = _load_by_path_bootstrap(
+    os.path.join(_HERE, '..', 'lib', 'lib-loader.py'))
 
+
+def _inject_loadlib():
+    return _LIB_LOADER.import_by_path(
+        'inject_loadlib', os.path.join(_HERE, 'inject-loadlib.py'))
 
 
 def _load_dex_capacity():
-    return _load_module('dex_capacity',
-                        os.path.join(_HERE, '..', 'repack', 'dex-capacity.py'))
+    return _LIB_LOADER.import_by_path(
+        'dex_capacity', os.path.join(_HERE, '..', 'repack', 'dex-capacity.py'))
 
 
 def find_smali_by_class(decompiled_dir, desc):
@@ -112,9 +119,9 @@ def find_smali_by_class(decompiled_dir, desc):
 
 
 def _load_javacheck():
-    return _load_module('inject_javacheck',
-                        os.path.join(_HERE, '..', 'guard', 'javalink',
-                                     'inject-javacheck.py'))
+    return _LIB_LOADER.import_by_path(
+        'inject_javacheck', os.path.join(_HERE, '..', 'guard', 'javalink',
+                                         'inject-javacheck.py'))
 
 
 def find_app_class(decompiled_dir):

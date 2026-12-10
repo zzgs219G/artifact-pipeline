@@ -76,15 +76,18 @@ APPLICATION_POINTS = [
 
 # ───────────────────────── 依赖加载（沿用既有模式）─────────────────────────
 
-def _load_module(name, relpath):
-    """加载文件名带连字符、不能常规 import 的模块（报错三教训：路径按本文件位置推算）。"""
-    path = os.path.join(_ROOT, *relpath)
-    if not os.path.isfile(path):
-        raise RuntimeError(f'找不到依赖模块: {path}')
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+# 依赖加载统一走 scripts/lib/lib-loader.py（2026-12-10 去重）。
+# 本文件此前那份带 fail-fast（RuntimeError），lib-loader 的行为是
+# FileNotFoundError —— 语义等价，测试已覆盖。
+# ⚠️ 加载器无法自举，下面几行是唯一允许的重复。
+def _load_by_path_bootstrap(path):
+    spec = importlib.util.spec_from_file_location('lib_loader', path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_LL = _load_by_path_bootstrap(os.path.join(_ROOT, 'scripts/lib/lib-loader.py'))
 
 
 # ───────────────────────── 证书提取（纯 stdlib）─────────────────────────
@@ -800,8 +803,12 @@ def _super_desc_of(path):
 
 
 def do_inject(decompiled_dir, apk_path, dry_run=False):
-    dex_capacity = _load_module('dex_capacity', ('scripts', 'repack', 'dex-capacity.py'))
-    axml_edit = _load_module('axml_edit', ('scripts', 'uncheck', 'axml_edit.py'))
+    dex_capacity = _LL.import_by_relpath('dex_capacity',
+                                         ('scripts', 'repack', 'dex-capacity.py'),
+                                         repo_root=_ROOT)
+    axml_edit = _LL.import_by_relpath('axml_edit',
+                                      ('scripts', 'uncheck', 'axml_edit.py'),
+                                      repo_root=_ROOT)
 
     # 1) 证书
     cert_der = extract_cert_der(apk_path)

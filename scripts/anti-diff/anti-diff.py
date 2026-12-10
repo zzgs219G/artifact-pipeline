@@ -128,16 +128,23 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.dirname(os.path.dirname(_HERE))          # scripts/anti-diff → 仓库根
 
 
-def _load_module(name: str, rel_path: str):
+# 依赖加载统一走 scripts/lib/lib-loader.py（2026-12-10 去重：
+# 此前本仓库有 5 份 _load_module 各写各的路径算法，失败还各不一样）。
+# ⚠️ 加载器无法自举，下面 3 行是唯一允许的重复。
+def _load_by_path_bootstrap(path):
+    """把 lib-loader.py 自身加载进来（它不能用自己加载自己）。"""
     import importlib.util
-    path = os.path.join(_ROOT, rel_path)
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    spec = importlib.util.spec_from_file_location('lib_loader', path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
-_INJECT = _load_module('inject_loadlib', 'scripts/inject/inject-loadlib.py')
+_LL = _load_by_path_bootstrap(os.path.join(_ROOT, 'scripts/lib/lib-loader.py'))
+
+_INJECT = _LL.import_by_relpath('inject_loadlib',
+                                'scripts/inject/inject-loadlib.py',
+                                repo_root=_ROOT)
 SMALI_DIR_RE = _INJECT.SMALI_DIR_RE
 
 CLASS_MARK = '# nc-antidiff-applied v1'   # 已处理类的标记注释(幂等判定)
@@ -619,7 +626,9 @@ def _method_locals_count(method_lines):
 # 抽到 scripts/lib/lib-smali-params.py,anti-diff 独占该实现
 # (历史上 light-obf 也曾共用;该模块 2026-09 已下线删除),
 # 严禁在本文件再写副本或 fork 逻辑(报错七:单一真相)。
-_PARAMS_LIB = _load_module('lib_smali_params', 'scripts/lib/lib-smali-params.py')
+_PARAMS_LIB = _LL.import_by_relpath('lib_smali_params',
+                                    'scripts/lib/lib-smali-params.py',
+                                    repo_root=_ROOT)
 count_param_slots = _PARAMS_LIB.count_param_slots
 max_param_index = _PARAMS_LIB.max_param_index
 

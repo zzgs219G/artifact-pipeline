@@ -21,22 +21,32 @@ import sys
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.dirname(os.path.dirname(_HERE))          # scripts/string-enc → 仓库根
 
-def _load_module(name: str, rel_path: str):
-    """文件名带连字符,不能常规 import → 与 mark-native.py 同款 importlib 加载。
-    (报错三教训:基于 __file__ 的路径在脚本移动后必须重算,这里从本文件位置推算)"""
-    path = os.path.join(_ROOT, rel_path)
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+# 依赖加载统一走 scripts/lib/lib-loader.py（2026-12-10 去重：此前本仓库
+# 有 5 份 _load_module 各写各的路径算法，失败行为还各不相同）。
+# ⚠️ 加载器无法自举，下面几行是唯一允许的重复（见 lib-loader.py 文末）。
+def _load_by_path_bootstrap(path):
+    """把 lib-loader.py 自身加载进来（它不能用自己加载自己）。"""
+    spec = importlib.util.spec_from_file_location('lib_loader', path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_LL = _load_by_path_bootstrap(os.path.join(_ROOT, 'scripts/lib/lib-loader.py'))
 
 # 规则解析复用 dcc 侧同一脚本(用户要求"语法与 dex2c_rules 完全一致")
-_RULES = _load_module('rules_to_filter', 'scripts/filter/rules-to-filter.py')
+_RULES = _LL.import_by_relpath('rules_to_filter',
+                               'scripts/filter/rules-to-filter.py',
+                               repo_root=_ROOT)
 # smali 目录名约定复用 inject-loadlib 的单一真相(报错七:别处不要另写一份正则)
-_INJECT = _load_module('inject_loadlib', 'scripts/inject/inject-loadlib.py')
+_INJECT = _LL.import_by_relpath('inject_loadlib',
+                                'scripts/inject/inject-loadlib.py',
+                                repo_root=_ROOT)
 SMALI_DIR_RE = _INJECT.SMALI_DIR_RE
 # dex 容量判定(报错五十九):桩落点不能固定 smali/,大型包 classes.dex 会贴顶
-_DEX_CAPACITY = _load_module('dex_capacity', 'scripts/repack/dex-capacity.py')
+_DEX_CAPACITY = _LL.import_by_relpath('dex_capacity',
+                                     'scripts/repack/dex-capacity.py',
+                                     repo_root=_ROOT)
 
 # 解密桩占用的方法数上界（用于 dex 容量判定）。
 # 桩骨架实测 5 个方法定义 + 少量外部引用（String/Base64 等），给 30 的上界；
