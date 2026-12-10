@@ -126,16 +126,29 @@ def _inject_into_method(content, method_re, desc):
     if desc + '->load()V' in body:
         return content, 'already'
 
-    # 找方法体里最后一个 return-void（<clinit>/onCreate 都是 ()V）
-    # ⚠️ 行首锚定 + 完整 token，避免匹配注释里的字样（smali 注释以 # 开头）。
+    # ⚠️ 在【每一个】return-void 前都插，不是只插最后一个。
+    #
+    # 2026-12-10 真机踩过：Compose 的 onCreate 有多条返回路径
+    #   :goto_1  if-eqz v0, :cond_3
+    #            ... return-void          ← 路径 A：Compose 已初始化，提前返回
+    #   :cond_3  ...
+    #            return-void              ← 路径 B
+    # 只插最后一个 → 走路径 A 时永远不会执行 → 反射层等于不存在。
+    # 而且当时的表现极具迷惑性：删掉直调层后**反而不崩**（因为 nc 压根没被加载）。
+    #
+    # 每个 return 前都插是安全的：LoaderInit.load() 幂等（dlopen 引用计数），
+    # 且只会在实际执行到的那条路径上跑一次。
     rets = [mm for mm in re.finditer(r'^([ \t]*)return-void[ \t]*$', body, re.M)]
     if not rets:
         return content, 'no-return'
-    last = rets[-1]
-    indent = last.group(1)
-    ins = f'{indent}invoke-static {{}}, {desc}->load()V\n'
-    at = body_start + last.start()
-    return content[:at] + ins + content[at:], 'appended'
+    # 从后往前插，避免前面的插入影响后面 match 的偏移
+    new_body = body
+    for mm in reversed(rets):
+        indent = mm.group(1)
+        ins = f'{indent}invoke-static {{}}, {desc}->load()V\n'
+        new_body = new_body[:mm.start()] + ins + new_body[mm.start():]
+    return (content[:body_start] + new_body + content[body_end:],
+            f'appended x{len(rets)}')
 
 
 def install_class(decompiled_dir):
@@ -188,9 +201,9 @@ def do_inject(decompiled_dir, package_name=None, dry_run=False):
             content = fp.read()
         content, st = _inject_into_method(content, _ONCREATE_RE, DESC)
         result[cls] = f'onCreate={st}'
-        if st in ('appended', 'already'):
+        if st.startswith('appended') or st == 'already':
             any_ok = True
-        if not dry_run and st == 'appended':
+        if not dry_run and st.startswith('appended'):
             with open(path, 'w', encoding='utf-8') as fp:
                 fp.write(content)
     return result, any_ok
