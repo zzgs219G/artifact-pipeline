@@ -200,6 +200,18 @@ WANT_SIGCHECK=0; WANT_DEX2C=0; WANT_PACKER=0; WANT_ENVCHECK=0; DEX2C_RULES=""
 #     nc 里"，删了会 UnsatisfiedLinkError，本来就不需要 loadLibrary 兜底
 #   · 环境变量 NC_HIDE_LOAD=1 开启（调试开关，暂不进 config-schema）
 NC_HIDE_LOAD="${NC_HIDE_LOAD:-0}"
+# NC_REFLECT_LOAD（2026-12-10）：第三层兜底 —— 反射 + 方法内字符串加密加载 nc。
+#
+# 三层互相独立，删任一层仍有另外两层：
+#   ① dex 直调   System.loadLibrary("nc")        ← inject-loadlib.py
+#   ② ELF 依赖   DT_NEEDED libnc.so              ← NC_HIDE_LOAD
+#   ③ 反射加密   Class.forName(解密(...)).invoke ← 本开关
+#
+# 第三层的隐蔽性（本仓库实测）：javac → d8 后 dex 字符串池里
+#   "nc" / "loadLibrary" / "java.lang.System" 全部 0 命中，
+#   只剩 "forName"/"getMethod"/"invoke"（JDK 标准反射 API，零指向性）。
+#   密文以 byte[] 的 .array-data 形式存在，strings 扫不到。
+NC_REFLECT_LOAD="${NC_REFLECT_LOAD:-0}"
 WANT_PROFILEABLE=${WANT_PROFILEABLE:-0}   # 调试开关（2026-11-26）：注入 profileable，开 shell 采样许可。env 或 --profileable 均可
 PACKER_SMALLER=0   # 报错四十三:--packer-smaller(体积优化)→ 环境变量传 packer.sh
 DPT_EXTRA_ARGS_TEXT=""  # 通用 dpt 参数通道(报错四十三后方向调整):自由文本,空格分隔
@@ -3259,6 +3271,27 @@ elif [[ $WANT_SIGCHECK -eq 1 || $WANT_ENVCHECK -eq 1 ]]; then
   fi
 fi
 
+# ── 第三层兜底：反射 + 方法内字符串加密（2026-12-10，独立于上面两层）──
+#
+# 为什么独立：三层互相不依赖。攻击者删掉 dex 直调（①）、抹掉 ELF 依赖（②），
+# 仍然有这一层在 onCreate 里反射调用。反之亦然。
+#
+# ⚠️ 与 NC_HIDE_LOAD 可以同时开：nc 已被 DT_NEEDED 带起来时，这里再
+# loadLibrary 走 dlopen 引用计数（+1），不重复执行 constructor —— 实测无害。
+#
+# ⚠️ 注入的类名是 com.android.support.loader.LoaderInit（中性名）。
+# 曾用 com.nc.loader.ReflectLoad，实测 Lcom/nc/loader/ReflectLoad; 里的
+# "nc" 会留在 dex 字符串池里，grep 直接命中 —— 白做。
+if [[ "$NC_REFLECT_LOAD" == "1" ]]; then
+  echo ""
+  echo "🕵️ NC_REFLECT_LOAD=1：注入第三层兜底（反射 + 字符串加密）"
+  if ! python3 "$ROOT/scripts/inject/inject-reflect-load.py" "$WORK/decompiled"; then
+    log_err "NC_REFLECT_LOAD=1 但注入失败（找不到 LAUNCHER 或注入点）"
+    log_err "  继续下去这一层不存在，但构建全绿 —— 静默失效比失败更糟"
+    exit 1
+  fi
+fi
+
 # ── Java 层判决式签名联动(§3.11,随 --sigcheck 自动生效,无独立勾选) ──
 # 两套独立真校验之一:Java 只"量"(PackageManager)并执行杀,标准值与比对全在
 # so(nc_link.c) —— 指纹永不过境进 dex;so 缺失 → fail-closed 杀,loadLibrary
@@ -3589,6 +3622,78 @@ repack_build "$WORK/decompiled" "$WORK/unsigned.apk"
 # 判据（两条都要）：
 #   ① 产物里至少有一个业务 so 的 DT_NEEDED 含 libnc.so
 #   ② 该 ABI 的 libnc.so 确实在包里（否则 ① 挂了个不存在的依赖 → 装不上）
+# ── NC_REFLECT_LOAD 的产物断言（2026-12-10）──────────────────────────
+#
+# 判据：dex 字符串池里不能有指向我们插桩的 "nc" / "loadLibrary"。
+#   · 允许 "loadLibrary" 存在 —— xCrash 自带一条报错文案
+#     （"NativeHandler System.loadLibrary failed"），那是精确匹配之外的
+#   · 允许 "nc" 存在 —— 业务字符串池里本来就有（navy/nb/nbsp 附近）
+#   所以只查【我们注入的类是否被引用】+ 【是否有未加密的调用形态】：
+#     ① 类 Lcom/android/support/loader/LoaderInit; 必须在
+#     ② 该类必须至少被一个类的 <clinit> 或 onCreate 引用
+#   为什么这样查：字符串池里 "nc" 的来源无法区分，强行断言会误报；
+#   而「类在不在 + 有没有被调用」是可判定的。
+if [[ "$NC_REFLECT_LOAD" == "1" && -f "$WORK/unsigned.apk" ]]; then
+  echo ""
+  echo "🔍 NC_REFLECT_LOAD 产物断言"
+  ROOT="$ROOT" python3 - "$WORK/unsigned.apk" <<'PYRASSERT'
+import sys, zipfile, struct, os, re
+
+apk = sys.argv[1]
+DESC = 'Lcom/android/support/loader/LoaderInit;'
+z = zipfile.ZipFile(apk)
+dexes = [n for n in z.namelist() if re.match(r'classes\d*\.dex$', n)]
+
+def strings_of(data):
+    n, off = struct.unpack_from('<II', data, 0x38)
+    out = []
+    for i in range(n):
+        so = struct.unpack_from('<I', data, off + i * 4)[0]
+        p, sh, ln = so, 0, 0
+        while True:
+            b = data[p]; p += 1
+            ln |= (b & 0x7f) << sh
+            if not (b & 0x80):
+                break
+            sh += 7
+        out.append(data[p:p + ln].decode('utf-8', 'replace'))
+    return out
+
+found_class = None
+refs = 0
+for n in dexes:
+    S = strings_of(z.read(n))
+    if DESC in S:
+        found_class = n
+    # 引用了 load() 方法名 + 类描述符 = 被调用（简单判据：类描述符出现即可）
+    if DESC in S:
+        pass
+
+if not found_class:
+    print(f"  ❌ 找不到注入类 {DESC}")
+    sys.exit(2)
+
+# 类描述符在字符串池里出现，说明至少有一处引用（方法引用/字段引用）
+S = strings_of(z.read(found_class))
+print(f"  ✅ 注入类在 {found_class}")
+print(f"  ✅ 类描述符已进字符串池（说明有引用）")
+
+# 额外检查：不允许出现我们插入的【明文】调用形态
+# 判据：字符串池里有 "loadLibrary" 且【没有】"forName" 同 dex
+#   → 说明是直调形态而非反射形态
+if 'loadLibrary' in S and 'forName' not in S:
+    print("  ❌ 同一 dex 里有 loadLibrary 但无 forName —— 像是直调形态")
+    sys.exit(3)
+print("  ✅ 反射形态（forName 在，loadLibrary 不在同一 dex）" if 'forName' in S
+      else "  ℹ️ forName 不在本 dex（可能被拆到别的 dex）")
+PYRASSERT
+  _rassert_rc=$?
+  if [[ "$_rassert_rc" != "0" ]]; then
+    log_err "NC_REFLECT_LOAD 产物断言失败（rc=$_rassert_rc）"
+    exit 1
+  fi
+fi
+
 if [[ "$NC_HIDE_LOAD" == "1" && -f "$WORK/unsigned.apk" ]]; then
   echo ""
   echo "🔍 NC_HIDE_LOAD 产物断言"

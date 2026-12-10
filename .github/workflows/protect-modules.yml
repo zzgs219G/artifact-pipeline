@@ -66,6 +66,11 @@ on:
         required: false
         type: boolean
         default: false
+      reflect_load:
+        description: '【实验】第三层兜底：反射 + 方法内字符串加密加载 nc（dex 里搜不到 nc/loadLibrary/java.lang.System）。与 hide_load 互相独立，可同时开'
+        required: false
+        type: boolean
+        default: false
       no_lock:
         description: '【测试用】跳过 so 锁箱（.ncx/.ncxr/.ncxh 保持明文）。产物能跑但静态可读，不可发给终端用户'
         required: false
@@ -916,6 +921,9 @@ jobs:
       # NC_HIDE_LOAD（2026-12-10）：用 DT_NEEDED 替代 loadLibrary 插桩。
       # 见 protect.sh 里 NC_HIDE_LOAD 的注释（三处改动 + 四条纪律）。
       NC_HIDE_LOAD: ${{ inputs.hide_load && '1' || '0' }}
+      # NC_REFLECT_LOAD（2026-12-10）：第三层兜底，反射 + 字符串加密。
+      # 见 protect.sh 里 NC_REFLECT_LOAD 的注释（三层分工 + 实测依据）。
+      NC_REFLECT_LOAD: ${{ inputs.reflect_load && '1' || '0' }}
       TMP_NOLOCK: ${{ inputs.no_lock && '1' || '0' }}
       # 与 TMP_NOLOCK 不是一回事：这个连 nox 的 .c 都不编进 so。
       # 见 protect.sh 里 TMP_NONOX 的注释（量模块体积用的那一段）。
