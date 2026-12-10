@@ -834,8 +834,12 @@ def main() -> int:
     ap.add_argument("--dpt-extra", default="", help="附加 dpt.jar 参数")
     ap.add_argument("--direct", action="store_true",
                     help="绕过 relay，直接用 gh workflow run 触发。"
-                         "用途：relay 只转发它认识的字段（实测 no_lock 会被静默丢弃），"
-                         "需要传新参数时走这条路。要求本机已 gh auth login")
+                         "⚠️ **一般不要用**：走网关（默认）会更快（实测 85s vs 120~416s）、"
+                         "产物自动下载到本地、自动验签、能回显服务端受理的模块清单。"
+                         "★ 2026-12-10 实测更正：此前注释说 relay 会静默丢弃新字段，"
+                         "用 hide_load / reflect_load 复测**已不成立** —— "
+                         "网关现在原样转发（no-hide-load 与默认 hide_load=1 两种都验过）。"
+                         "保留本开关仅用于网关不可用时的应急。要求本机已 gh auth login")
     ap.add_argument("--repo", default="zzgs219G/artifact-pipeline",
                     help="--direct 模式的目标仓库（默认 %(default)s）")
     ap.add_argument("--no-lock", action="store_true",
