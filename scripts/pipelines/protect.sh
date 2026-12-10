@@ -3289,10 +3289,24 @@ fi
 if [[ "$NC_REFLECT_LOAD" == "1" ]]; then
   echo ""
   echo "🕵️ NC_REFLECT_LOAD=1：注入第三层兜底（反射 + 字符串加密）"
-  if ! python3 "$ROOT/scripts/inject/inject-reflect-load.py" "$WORK/decompiled"; then
-    log_err "NC_REFLECT_LOAD=1 但注入失败（找不到 LAUNCHER 或注入点）"
-    log_err "  继续下去这一层不存在，但构建全绿 —— 静默失效比失败更糟"
-    exit 1
+  # ⚠️ 失败是否致命：取决于"本来该不该有注入点"。
+  #   本次跑的是有 so 的组合（sigcheck/envcheck/dex2c 任一）→ 必然有
+  #   LAUNCHER Activity，注入失败是真缺口 → 必须红。
+  #   纯 dex 组合（如只勾 stringenc 的 Java 桩）→ 本来就不该有这一层 → 跳过。
+  #
+  # 为什么不一刀切 exit 1：test-packer.sh 的桩环境用一个假 manifest
+  # （内容只有 "x"）跑 --packer，解析不出 LAUNCHER 是**预期行为**，
+  # 一刀切会让那个测试红（实测踩过）。
+  _rl_rc=0
+  python3 "$ROOT/scripts/inject/inject-reflect-load.py" "$WORK/decompiled" || _rl_rc=$?
+  if [[ $_rl_rc -ne 0 ]]; then
+    if [[ $WANT_SIGCHECK -eq 1 || $WANT_TRANSPILE -eq 1 || $WANT_ENVCHECK -eq 1 \
+          || $WANT_NATIVE_STUB -eq 1 ]]; then
+      log_err "NC_REFLECT_LOAD=1 但注入失败（rc=$_rl_rc，找不到 LAUNCHER 或注入点）"
+      log_err "  本组合有 so，必然存在 LAUNCHER —— 注入失败是真缺口，构建终止"
+      exit 1
+    fi
+    log_warn "NC_REFLECT_LOAD=1 但本组合无 so / 无 LAUNCHER，跳过第三层（符合预期）"
   fi
 fi
 
@@ -3637,7 +3651,11 @@ repack_build "$WORK/decompiled" "$WORK/unsigned.apk"
 #     ② 该类必须至少被一个类的 <clinit> 或 onCreate 引用
 #   为什么这样查：字符串池里 "nc" 的来源无法区分，强行断言会误报；
 #   而「类在不在 + 有没有被调用」是可判定的。
-if [[ "$NC_REFLECT_LOAD" == "1" && -f "$WORK/unsigned.apk" ]]; then
+# 只在「本组合应该有这一层」时才断言（同注入步骤的判据）。
+# 纯 dex / 桩环境没有真实 LAUNCHER 与 dex，断言必然失败 —— 那是预期。
+if [[ "$NC_REFLECT_LOAD" == "1" && -f "$WORK/unsigned.apk" ]] \
+   && [[ $WANT_SIGCHECK -eq 1 || $WANT_TRANSPILE -eq 1 || $WANT_ENVCHECK -eq 1 \
+         || $WANT_NATIVE_STUB -eq 1 ]]; then
   echo ""
   echo "🔍 NC_REFLECT_LOAD 产物断言"
   ROOT="$ROOT" python3 - "$WORK/unsigned.apk" <<'PYRASSERT'
@@ -3698,7 +3716,11 @@ PYRASSERT
   fi
 fi
 
-if [[ "$NC_HIDE_LOAD" == "1" && -f "$WORK/unsigned.apk" ]]; then
+# 只在「本组合应该有这一层」时断言（同注入步骤的判据）。
+# 桩环境（假 manifest / 无真实业务 so）里断言必然失败 —— 那是预期。
+if [[ "$NC_HIDE_LOAD" == "1" && -f "$WORK/unsigned.apk" ]] \
+   && [[ $WANT_SIGCHECK -eq 1 || $WANT_TRANSPILE -eq 1 || $WANT_ENVCHECK -eq 1 \
+         || $WANT_NATIVE_STUB -eq 1 ]]; then
   echo ""
   echo "🔍 NC_HIDE_LOAD 产物断言"
   _assert_out="$(ROOT="$ROOT" python3 - "$WORK/unsigned.apk" <<'PYASSERT'
