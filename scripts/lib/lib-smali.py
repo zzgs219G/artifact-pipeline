@@ -93,9 +93,19 @@ def parse_method_header(line: str):
         return None
     # ⚠️ 方法名与签名之间【没有空格】：`.method public a(I)V` 的 parts 是
     #    ['public', 'a(I)V']，不是 ['public', 'a', '(I)V']。
-    #    必须从【最后一个 '('】切：左边最后一段是方法名，右边是签名。
-    #    （2026-12-10 踩过：按空白切再取 parts[-1] 当签名，全部方法都 no match。）
-    paren = rest.rfind('(')
+    #
+    # ⚠️⚠️ 必须用【第一个】'(' 切，不是最后一个（2026-12-10 踩过两次）：
+    #    R8 会生成方法名里带括号的合成方法（报错十的形态）：
+    #      .method public static access$000(Lcom/A;->onCreate(...)V)V
+    #    用 rfind('(') 会切在内层 → name='access$000(Lcom/A;->onCreate'
+    #                  proto='(Landroid/os/Bundle;)V)V'
+    #    用正则 `(.*\S)\s*(\(.*\)\S+)$` 同样错（它也从最后一个 '(' 切）。
+    #    mark-native.py:130 的注释说非贪婪避开了报错十 —— 实际上没有，
+    #    只是当时的数据里没出现这种形态。
+    #
+    #    ⚠️ 注意 .method 头里的签名**不会**包含方法引用（签名是类型描述符），
+    #    所以"第一个 '('"一定就是签名起点。嵌套括号只会出现在**方法名**里。
+    paren = rest.find('(')
     if paren < 0:
         return None
     head = rest[:paren].rstrip()      # 'public a'

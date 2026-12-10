@@ -38,6 +38,26 @@ import sys
 
 SMALI_DIR_RE = re.compile(r'^smali(?:_classes\d+)?$')
 
+# ── smali 文本原语（.registers/.locals 正则等）单一真相 ──────────────
+# 2026-12-10：此前 .registers/.locals 正则全仓库 3 份副本
+# （本文件 + encrypt-strings 2 处）。改为引用 scripts/lib/lib-smali.py。
+# ⚠️ 加载器无法自举，下面几行是唯一允许的重复。
+_HERE_ = os.path.dirname(os.path.abspath(__file__))
+_ROOT_ = os.path.dirname(os.path.dirname(_HERE_))
+
+
+def _load_by_path_bootstrap(path):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('lib_loader', path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_LL = _load_by_path_bootstrap(os.path.join(_ROOT_, 'scripts/lib/lib-loader.py'))
+_LIB_SMALI = _LL.import_by_path('lib_smali',
+                                os.path.join(_ROOT_, 'scripts/lib/lib-smali.py'))
+
 # androguard 从 Dex2C 目录导入（2026-10-21 起；原 tools/dcc 已退役删除）。
 # dex2c.zip 携带的 androguard 与原 dcc 版语义逐字节相同（仅转义写法差异）。
 # 目录缺失时从 dex2c.zip 幂等解压到 <仓库根>/tools/（得单层 tools/Dex2C/）。
@@ -123,10 +143,12 @@ def _inject_into_method_body(content, header_re, so_name):
     if 'loadLibrary' in body:
         return content, 'already'
 
-    rm = re.search(r'^[ \t]*\.(registers|locals)[ \t]+(\d+)[ \t]*$', body, re.M)
+    # .registers/.locals 正则走 lib-smali 单一真相（2026-12-10 去重：
+    # 此前本文件 1 份 + encrypt-strings 2 份 = 3 份副本）
+    rm = _LIB_SMALI.REGS_RE.search(body)
     if not rm:
         return content, 'no-registers'
-    kind, total = rm.group(1), int(rm.group(2))
+    kind, total = rm.group('kind'), int(rm.group('n'))
 
     if kind == 'locals':
         if total < 1:

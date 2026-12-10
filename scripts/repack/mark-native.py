@@ -27,14 +27,26 @@ import os
 import re
 import sys
 
-# inject-loadlib.py 文件名带连字符,不能常规 import → 用 importlib 显式加载
-# (0f80c69 教训:基于 __file__ 的路径,移动脚本时必须重算;此处从本文件位置推算)
-_INJECT_MOD_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                '..', 'inject', 'inject-loadlib.py')
-_spec = importlib.util.spec_from_file_location('inject_loadlib', _INJECT_MOD_PATH)
-_inject_loadlib = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(_inject_loadlib)
+# 依赖加载统一走 scripts/lib/lib-loader.py（2026-12-10 去重：
+# 全仓库原有 5 份各写各的加载器，本文件是第 6 种写法）。
+# ⚠️ 加载器无法自举，下面几行是唯一允许的重复。
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_ROOT = os.path.dirname(os.path.dirname(_HERE))          # scripts/repack → 仓库根
+
+
+def _load_by_path_bootstrap(path):
+    spec = importlib.util.spec_from_file_location('lib_loader', path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_LL = _load_by_path_bootstrap(os.path.join(_ROOT, 'scripts/lib/lib-loader.py'))
+_inject_loadlib = _LL.import_by_path(
+    'inject_loadlib', os.path.join(_HERE, '..', 'inject', 'inject-loadlib.py'))
 SMALI_DIR_RE = _inject_loadlib.SMALI_DIR_RE
+# smali 文本原语（方法头解析）的单一真相
+_LIB_SMALI = _LL.import_by_path('lib_smali', os.path.join(_ROOT, 'scripts/lib/lib-smali.py'))
 
 SO_NAME = 'nc'
 
@@ -127,11 +139,9 @@ def process_smali(smali_path, targets):
         # 名字必须取括号前紧邻的一段 —— 不能用贪婪 (\(.*\)\S+)$:
         # access$000(Lcom/A;->onCreate(...))V 这类参数里嵌套方法引用的行,
         # 贪婪版会把名字解析成参数里的 onCreate,误杀无关方法(报错十)。
-        m = re.match(r'\.method\s+(.*\S)\s*(\(.*\)\S+)\s*$', header)
-        if m:
-            toks = m.group(1).split()
-            name, proto = toks[-1], m.group(2)
-            flags = ' '.join(toks[:-1])
+        h = _LIB_SMALI.parse_method_header(header)
+        if h:
+            name, proto, flags = h['name'], h['proto'], h['modifiers']
             if (cls, name, proto) in my_targets:
                 # 构造器不允许 native(dex 校验直接拒),dcc 规则也不会抽它
                 if '<init>' in name or '<clinit>' in name:
