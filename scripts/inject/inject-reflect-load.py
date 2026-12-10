@@ -59,11 +59,20 @@ DESC = 'Lcom/android/support/loader/LoaderInit;'
 CLASS_PATH = 'com/android/support/loader/LoaderInit'
 CLASS_FILE = 'com/android/support/loader/LoaderInit.smali'
 
-# 注入点：与 inject-loadlib 的双保险同型（<clinit> + onCreate）
-_CLINIT_RE = re.compile(r'^\.method\s[^\n]*\bconstructor\s+<clinit>\(\)V', re.M)
+# 注入点：**只插 onCreate 结尾，不插 <clinit>**（2026-12-10 用户拍板）
+#
+# 为什么只插 onCreate：
+#   <clinit> 是个纯初始化方法，通常只有几行。第①层（loadLibrary）已经插在
+#   它开头，再把第③层塞进同一个方法，无论放首尾都难免「两条 invoke-static
+#   挤在一个短方法里」的可疑形态。
+#   而 onCreate 通常几百行，第③层插在结尾、第①层在开头，中间隔着整段业务
+#   代码 —— 逆向者要逐个方法读完才能把两者关联起来。
+#
+# ⚠️ 代价（如实）：<clinit> 比 onCreate 早执行。若 App 的某个
+#   ContentProvider 在 Activity 之前就调用了加密字符串，此时 nc 还没被第③层
+#   加载 —— 但第①层（<clinit> 里的 loadLibrary）和第②层（DT_NEEDED）仍在，
+#   三层冗余的意义正在于此：任一层失效不会让整体失效。
 _ONCREATE_RE = re.compile(r'^\.method\s[^\n]*\bonCreate\s*\(\s*Landroid/os/Bundle;\s*\)V', re.M)
-_REGS_RE = re.compile(r'^[ \t]*\.(?P<kind>registers|locals)[ \t]+(?P<n>\d+)[ \t]*$', re.M)
-_LOAD_STMT = ('\n    invoke-static {}, %s->load()V\n' % DESC)
 
 
 def find_smali_by_class(decompiled_dir, desc):
@@ -96,11 +105,19 @@ def find_launcher_classes(decompiled_dir, package_name=None):
 
 
 def _inject_into_method(content, method_re, desc):
-    """往匹配到的方法体开头插 invoke-static。返回 (新内容, 状态)。"""
+    """往匹配到的方法体【末尾 return-void 之前】插 invoke-static。
+
+    ⚠️ 为什么不插方法开头（2026-12-10 用户指出）：
+      第①层（inject-loadlib）已经插在方法开头了。两层紧挨着放，逆向者
+      一眼就看到「连续两条 invoke-static，其中一条调一个莫名其妙的
+      LoaderInit」—— 这本身就是可疑模式。分开放（①开头 / ③结尾）后，
+      两处各自看起来都像正常的初始化代码。
+
+    返回 (新内容, 状态)。
+    """
     m = method_re.search(content)
     if not m:
         return content, 'no-method'
-    # 已有 → 幂等
     body_start = m.end()
     body_end = content.find('.end method', body_start)
     if body_end < 0:
@@ -108,13 +125,17 @@ def _inject_into_method(content, method_re, desc):
     body = content[body_start:body_end]
     if desc + '->load()V' in body:
         return content, 'already'
-    # 找 .registers/.locals 行，插在它之后
-    rm = _REGS_RE.search(body)
-    if not rm:
-        return content, 'no-registers'
-    # 只需零个寄存器（invoke-static {} 无参）→ 不必抬 .locals
-    ins_at = body_start + rm.end()
-    return content[:ins_at] + _LOAD_STMT + content[ins_at:], 'prepended'
+
+    # 找方法体里最后一个 return-void（<clinit>/onCreate 都是 ()V）
+    # ⚠️ 行首锚定 + 完整 token，避免匹配注释里的字样（smali 注释以 # 开头）。
+    rets = [mm for mm in re.finditer(r'^([ \t]*)return-void[ \t]*$', body, re.M)]
+    if not rets:
+        return content, 'no-return'
+    last = rets[-1]
+    indent = last.group(1)
+    ins = f'{indent}invoke-static {{}}, {desc}->load()V\n'
+    at = body_start + last.start()
+    return content[:at] + ins + content[at:], 'appended'
 
 
 def install_class(decompiled_dir):
@@ -165,12 +186,11 @@ def do_inject(decompiled_dir, package_name=None, dry_run=False):
             continue
         with open(path, encoding='utf-8') as fp:
             content = fp.read()
-        content, st_clinit = _inject_into_method(content, _CLINIT_RE, DESC)
-        content, st_oncreate = _inject_into_method(content, _ONCREATE_RE, DESC)
-        result[cls] = f'clinit={st_clinit} onCreate={st_oncreate}'
-        if st_clinit in ('prepended', 'already') or st_oncreate in ('prepended', 'already'):
+        content, st = _inject_into_method(content, _ONCREATE_RE, DESC)
+        result[cls] = f'onCreate={st}'
+        if st in ('appended', 'already'):
             any_ok = True
-        if not dry_run and (st_clinit == 'prepended' or st_oncreate == 'prepended'):
+        if not dry_run and st == 'appended':
             with open(path, 'w', encoding='utf-8') as fp:
                 fp.write(content)
     return result, any_ok

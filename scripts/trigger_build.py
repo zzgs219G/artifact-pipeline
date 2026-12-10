@@ -858,11 +858,16 @@ def main() -> int:
                     help="【调试】编入字符串解密耗时统计（logcat tag=sd）。需 --direct")
     ap.add_argument("--profileable", action="store_true",
                     help="【调试】注入 profileable（simpleperf 采样许可）。需 --direct")
-    ap.add_argument("--hide-load", action="store_true",
-                    help="【实验】用 DT_NEEDED 替代 loadLibrary 插桩"
-                         "（dex 里不出现 loadLibrary(\"nc\")）。需 --direct")
-    ap.add_argument("--reflect-load", action="store_true",
-                    help="【实验】第三层兜底：反射 + 方法内字符串加密加载 nc。需 --direct")
+    ap.add_argument("--hide-load", dest="hide_load", action="store_true",
+                    default=None,
+                    help="【默认已开】第②层：给业务 so 挂 DT_NEEDED libnc.so")
+    ap.add_argument("--no-hide-load", dest="hide_load", action="store_false",
+                    help="关掉第②层（对比排查用）")
+    ap.add_argument("--reflect-load", dest="reflect_load", action="store_true",
+                    default=None,
+                    help="【默认已开】第③层：反射 + 字符串加密加载 nc")
+    ap.add_argument("--no-reflect-load", dest="reflect_load", action="store_false",
+                    help="关掉第③层（对比排查用）")
 
     g = ap.add_argument_group("模块勾选")
     g.add_argument("--sigcheck", action="store_true", help="签名校验")
@@ -1183,10 +1188,12 @@ def _do_build(args, config, token, key, base_name):
     if getattr(args, "profileable", False):
         payload["profileable"] = True
     # hide_load（2026-12-10）：DT_NEEDED 替代 loadLibrary 插桩。仅 --direct 可达
-    if getattr(args, "hide_load", False):
-        payload["hide_load"] = True
-    if getattr(args, "reflect_load", False):
-        payload["reflect_load"] = True
+    # hide_load / reflect_load（2026-12-10）：默认开，--no-xxx 显式关。
+    # 只在 --direct 模式下有效（relay 会静默丢弃未知字段）。
+    if getattr(args, "hide_load", None) is not None:
+        payload["hide_load"] = args.hide_load
+    if getattr(args, "reflect_load", None) is not None:
+        payload["reflect_load"] = args.reflect_load
     if args.abi:
         # 单 ABI 是本地/CI 调试专用的加速开关，只在 --direct 模式有意义
         # （relay 侧只转发它认识的字段，新参数会被静默丢弃）。

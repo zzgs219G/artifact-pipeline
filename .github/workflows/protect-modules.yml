@@ -62,15 +62,15 @@ on:
         type: boolean
         default: false
       hide_load:
-        description: '【实验】用 DT_NEEDED 替代 loadLibrary 插桩：dex 里不出现 System.loadLibrary("nc")，改由 linker 在加载业务 so 时自动带起 libnc.so。产物断言会校验真的挂上了'
+        description: '【默认开】第②层：给业务 so 挂 DT_NEEDED libnc.so（ELF 依赖层）。关掉=只有 dex 层兜底'
         required: false
         type: boolean
-        default: false
+        default: true
       reflect_load:
-        description: '【实验】第三层兜底：反射 + 方法内字符串加密加载 nc（dex 里搜不到 nc/loadLibrary/java.lang.System）。与 hide_load 互相独立，可同时开'
+        description: '【默认开】第③层：反射 + 方法内字符串加密加载 nc（dex 里搜不到 nc/loadLibrary/java.lang.System）。关掉=只有直调层兜底'
         required: false
         type: boolean
-        default: false
+        default: true
       no_lock:
         description: '【测试用】跳过 so 锁箱（.ncx/.ncxr/.ncxh 保持明文）。产物能跑但静态可读，不可发给终端用户'
         required: false
