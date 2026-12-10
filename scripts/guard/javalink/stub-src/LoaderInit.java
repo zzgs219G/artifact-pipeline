@@ -97,8 +97,11 @@ public final class LoaderInit {
      * 幂等：libnc.so 已被 DT_NEEDED 带起来时，这里走 dlopen 引用计数，
      * 只 +1 不重复初始化 constructor —— 实测无害。
      *
-     * 全程 catch(Throwable)：这是「兜底」层，它的失败不该影响宿主。
-     * 真正的 fail-closed 在 nc 自己的 constructor 里（签名不符即 die）。
+     * ⚠️ 失败时打 logcat（tag=LoaderInit），但【不抛】：
+     *   这是兜底层，它的失败不该影响宿主。但完全静默会让排障变成猜谜 ——
+     *   2026-12-10 踩过两次（密文错 / 注入点漏返回路径），两次都是
+     *   "真机上看起来像反射没生效"，实际是异常被吞了。
+     *   打一条 Log.w 的成本可以忽略，排障价值极高。
      */
     public static void load() {
         try {
@@ -110,10 +113,11 @@ public final class LoaderInit {
             java.lang.reflect.Method m =
                     sysCls.getMethod(methodName, String.class);
             m.invoke(null, soname);
-        } catch (Throwable ignored) {
-            // 故意吞掉：兜底层失败不应把宿主搞崩。
-            // 若上层要判断「到底加载成功没有」，看 logcat 的 nc tag 或
-            // ncguard_log.md —— 那是 nc 自己的事，不在这里重复。
+        } catch (Throwable t) {
+            // 故意吞掉（兜底层失败不该把宿主搞崩），但要留下痕迹。
+            android.util.Log.w("LoaderInit",
+                    "reflect load failed: " + t.getClass().getName()
+                            + ": " + t.getMessage());
         }
     }
 }
