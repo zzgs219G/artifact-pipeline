@@ -56,7 +56,8 @@ import sys
 # DT_*
 DT_NULL, DT_NEEDED, DT_STRTAB, DT_STRSZ = 0, 1, 5, 10
 DT_SONAME = 14
-PT_LOAD, PT_DYNAMIC = 1, 2
+PT_LOAD, PT_DYNAMIC, PT_NOTE = 1, 2, 4
+DT_RELACOUNT = 0x6ffffff9
 # 段类型（SHT_*）—— 段名被抹掉的 so 只能靠它认段
 SHT_STRTAB, SHT_DYNAMIC, SHT_RELA, SHT_DYNSYM = 3, 6, 4, 11
 
@@ -402,6 +403,142 @@ def _unused_dynstr_slots(e):
             out.append((i, e2 - i, txt))
         i = e2 + 1
     return out
+
+
+
+def _inject_new_load(e, name: str, raw_name: bytes):
+    """S6：新增 PT_LOAD 承载新 dynstr + dynamic。BSS 零位移。
+
+    返回 (新内容, 说明) 或 None（找不到可牺牲的程序头槽位时）。
+    """
+
+    loads = e.loads()
+    if not loads:
+        return None
+
+    # ⚠️ 新段的虚拟地址必须跳过【所有】原 LOAD 的 memsz 末尾，不能只看
+    #    「va+msz 最大的那一条」—— 因为 msz 最大的 LOAD 未必是文件里最后一条，
+    #    而 p_vaddr 未必递增。用全体的上界才安全（合成样本踩过：
+    #    va=0x400000, msz=0x2690 的单段 so 里，max(va+msz) 恰好是它自己，
+    #    但若还有一条 va=0x401000 的段，取 max 会漏掉前者覆盖的区间）。
+    top = max(s['va'] + s['msz'] for s in loads)
+
+    segs = e.segments()
+    # ① 找可牺牲的程序头槽位：优先 PT_NOTE（可有多个），再不行 PT_NULL
+    victim = next((s for s in segs if s['type'] == PT_NOTE), None)
+    if victim is None:
+        victim = next((s for s in segs if s['type'] == 0), None)
+    if victim is None:
+        return None
+
+    d = bytearray(e.d)
+    old_str = e.dynstr()
+    new_str = old_str + raw_name
+    add_off = len(old_str)
+    ents = e.dyn_entries()
+    nn = len([1 for _, t, _ in ents if t != DT_NULL])
+    dy_sz = (nn + 2) * e.esz
+
+    # ② 新段起点：虚拟地址对齐到页，且跳过【所有】现有 LOAD 的 memsz 上界
+    new_va = (top + 0xFFF) & ~0xFFF
+    # 文件偏移同样对齐（p_offset 与 p_vaddr 同余 mod 页，loader 才能 mmap）
+    new_off = (len(d) + 0xFFF) & ~0xFFF
+
+    str_off = new_off
+    str_end = str_off + len(new_str)
+    dy_off = (str_end + 15) & ~15
+    dy_end = dy_off + dy_sz
+    total = dy_end - new_off
+
+    d.extend(b'\0' * (new_off - len(d)))
+    d[str_off:str_off + len(new_str)] = new_str
+    d.extend(b'\0' * (dy_end - len(d)))
+
+    str_va = new_va
+    dy_va = new_va + (dy_off - new_off)
+
+    # ③ 写新 dynamic
+    #
+    # 槽位是够的：dy_sz = (nn + 2) * esz，正好放「原有 nn 条 + NEEDED + NULL」。
+    # （2026-12-10 曾多此一举地把 DT_RELACOUNT 换成 NEEDED 来「腾槽位」，
+    #   那是错的：既没必要，又平白丢了一条优化提示。已删。）
+    fixed = []
+    for _, t, v in ents:
+        if t == DT_NULL:
+            continue
+        if t == DT_STRTAB:
+            v = str_va
+        elif t == DT_STRSZ:
+            v = len(new_str)
+        fixed.append((t, v))
+    fixed.append((DT_NEEDED, add_off))
+    fixed.append((DT_NULL, 0))
+    assert len(fixed) == nn + 2, f'dynamic 表长度算错: {len(fixed)} != {nn + 2}'
+    o = dy_off
+    for t, v in fixed:
+        if e.is64:
+            struct.pack_into('<qQ', d, o, t, v)
+        else:
+            struct.pack_into('<iI', d, o, t, v)
+        o += e.esz
+
+    # ④ 复用牺牲槽位写新 PT_LOAD
+    h = victim['hdr']
+    # p_flags 取 R|W（dynamic 表被 linker 写 DT_DEBUG 等；R 是最低要求）
+    pflags = 0x6
+    if e.is64:
+        struct.pack_into('<II', d, h, PT_LOAD, pflags)
+        struct.pack_into('<QQ', d, h + 0x08, new_off, new_va)
+        struct.pack_into('<QQ', d, h + 0x18, new_va, new_va)
+        struct.pack_into('<QQ', d, h + 0x20, total, total)
+        struct.pack_into('<QQ', d, h + 0x30, 0x1000, 0x1000)
+    else:
+        struct.pack_into('<I', d, h, PT_LOAD)
+        struct.pack_into('<I', d, h + 0x04, new_off)
+        struct.pack_into('<I', d, h + 0x08, new_va)
+        struct.pack_into('<I', d, h + 0x0c, new_va)
+        struct.pack_into('<I', d, h + 0x10, total)
+        struct.pack_into('<I', d, h + 0x14, total)
+        struct.pack_into('<I', d, h + 0x18, pflags)
+        struct.pack_into('<I', d, h + 0x1c, 0x1000)
+
+    # ⑤ PT_DYNAMIC 指向新表
+    dyn_seg = next((s for s in segs if s['type'] == PT_DYNAMIC), None)
+    if dyn_seg is None:
+        return None
+    dh = dyn_seg['hdr']
+    if e.is64:
+        struct.pack_into('<Q', d, dh + 0x08, dy_off)
+        struct.pack_into('<Q', d, dh + 0x10, dy_va)
+        struct.pack_into('<Q', d, dh + 0x20, dy_sz)
+        struct.pack_into('<Q', d, dh + 0x28, dy_sz)
+    else:
+        struct.pack_into('<I', d, dh + 0x04, dy_off)
+        struct.pack_into('<I', d, dh + 0x08, dy_va)
+        struct.pack_into('<I', d, dh + 0x10, dy_sz)
+        struct.pack_into('<I', d, dh + 0x14, dy_sz)
+
+    # ⑥ 段头同步（readelf 用，不影响加载）
+    for key, off, va, sz in (('.dynstr', str_off, str_va, len(new_str)),
+                             ('.dynamic', dy_off, dy_va, dy_sz)):
+        sec = e.sec.get(key)
+        if sec is None:
+            sec = (e.sec_by_type(SHT_STRTAB) if key == '.dynstr'
+                   else e.sec_by_type(SHT_DYNAMIC))
+        if sec is None or sec.get('hdr') is None:
+            continue
+        hh = sec['hdr']
+        if e.is64:
+            struct.pack_into('<Q', d, hh + 0x10, va)
+            struct.pack_into('<Q', d, hh + 0x18, off)
+            struct.pack_into('<Q', d, hh + 0x20, sz)
+        else:
+            struct.pack_into('<I', d, hh + 0x0c, va)
+            struct.pack_into('<I', d, hh + 0x10, off)
+            struct.pack_into('<I', d, hh + 0x14, sz)
+
+    return bytes(d), (f'S6 新增 PT_LOAD（BSS 零位移，牺牲 PT_NOTE 槽位，'
+                      f'+{total}B）')
 
 
 def _count_adrp_to_bss(e):
@@ -1011,6 +1148,24 @@ def inject(data: bytes, name: str):
     if _s0 is not None:
         return _s0
 
+    # ── S6：新增 PT_LOAD，现有段一个字节不改（BSS 零位移）────────────
+    #
+    # 为什么这是最优解：S4/S5 都要扩最后一条 PT_LOAD 的 p_filesz，
+    # 而 **p_filesz 一动，BSS 起始地址就动**（BSS = p_vaddr + p_filesz）。
+    # BSS 一动，.text 里 adrp 算出的地址就错 —— 实测 15066 处真指向 BSS，
+    # 还有 7145 处下一条指令解析不出 lo12（改都不敢改）。
+    #
+    # S6 换思路：**不碰任何现有 LOAD**，新增一条 PT_LOAD 承载
+    # 新 .dynstr + 新 .dynamic。这样：
+    #   · 所有 p_filesz 不变 → BSS 位移 0 → adrp 全部继续有效
+    #   · 重定位不用改（BSS 没动）
+    #   · 内存布局只多出一页（新段），对 ffi_closure_alloc 等影响最小
+    #
+    # 程序头槽位从 PT_NOTE 借（linker 加载时不读它，只丢 readelf 的 note 显示）。
+    _s6 = _inject_new_load(e, name, raw_name)
+    if _s6 is not None:
+        return _s6
+
     # ── S5：小位移追加（< 1 页，adrp 不受影响）────────────────────
     #
     # ⚠️⚠️ 关键发现（2026-12-10，解释了"为什么简盒能成功"）：
@@ -1051,9 +1206,16 @@ def inject(data: bytes, name: str):
     #   dlopen 全程不碰它 —— 所以它挪到哪、是否在 PT_LOAD 映射范围内，都不影响加载。
     #   （此前误以为"段头表被纳入映射"是风险，实测无影响。）
     # ⚠️ S4 前必须查 adrp：它会把 BSS 挪超过一页，而 .text 里的 adrp 编码的是
-    #    页号差，挪了页 adrp 就失效 —— 那是指令里的立即数，改不了。
-    #    （2026-12-10 实测：libaddressing_ffi 79 处 / libxrcaish 197 处）
-    #    只有 adrp→BSS 为 0 的 so 才能安全走 S4。
+    #    页号差，挪了页 adrp 就失效。
+    #
+    #    更正（2026-12-10 晚）：adrp 的立即数**并非改不了** —— 它在 bit5-23
+    #    与 bit29-30，范围 ±4GB，可以重编码。但真正卡住的是 `add/ldr` 的
+    #    lo12 偏移：只有位移是 4096 的整数倍，lo12 才不变，才能用一个常量
+    #    统一修所有 adrp。实测这 24 个 so：15066 条真指向 BSS、1492 条是
+    #    误报、**7145 条下一条指令解析不出 lo12**（无法判定改对没改对）、
+    #    581 条 adr 直接指 BSS。改错没有任何编译期/加载期报错，只能靠真机
+    #    崩溃发现 —— 不值得赌。所以这里仍然只放行 adrp→BSS 为 0 的 so，
+    #    其余交给 S6（新增 PT_LOAD，BSS 零位移，根本不用改 adrp）。
     if _count_adrp_to_bss(e) > 0:
         raise ElfError(
             f'拒绝注入：本 so 有 {_count_adrp_to_bss(e)} 处 adrp 指向 BSS，'

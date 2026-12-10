@@ -49,7 +49,8 @@ def check(desc, cond, detail=''):
 # ══════════════════════════════════════════════════════════════════
 # 构造最小可解析的 ELF（不依赖任何真实 so，测试才能离线跑）
 # ══════════════════════════════════════════════════════════════════
-def build_elf(is64: bool, needed=('libc.so',), soname='libtest.so', bss_size=0):
+def build_elf(is64: bool, needed=('libc.so',), soname='libtest.so', bss_size=0,
+              with_note=False):
     """返回一个最小 ELF 字节串：有 .dynstr/.dynamic/一个 PT_LOAD。
 
     关键点：.dynamic 结尾必须留 1 个 DT_NULL 之后还有空间给 script 追加，
@@ -92,18 +93,19 @@ def build_elf(is64: bool, needed=('libc.so',), soname='libtest.so', bss_size=0):
     buf[:4] = b'\x7fELF'
     buf[4] = 2 if is64 else 1
     buf[5] = 1                                           # 小端
-    # 程序头放 shdr 之后（不影响解析），两条：PT_LOAD + PT_DYNAMIC
+    # 程序头放 shdr 之后（不影响解析）：PT_LOAD + PT_DYNAMIC (+ PT_NOTE)
+    n_ph = 3 if with_note else 2
     phoff = total
-    total += 2 * (56 if is64 else 32)
+    total += n_ph * (56 if is64 else 32)
     buf.extend(b'\0' * (total - len(buf)))
     if is64:
         struct.pack_into('<Q', buf, 0x20, phoff)
         struct.pack_into('<Q', buf, 0x28, shdr_off)
-        struct.pack_into('<HHHHH', buf, 0x36, 56, 2, 64, shnum, 3)
+        struct.pack_into('<HHHHH', buf, 0x36, 56, n_ph, 64, shnum, 3)
     else:
         struct.pack_into('<I', buf, 0x1c, phoff)
         struct.pack_into('<I', buf, 0x20, shdr_off)
-        struct.pack_into('<HHHHH', buf, 0x2a, 32, 2, 40, shnum, 3)
+        struct.pack_into('<HHHHH', buf, 0x2a, 32, n_ph, 40, shnum, 3)
     buf[str_off:str_off + str_sz] = dynstr
 
     # PT_LOAD 覆盖整个文件（va = off），这样 vaddr_of 简单
@@ -133,6 +135,21 @@ def build_elf(is64: bool, needed=('libc.so',), soname='libtest.so', bss_size=0):
         struct.pack_into('<I', buf, od + 0x10, dyn_sz)
         struct.pack_into('<I', buf, od + 0x14, dyn_sz)
         struct.pack_into('<I', buf, od + 0x18, 6)
+
+    # PT_NOTE（S6 用来换槽位；指向文件里一段无害的 0 字节）
+    if with_note:
+        on = phoff + 2 * (56 if is64 else 32)
+        if is64:
+            struct.pack_into('<II', buf, on, 4, 4)            # PT_NOTE, PF_R
+            struct.pack_into('<QQ', buf, on + 8, 0, 0)
+            struct.pack_into('<QQ', buf, on + 0x20, 0, 0)
+        else:
+            struct.pack_into('<I', buf, on, 4)
+            struct.pack_into('<I', buf, on + 4, 0)
+            struct.pack_into('<I', buf, on + 8, 0)
+            struct.pack_into('<I', buf, on + 0x10, 0)
+            struct.pack_into('<I', buf, on + 0x14, 0)
+            struct.pack_into('<I', buf, on + 0x18, 4)
 
     # .dynamic（DT_STRTAB 填 str_off，因为 LOAD va==off）
     for i, (t, v) in enumerate(ents):
@@ -418,6 +435,158 @@ try:
     check('缺 DT_STRTAB 应拒绝', False, '没有抛异常')
 except M.ElfError as exc:
     check('缺 DT_STRTAB 应拒绝', 'DT_STRTAB' in str(exc), str(exc))
+
+print('\n═══ 10. S6：新增 PT_LOAD，现有段一个字节不改（2026-12-10）═══')
+# S6 的全部价值就在这一条：**现有 PT_LOAD 的 p_filesz 不变**。
+#   · p_filesz 不变 → BSS 起始地址不变（BSS = p_vaddr + p_filesz）
+#   · BSS 不变 → .text 里的 adrp 全部继续有效 → 不需要改 15066 条指令
+#   · 也就不需要修重定位
+# 所以判据不是「体积变了」，而是「原有段的几何完全一致」。
+raw_s6 = build_elf(True, needed=('libc.so',), bss_size=_BSS, with_note=True)
+out_s6, how_s6 = M.inject(raw_s6, 'libnc.so')
+e_o, e_n = M.Elf(raw_s6), M.Elf(out_s6)
+
+check('走了 S6 策略', 'S6' in how_s6, how_s6)
+check('DT_NEEDED 生效', 'libnc.so' in e_n.needed())
+
+# ① 原有 LOAD 的 (off, va, fsz, msz) 必须逐条一致
+_o_lo = [(L['off'], L['va'], L['fsz'], L['msz']) for L in e_o.loads()]
+_n_lo = [(L['off'], L['va'], L['fsz'], L['msz']) for L in e_n.loads()]
+check('原有 PT_LOAD 几何完全不变（BSS 零位移）',
+      _o_lo == _n_lo[:len(_o_lo)],
+      f'{len(_o_lo)} 条原有 LOAD 有差异')
+
+# ② 新增的 LOAD 恰好一条，且不与任何原有 LOAD 重叠
+check('新增了 1 条 PT_LOAD', len(_n_lo) == len(_o_lo) + 1,
+      f'{len(_o_lo)} → {len(_n_lo)}')
+_new = _n_lo[len(_o_lo)]
+_ov = [L for L in _o_lo
+       if not (_new[1] + _new[3] <= L[1] or L[1] + L[3] <= _new[1])]
+check('新 LOAD 的虚拟区间不与原有 LOAD 重叠', not _ov, f'重叠 {len(_ov)} 条')
+
+# ③ 新 LOAD 的 off/vaddr 必须同余 mod 页（否则 loader mmap 出来的地址会错位）
+check('新 LOAD 的 p_offset ≡ p_vaddr (mod 4096)',
+      _new[0] % 4096 == _new[1] % 4096,
+      f'off%4096={_new[0] % 4096} va%4096={_new[1] % 4096}')
+
+# ④ BSS 区间不变（S6 的核心承诺，与 S5 相反）
+check('BSS 起止地址完全不变',
+      (_o_lo[-1][1] + _o_lo[-1][2]) == (_n_lo[len(_o_lo) - 1][1] + _n_lo[len(_o_lo) - 1][2]))
+
+# ⑤ 新 dynstr 里的名字可被 DT_NEEDED 取到（linker 就是这么读的）
+_dyn = {t: v for _, t, v in e_n.dyn_entries() if t != M.DT_NULL}
+_str = e_n.dynstr()
+check('DT_NEEDED 的偏移能在新 .dynstr 里读到 libnc.so',
+      _str[_dyn[M.DT_NEEDED]:].split(b'\0')[0] == b'libnc.so',
+      f"读到 {_str[_dyn[M.DT_NEEDED]:][:20]!r}")
+check('DT_STRSZ 覆盖了新名字',
+      _dyn[M.DT_STRSZ] >= _dyn[M.DT_NEEDED] + 9,
+      f'STRSZ={_dyn[M.DT_STRSZ]} NEEDED={_dyn[M.DT_NEEDED]}')
+
+# ⑥ 原有 NEEDED 不能丢
+check('原有 DT_NEEDED（libc.so）保留', 'libc.so' in e_n.needed(), str(e_n.needed()))
+
+# ⑦ 幂等：再注入一次不应重复加
+_out2, how2 = M.inject(out_s6, 'libnc.so')
+check('S6 产物再注入是幂等的', 'S1' in how2, how2)
+
+# ⑧ 牺牲的 PT_NOTE 确实被复用成 LOAD（不是凭空多出一条）
+check('牺牲的槽位来自 PT_NOTE',
+      sum(1 for L in e_n.segments() if L['type'] == 4) <
+      sum(1 for L in e_o.segments() if L['type'] == 4),
+      'PT_NOTE 数量没减少')
+
+# ⑨ PT_DYNAMIC 必须指向【新表】（linker 只认程序头，不读段头）
+#    反向验证过：把 PT_DYNAMIC 的 p_offset 写回旧值，上面所有断言仍全绿 ——
+#    因为 dyn_entries() 优先读 .dynamic 段头。但真机 linker 读的是 PT_DYNAMIC。
+def _dyn_via_phdr(data):
+    """按 PT_DYNAMIC 读 dynamic 表（linker 的真实视角）。
+
+    ⚠️ DT_NEEDED 会重复出现（tag 都是 1），所以 NEEDED 收集成 list。
+    """
+    e = M.Elf(data)
+    seg = next((x for x in e.segments() if x['type'] == M.PT_DYNAMIC), None)
+    if seg is None:
+        return {}
+    out = {}
+    strtab = e.dynstr()
+    for k in range(seg['fsz'] // e.esz):
+        o = seg['off'] + k * e.esz
+        if e.is64:
+            t, v = struct.unpack_from('<qQ', e.d, o)
+        else:
+            t, v = struct.unpack_from('<iI', e.d, o)
+        if t == M.DT_NULL:
+            break
+        if t == M.DT_NEEDED:
+            out.setdefault(M.DT_NEEDED, []).append(v)
+        else:
+            out.setdefault(t, v)
+    return out
+
+
+_ph_o = _dyn_via_phdr(raw_s6)
+_ph_n = _dyn_via_phdr(out_s6)
+check('PT_DYNAMIC 的 STRTAB 指向新 dynstr（不是旧表）',
+      _ph_n.get(M.DT_STRTAB) != _ph_o.get(M.DT_STRTAB),
+      f"旧={_ph_o.get(M.DT_STRTAB)} 新={_ph_n.get(M.DT_STRTAB)}")
+_ph_names = [e_n.dynstr()[v:].split(b'\0')[0].decode('ascii', 'replace')
+             for v in _ph_n.get(M.DT_NEEDED, [])]
+check('PT_DYNAMIC 表里能读到 libnc.so（且原有 libc.so 保留）',
+      'libnc.so' in _ph_names and 'libc.so' in _ph_names,
+      f'NEEDED={_ph_names}')
+check('PT_DYNAMIC 的 vaddr 落在新 LOAD 区间内',
+      _new[1] <= _ph_n.get(M.DT_STRTAB, 0) < _new[1] + _new[3],
+      f"STRTAB={_ph_n.get(M.DT_STRTAB)} 新LOAD=[{_new[1]:x},{_new[1]+_new[3]:x})")
+
+# ⑩ 新 LOAD 必须【严格】跳过原有 LOAD 的 BSS 末尾
+#    反向验证过：把 new_va 改成 (va+0x1000)&~0xFFF 测试仍全绿 ——
+#    因为合成样本太小（va=0, msz=0x690），两种算法都得 0x1000。
+#    所以直接断言「新 LOAD 起点 >= 原 BSS 末尾」，不依赖样本大小。
+_bss_end = _o_lo[-1][1] + _o_lo[-1][3]
+check('新 LOAD 起点 >= 原最后 LOAD 的 BSS 末尾（不重叠 BSS）',
+      _new[1] >= _bss_end,
+      f"new_va={_new[1]:x} < bss_end={_bss_end:x}")
+
+# ⑪ 用一个大样本再验一次：vaddr 抬到 0x400000 且 BSS 撑到跨 3 页
+#    这样「只跳过 1 页」的错误实现会算错（0x401000 < bss_end=0x403000）
+_big = bytearray(raw_s6)
+_e_big = M.Elf(bytes(_big))
+_lb = max(_e_big.loads(), key=lambda x: x['off'] + x['fsz'])
+struct.pack_into('<Q', _big, _lb['hdr'] + 0x10, 0x400000)
+struct.pack_into('<Q', _big, _lb['hdr'] + 0x28, _lb['msz'] + 0x2000)  # 撑大 BSS
+for o, t, v in _e_big.dyn_entries():
+    if t == M.DT_STRTAB:
+        struct.pack_into('<Q', _big, o + 8, 0x400000 + v)
+out_big, how_big = M.inject(bytes(_big), 'libnc.so')
+_e_bo = M.Elf(bytes(_big))
+_e_bn = M.Elf(out_big)
+_lbo = max(_e_bo.loads(), key=lambda x: x['off'] + x['fsz'])
+# ⚠️ 不能再用 max(va+msz) 取新段：原段把 vaddr 抬到 0x400000 后，
+#    原段的 va+msz 可能比新段还大（踩过）。改为「不在原有列表里的那条」。
+_orig_set = {(L['off'], L['va'], L['fsz'], L['msz']) for L in _e_bo.loads()}
+_added = [L for L in _e_bn.loads()
+          if (L['off'], L['va'], L['fsz'], L['msz']) not in _orig_set]
+check('大地址样本：恰好新增 1 条 LOAD', len(_added) == 1, f'新增 {len(_added)} 条')
+_nb = _added[0]
+check('大地址样本：新 LOAD 严格跳过 BSS 末尾',
+      _nb['va'] >= _lbo['va'] + _lbo['msz'],
+      f"new_va={_nb['va']:x} bss_end={_lbo['va']+_lbo['msz']:x}")
+check('大地址样本：原有 LOAD 几何不变',
+      [(L['off'], L['va'], L['fsz'], L['msz']) for L in _e_bo.loads()] ==
+      [(L['off'], L['va'], L['fsz'], L['msz']) for L in _e_bn.loads()][:len(_e_bo.loads())],
+      how_big)
+
+# ⑨ ELF32 也要走通（armv7）
+raw32 = build_elf(False, needed=('libc.so',), bss_size=_BSS, with_note=True)
+out32, how32 = M.inject(raw32, 'libnc.so')
+check('ELF32 也能走 S6 或其它安全策略',
+      'libnc.so' in M.Elf(out32).needed(), how32)
+_e32o, _e32n = M.Elf(raw32), M.Elf(out32)
+check('ELF32 原有 LOAD 几何也不变',
+      [(L['off'], L['va'], L['fsz'], L['msz']) for L in _e32o.loads()] ==
+      [(L['off'], L['va'], L['fsz'], L['msz']) for L in _e32n.loads()][:len(_e32o.loads())],
+      how32)
 
 print(f'\n{"─" * 50}\n通过 {_pass}，失败 {_fail}')
 sys.exit(0 if _fail == 0 else 1)
