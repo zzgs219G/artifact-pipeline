@@ -95,6 +95,43 @@ cp "$SRC_DIR"/*.java "$WORK/src/"
 javac -nowarn -cp "$ANDROID_JAR" -d "$WORK/classes" "$WORK/src"/*.java
 echo "✔ javac 通过"
 
+# ── 1.5) LoaderInit 的密文自检（2026-12-10）─────────────────────────────
+#
+# 为什么必须在这里查：密文错了不会编译报错，运行期反射调用会抛
+# ClassNotFoundException 被 catch(Throwable) 吞掉 —— **完全静默**，
+# 产物看起来正常，只有做「删掉直调层」的对照实验才会发现。
+# 2026-12-10 踩过：手算的密文长度和内容全错，真机跑起来像"反射没生效"。
+#
+# 判据：把 .java 里的 byte[] 数组解出来 XOR 回明文，与期望值逐字比对。
+_LI="$WORK/src/LoaderInit.java"
+if [[ -f "$_LI" ]]; then
+  python3 - "$_LI" <<'PYCHECK'
+import re, sys
+src = open(sys.argv[1], encoding='utf-8').read()
+K = 0x5A
+want = {'C_SYSTEM': 'java.lang.System',
+        'C_METHOD': 'loadLibrary',
+        'C_SONAME': 'nc'}
+bad = []
+for field, expect in want.items():
+    m = re.search(re.escape(field) + r'\s*=\s*\{([^}]*)\}', src, re.S)
+    if not m:
+        bad.append(f'{field}: 找不到数组定义'); continue
+    body = re.sub(r'//[^\n]*', '', m.group(1))
+    nums = [int(x, 16) for x in re.findall(r'0x([0-9A-Fa-f]{2})', body)]
+    got = ''.join(chr(b ^ K) for b in nums)
+    if got != expect:
+        bad.append(f'{field}: 解出 {got!r}，应为 {expect!r}（{len(nums)} 字节）')
+if bad:
+    print('❌ LoaderInit 密文自检失败：', file=sys.stderr)
+    for b in bad:
+        print('   ' + b, file=sys.stderr)
+    print('   → 密文 = 每个字节 = ord(明文) ^ 0x5A，别手写，用脚本算', file=sys.stderr)
+    sys.exit(1)
+print('✔ LoaderInit 密文自检通过（3 个字符串 XOR 0x5A 全部还原正确）')
+PYCHECK
+fi
+
 # ── 2) d8 → dex ─────────────────────────────────────────────────────────
 find "$WORK/classes" -name '*.class' -print0 | xargs -0 \
   java -cp "$D8_JAR" com.android.tools.r8.D8 --release --min-api 26 \

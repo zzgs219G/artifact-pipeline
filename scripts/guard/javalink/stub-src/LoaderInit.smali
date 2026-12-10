@@ -20,7 +20,7 @@
 .method static constructor <clinit>()V
     .locals 1
 
-    const/16 v0, 0x14
+    const/16 v0, 0x10
 
     new-array v0, v0, [B
 
@@ -52,24 +52,20 @@
     .array-data 1
         0x30t
         0x3bt
-        0x30t
+        0x2ct
         0x3bt
-        0x2at
-        0x3bt
-        0x2ft
-        0x2et
-        0x3bt
-        0x39t
-        0x33t
+        0x74t
+        0x36t
         0x3bt
         0x34t
         0x3dt
-        0xet
-        0x32t
-        0x2ft
-        0xft
-        0x2at
-        0x35t
+        0x74t
+        0x9t
+        0x23t
+        0x29t
+        0x2et
+        0x3ft
+        0x37t
     .end array-data
 
     :array_1
@@ -77,14 +73,14 @@
         0x36t
         0x35t
         0x3bt
-        0x34t
         0x3et
-        0x3ct
-        0x30t
-        0x27t
-        0x3bt
+        0x16t
+        0x33t
+        0x38t
         0x28t
         0x3bt
+        0x28t
+        0x23t
     .end array-data
 
     :array_2
