@@ -659,10 +659,65 @@ static int apk_locate_env(char *out, size_t outlen) {
 
 /* 路 B：/proc/self/maps 扫 base.apk 行（extractNativeLibs=false 时命中）。 */
 SIG_SEC_MARKED_NOVMP
+/* APK 路径是否属于【自己】（2026-12-10，与 nox 的 ncg_path_from_maps_line 同规则）。
+ *
+ * 判据：路径里必须出现 `/<self_pkg>-`。
+ *     /data/app/~~<base64>/<包名>-<base64>/base.apk
+ *
+ * ⚠️ 不能裸 strstr(path, pkg)：包名可能互为前缀
+ *     （com.a 与 com.a.b，或 com.p1 与 com.p10），
+ *     必须同时要求左边是 '/'、右边是 '-'。
+ * ⚠️ self_pkg 为空 → 一律返回「是」（退回旧行为，不过滤）。
+ *     宁可弱一点也不让正常包全 fail-closed（宿主测试没有 cmdline）。
+ *
+ * 返回 1 = 是自己的（或无法判定，放行）；0 = 是别人的（跳过）。 */
+static int sig_apk_is_self(const char *path, const char *self_pkg) {
+    size_t pl;
+    const char *q;
+
+    if (!self_pkg || !self_pkg[0]) return 1;
+    if (!path || !path[0]) return 1;
+
+    pl = strlen(self_pkg);
+    q = path;
+    while ((q = strstr(q, self_pkg)) != NULL) {
+        if (q > path && q[-1] == '/' && q[pl] == '-') return 1;
+        q++;
+    }
+    return 0;
+}
+
+SIG_SEC_MARKED_NOVMP
 static int apk_locate_maps(char *out, size_t outlen) {
     FILE *fp;
     char line[512];
     char *p;
+
+    /* ⚠️⚠️ 2026-12-10 安全修复：候选 APK 必须是【自己的】。
+     *
+     * 真机事故（囧次元 1.0.17）：本函数只认「maps 里第一个含 base.apk 的行」，
+     * 不校验这个 APK 是不是自己的。而第三方 SDK 会在自己进程里映射别人的 APK：
+     *
+     *     21:01:13  第 1 次解锁（App 启动）   命中 com.dskiow.cjsq.p1/.../base.apk   ✅
+     *     21:01:25  第 2 次解锁（快手 SDK 加载自己的 so，其 DT_NEEDED libnc.so）
+     *               命中 com.google.android.webview/.../base.apk                   ❌
+     *               → 读的是 WebView 的证书 → 【失败】确认被重签 → 延时 abort
+     *
+     * 实测同一份包先后读到过 com.youdao.dict / com.google.android.webview /
+     * com.azure.authenticator —— 都是别人映射进来的 APK。
+     *
+     * 这不只是兼容问题，是【安全漏洞】：攻击者在自己进程里 mmap 任意一个
+     * 用相同证书签名的 APK，就能让校验读到「正确」的证书而放行。
+     *
+     * 判据 = 路径里必须出现 `/<自己的包名>-`：Android 的安装目录命名固定为
+     *     /data/app/~~<base64>/<包名>-<base64>/base.apk
+     * ⚠️ 不能裸 strstr(path, pkg)：包名可能互为前缀（com.a 与 com.a.b），
+     *    必须同时要求左边 '/' 与右边 '-'（nox 侧 ncg_path_from_maps_line 同规则）。
+     * ⚠️ 拿不到包名时不拦截 —— 退回旧行为。宁可弱一点也不让正常包全 fail-closed
+     *    （宿主测试没有 cmdline）。 */
+    char self_pkg[256];
+    self_pkg[0] = '\0';
+    if (get_pkg_name(self_pkg, sizeof(self_pkg)) != 0) self_pkg[0] = '\0';
 
     {
         char _mb[24];
@@ -695,14 +750,19 @@ static int apk_locate_maps(char *out, size_t outlen) {
                 sp = strrchr(line, ' ');  /* 行首元数据与路径的分隔空格 */
                 if (sp) {
                     snprintf(out, outlen, "%s", sp + 1);
-                    if (access(out, R_OK) == 0) {
+                    /* 包名过滤：别人的 base.apk 一律跳过（见函数开头长注释） */
+                    if (!sig_apk_is_self(out, self_pkg)) {
+                        /*LSG:MAPS_OTHER|【流程】maps 候选是别人的 APK,跳过继续扫*/
+                        LSGE(LSG_MAPS_OTHER, "%s", out);
+                    } else if (access(out, R_OK) == 0) {
                         fclose(fp);
                         /*LSG:MAPS_OK|【成功】maps 直接定位到 APK*/
                         LSGI(LSG_MAPS_OK, "%s", out);
                         return 0;
+                    } else {
+                        /*LSG:MAPS_NG|【流程】maps 候选路径不可读,继续扫 maps 后续行*/
+                        LSGE(LSG_MAPS_NG, "%s errno=%d", out, errno);
                     }
-                    /*LSG:MAPS_NG|【流程】maps 候选路径不可读,继续扫 maps 后续行*/
-                    LSGE(LSG_MAPS_NG, "%s errno=%d", out, errno);
                 }
                 /* 取不到纯路径或不可读:继续扫后续行,走原有 fallback */
             }
