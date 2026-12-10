@@ -404,6 +404,182 @@ def _unused_dynstr_slots(e):
     return out
 
 
+def _count_adrp_to_bss(e):
+    """.text 里 adrp 的目标页落在 BSS（含前 1 页）附近的条数。
+
+    为什么需要：`adrp Xd, label` 编码的是「PC 所在页」到「目标页」的页号差
+    （imm << 12 存页数）。若把 BSS 整体挪动 ≥ 1 页，页号变，adrp 算出的地址
+    就错了 —— 而 imm 是指令编码里的常量，无法事后修正。
+    实测位移 < 4096 时页号不变，可安全通过（libxcrash 1416B 真机跑通）。
+    """
+    loads = e.loads()
+    if not loads:
+        return 0
+    a = max(loads, key=lambda x: x['off'] + x['fsz'])
+    b0, b1 = a['va'] + a['fsz'], a['va'] + a['msz']
+    if b1 <= b0:
+        return 0
+    t = e.sec.get('.text')
+    if t is None:
+        return 0
+    d, n = e.d, 0
+    for off in range(t['off'], t['off'] + t['size'] - 3, 4):
+        ins = struct.unpack_from('<I', d, off)[0]
+        if (ins & 0x9F000000) != 0x90000000:      # ADRP
+            continue
+        immlo = (ins >> 29) & 0x3
+        immhi = (ins >> 5) & 0x7ffff
+        imm = (immhi << 2) | immlo
+        if imm & 0x100000:
+            imm -= 0x200000
+        pc = t['addr'] + (off - t['off'])
+        target = (pc & ~0xFFF) + (imm << 12)
+        if b0 - 0x1000 <= target < b1 + 0x1000:
+            n += 1
+    return n
+
+
+def _inject_small_shift(e, name: str, raw_name: bytes):
+    """S5：数据追加在文件尾，让 BSS 位移 < 4096（1 页）。
+
+    为什么要卡 1 页：.text 的 `adrp` 编码的是页号差。只要 BSS 仍落在同一页，
+    adrp 的 imm 就不用改，指令继续有效。位移一旦 >= 4096，页号变，
+    adrp 就必须改——而它是指令编码里的立即数，改不了。
+
+    返回 (新内容, 说明) 或 None（位移超 1 页时不适用）。
+    """
+    loads = e.loads()
+    if not loads:
+        return None
+    last = max(loads, key=lambda s: s['off'] + s['fsz'])
+    dyn_seg = next((s for s in e.segments() if s['type'] == PT_DYNAMIC), None)
+    if dyn_seg is None:
+        return None
+
+    d = bytearray(e.d)
+    old_str = e.dynstr()
+    new_str = old_str + raw_name
+    add_off = len(old_str)
+    ents = e.dyn_entries()
+    nn = len([1 for _, t, _ in ents if t != DT_NULL])
+    dy_sz = (nn + 2) * e.esz
+
+    # 追加到文件尾（与 S3 相同的位置策略）
+    str_off = (len(d) + 7) & ~7
+    d.extend(b'\0' * (str_off - len(d)))
+    d.extend(new_str)
+    dy_off = (len(d) + 15) & ~15
+    d.extend(b'\0' * (dy_off - len(d)))
+    dy_end = dy_off + dy_sz
+    d.extend(b'\0' * (dy_end - len(d)))
+
+    bias = last['va'] - last['off']
+    str_va = str_off + bias
+    dy_va = dy_off + bias
+
+    # ⚠️ 核心约束：新的 p_filesz 让 BSS 位移必须 < 4096
+    new_fsz = len(d) - last['off']
+    shift = new_fsz - last['fsz']
+    PAGE = 4096
+    if shift >= PAGE:
+        return None                    # 位移超 1 页 → 不适用，交给 S4
+
+    # 写入新 dynamic
+    fixed = []
+    for _, t, v in ents:
+        if t == DT_NULL:
+            continue
+        if t == DT_STRTAB:
+            v = str_va
+        elif t == DT_STRSZ:
+            v = len(new_str)
+        fixed.append((t, v))
+    fixed.append((DT_NEEDED, add_off))
+    fixed.append((DT_NULL, 0))
+    o = dy_off
+    for t, v in fixed:
+        if e.is64:
+            struct.pack_into('<qQ', d, o, t, v)
+        else:
+            struct.pack_into('<iI', d, o, t, v)
+        o += e.esz
+
+    # PT_DYNAMIC 指向新表
+    h = dyn_seg['hdr']
+    if e.is64:
+        struct.pack_into('<Q', d, h + 0x08, dy_off)
+        struct.pack_into('<Q', d, h + 0x10, dy_va)
+        struct.pack_into('<Q', d, h + 0x20, dy_sz)
+        struct.pack_into('<Q', d, h + 0x28, dy_sz)
+    else:
+        struct.pack_into('<I', d, h + 0x04, dy_off)
+        struct.pack_into('<I', d, h + 0x08, dy_va)
+        struct.pack_into('<I', d, h + 0x10, dy_sz)
+        struct.pack_into('<I', d, h + 0x14, dy_sz)
+
+    # ⚠️ S5 同样要修正重定位：BSS 虽然只挪 < 1 页（adrp 不受影响），
+    #    但 R_*_RELATIVE 的 addend 是【精确地址】，差 1 字节都会野指针。
+    bss0 = last['va'] + last['fsz']
+    bss1 = last['va'] + last['msz']
+    if shift > 0 and bss1 > bss0:
+        for rs in (v for v in e._secs if v['type'] == SHT_RELA and v['has_data']):
+            ent = 24 if e.is64 else 12
+            for k in range(rs['size'] // ent):
+                o2 = rs['off'] + k * ent
+                if e.is64:
+                    r_off = struct.unpack_from('<Q', d, o2)[0]
+                    r_info = struct.unpack_from('<Q', d, o2 + 8)[0]
+                    r_add = struct.unpack_from('<q', d, o2 + 16)[0]
+                else:
+                    r_off = struct.unpack_from('<I', d, o2)[0]
+                    r_info = struct.unpack_from('<I', d, o2 + 4)[0]
+                    r_add = struct.unpack_from('<i', d, o2 + 8)[0]
+                typ = r_info & (0xffffffff if e.is64 else 0xff)
+                REL = 1027 if e.is64 else 23
+                if typ == REL and bss0 <= r_add < bss1:
+                    if e.is64:
+                        struct.pack_into('<q', d, o2 + 16, r_add + shift)
+                    else:
+                        struct.pack_into('<i', d, o2 + 8, r_add + shift)
+                if bss0 <= r_off < bss1:
+                    if e.is64:
+                        struct.pack_into('<Q', d, o2, r_off + shift)
+                    else:
+                        struct.pack_into('<I', d, o2, r_off + shift)
+
+    # 扩最后 PT_LOAD：filesz 覆盖新数据，memsz 同步（位移 < 1 页）
+    new_msz = last['msz'] + shift
+    if e.is64:
+        struct.pack_into('<Q', d, last['hdr'] + 0x20, new_fsz)
+        struct.pack_into('<Q', d, last['hdr'] + 0x28, new_msz)
+    else:
+        struct.pack_into('<I', d, last['hdr'] + 0x10, new_fsz)
+        struct.pack_into('<I', d, last['hdr'] + 0x14, new_msz)
+
+    # 段头同步（含无名段反查）
+    for key, off, va, sz in (('.dynstr', str_off, str_va, len(new_str)),
+                             ('.dynamic', dy_off, dy_va, dy_sz)):
+        sec = e.sec.get(key)
+        if sec is None and key == '.dynamic':
+            sec = e.sec_by_type(SHT_DYNAMIC)
+        elif sec is None and key == '.dynstr':
+            sec = e.sec_by_type(SHT_STRTAB)
+        if sec is None or sec.get('hdr') is None:
+            continue
+        hh = sec['hdr']
+        if e.is64:
+            struct.pack_into('<Q', d, hh + 0x10, va)
+            struct.pack_into('<Q', d, hh + 0x18, off)
+            struct.pack_into('<Q', d, hh + 0x20, sz)
+        else:
+            struct.pack_into('<I', d, hh + 0x0c, va)
+            struct.pack_into('<I', d, hh + 0x10, off)
+            struct.pack_into('<I', d, hh + 0x14, sz)
+
+    return bytes(d), (f'S5 小位移（+{shift}B < 1页，BSS 页号不变，'
+                      f'重定位已随位移修正）')
+
+
 def _inject_reuse_string(e, name: str):
     """S0：复用 .dynstr 里未被引用的槽位，文件大小完全不变。
 
@@ -835,6 +1011,31 @@ def inject(data: bytes, name: str):
     if _s0 is not None:
         return _s0
 
+    # ── S5：小位移追加（< 1 页，adrp 不受影响）────────────────────
+    #
+    # ⚠️⚠️ 关键发现（2026-12-10，解释了"为什么简盒能成功"）：
+    #
+    #   .text 里的 `adrp Xd, label` 编码的是【页号差】（imm << 12）。
+    #   BSS 起始虚拟地址 = p_vaddr + p_filesz，扩 p_filesz 就挪 BSS。
+    #   但 **只要位移 < 4096（1 页），BSS 仍在同一页** → adrp 的 imm
+    #   不需要变 → 指令仍然有效。
+    #
+    #   实测对照（同一条注入路径）：
+    #     libxcrash.so  位移 1416 B < 4096  → 12-09 真机跑通 ✅
+    #     libaddressing_ffi  位移 10056 B   → SIGSEGV ❌
+    #     libjnidispatch     位移 5512 B    → SIGSEGV ❌
+    #
+    #   所以正确做法不是「把数据挪到 BSS 之后」（那样位移必然 >= BSS 大小），
+    #   而是「数据直接追加在文件尾，让位移尽量小」——和最初的 S3 一样，
+    #   但必须保证位移 < 4096。
+    #
+    #   代价（如实）：新数据会占用原 BSS 的前 N 字节。
+    #   这要求「BSS 前 N 字节没被代码用到」——BSS 通常有大片未用尾部/头部，
+    #   而 libxcrash 的实证表明这条路可行。N 越小越安全。
+    _small = _inject_small_shift(e, name, raw_name)
+    if _small is not None:
+        return _small
+
     # ── S4：挪段头表，把新数据放到 BSS 之后（2026-12-10）──────
     #
     # 这是唯一对「有 BSS 的 so」也安全的方案。
@@ -849,6 +1050,14 @@ def inject(data: bytes, name: str):
     #   段头表（section header）只给 readelf / objdump / 静态分析用。
     #   dlopen 全程不碰它 —— 所以它挪到哪、是否在 PT_LOAD 映射范围内，都不影响加载。
     #   （此前误以为"段头表被纳入映射"是风险，实测无影响。）
+    # ⚠️ S4 前必须查 adrp：它会把 BSS 挪超过一页，而 .text 里的 adrp 编码的是
+    #    页号差，挪了页 adrp 就失效 —— 那是指令里的立即数，改不了。
+    #    （2026-12-10 实测：libaddressing_ffi 79 处 / libxrcaish 197 处）
+    #    只有 adrp→BSS 为 0 的 so 才能安全走 S4。
+    if _count_adrp_to_bss(e) > 0:
+        raise ElfError(
+            f'拒绝注入：本 so 有 {_count_adrp_to_bss(e)} 处 adrp 指向 BSS，'
+            f'而需要在 1 页位移外扩段（S5 不适用），adrp 会失效 → 运行期 SIGSEGV')
     _hit2 = _inject_bss_safe(e, name, raw_name)
     if _hit2 is not None:
         return _hit2
