@@ -341,6 +341,59 @@ check('DT_STRTAB 落在某个 STRTAB 段头区间内',
       f"DT_STRTAB=0x{_strva:x} sz={_strsz}；段头 "
       f"{[(hex(x['addr']), hex(x['size'])) for x in _strsecs]}")
 
+print('\n═══ 8c. 指向 BSS 的重定位必须跟着后移（2026-12-10 真机 SIGSEGV 真因）═══')
+# ELF 里 BSS 起始虚拟地址 = p_vaddr + p_filesz。
+# 扩大 p_filesz → BSS 整体后移 delta 字节 → 所有 addend 指向原 BSS 的
+# R_*_RELATIVE 重定位全部失效 → 运行期野指针 → SIGSEGV。
+# 实测：libaddressing_ffi.so 13 个 / libjnidispatch.so 41 个 / libzhuque.so 4636 个。
+#
+# 本用例构造：一个有 BSS 的 so + 一个 .rela.dyn（addend 指向 BSS 内），
+# 断言注入后 addend 全部 += delta。
+
+_bs = build_elf(True, needed=('libc.so',), bss_size=0x400)
+_ebs = M.Elf(_bs)
+_lbs = max(_ebs.loads(), key=lambda x: x['off'] + x['fsz'])
+_ob0 = _lbs['va'] + _lbs['fsz']
+_ob1 = _lbs['va'] + _lbs['msz']
+
+# 造 .rela.dyn：3 项 R_AARCH64_RELATIVE，addend 指向 BSS 内部
+_buf = bytearray(_bs)
+_rel_off = (len(_buf) + 7) & ~7
+_buf.extend(b'\0' * (_rel_off - len(_buf)))
+_spots = [_ob0, _ob0 + 8, _ob0 + 16]
+for i, sp in enumerate(_spots):
+    _buf.extend(struct.pack('<QQq', _lbs['va'] + 0x100 + i * 8, 1027, sp))
+_rel_sz = len(_spots) * 24
+
+# 把第 3 个段头（原 .shstrtab）改造成 .rela.dyn（SHT_RELA=4）
+# ⚠️ 不用第 2 项：它是 .dynamic 的段头，注入器要靠它写新 dynamic。
+_sh = _ebs.shoff + 3 * _ebs.shentsize
+_buf2 = bytearray(_buf)
+struct.pack_into('<Q', _buf2, _sh + 0x18, _rel_off)
+struct.pack_into('<Q', _buf2, _sh + 0x20, _rel_sz)
+struct.pack_into('<I', _buf2, _sh + 0x04, 4)
+
+_out, _how = M.inject(bytes(_buf2), 'libnc.so')
+check('注入报告修正了重定位', '修正' in _how and '修正 0' not in _how, _how)
+_e3 = M.Elf(_out)
+_l3 = max(_e3.loads(), key=lambda x: x['off'] + x['fsz'])
+_nb0 = _l3['va'] + _l3['fsz']
+_delta = _nb0 - _ob0
+check('BSS 起始后移了（这正是必须修重定位的原因）', _delta > 0,
+      f'0x{_ob0:x} → 0x{_nb0:x}')
+
+_okc = 0
+for _rs in (v for v in _e3._secs if v['type'] == 4 and v['has_data']):
+    for k in range(_rs['size'] // 24):
+        o = _rs['off'] + k * 24
+        if (struct.unpack_from('<Q', _e3.d, o + 8)[0] & 0xffffffff) != 1027:
+            continue
+        ad = struct.unpack_from('<q', _e3.d, o + 16)[0]
+        if any(ad == sp + _delta for sp in _spots):
+            _okc += 1
+check('指向 BSS 的 addend 全部 += delta', _okc == len(_spots),
+      f'{_okc}/{len(_spots)}')
+
 print('\n═══ 9. 字符串表被剥离（连 DT_STRTAB 都没有）═══')
 # 真正的「字符串表被剥离」是两件事【同时】成立：
 #   ① 段名被抹零（读不到 .dynstr 这个名字）
