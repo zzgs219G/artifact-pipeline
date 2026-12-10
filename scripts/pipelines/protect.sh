@@ -193,13 +193,21 @@ PY
 }
 
 WANT_SIGCHECK=0; WANT_DEX2C=0; WANT_PACKER=0; WANT_ENVCHECK=0; DEX2C_RULES=""
-# NC_HIDE_LOAD（2026-12-10）：用 DT_NEEDED 替代 loadLibrary 插桩，隐藏"加载 nc"
-# 这个动作。dex 里不再出现 System.loadLibrary("nc")，改由 linker 在加载业务
-# so 时按 DT_NEEDED 自动带起 libnc.so。
+# NC_HIDE_LOAD（2026-12-10）：**额外**给业务 so 挂 DT_NEEDED libnc.so。
+#
+# ⚠️ 语义（2026-12-10 用户拍板改为「叠加」而非「替代」）：
+#   开这个开关【不跳过】loadLibrary 插桩，而是【再叠加】一层 ELF 依赖。
+#   三层同时存在，删掉任一层仍有另外两层 —— 这才是「兜底」的本意。
+#
+#   曾经写成「替代」（跳过插桩），那是错的：那样永远只有两层，
+#   而用户要的是三层冗余。
+#
 #   · 只对【非 dex2c】组合有意义：dex2c 场景 nc 的强依赖来自"native 方法只在
 #     nc 里"，删了会 UnsatisfiedLinkError，本来就不需要 loadLibrary 兜底
-#   · 环境变量 NC_HIDE_LOAD=1 开启（调试开关，暂不进 config-schema）
-NC_HIDE_LOAD="${NC_HIDE_LOAD:-0}"
+#   · **默认开启**（2026-12-10 用户要求：稳定后默认，不要每次加参数）
+#   · 排查/对比时用 NC_HIDE_LOAD=0 关掉
+#   · 只在真有 so 的场景生效（无 so 组合自然跳过）
+NC_HIDE_LOAD="${NC_HIDE_LOAD:-1}"
 # NC_REFLECT_LOAD（2026-12-10）：第三层兜底 —— 反射 + 方法内字符串加密加载 nc。
 #
 # 三层互相独立，删任一层仍有另外两层：
@@ -211,7 +219,8 @@ NC_HIDE_LOAD="${NC_HIDE_LOAD:-0}"
 #   "nc" / "loadLibrary" / "java.lang.System" 全部 0 命中，
 #   只剩 "forName"/"getMethod"/"invoke"（JDK 标准反射 API，零指向性）。
 #   密文以 byte[] 的 .array-data 形式存在，strings 扫不到。
-NC_REFLECT_LOAD="${NC_REFLECT_LOAD:-0}"
+#   · **默认开启**（同上）。排查时 NC_REFLECT_LOAD=0 关掉。
+NC_REFLECT_LOAD="${NC_REFLECT_LOAD:-1}"
 WANT_PROFILEABLE=${WANT_PROFILEABLE:-0}   # 调试开关（2026-11-26）：注入 profileable，开 shell 采样许可。env 或 --profileable 均可
 PACKER_SMALLER=0   # 报错四十三:--packer-smaller(体积优化)→ 环境变量传 packer.sh
 DPT_EXTRA_ARGS_TEXT=""  # 通用 dpt 参数通道(报错四十三后方向调整):自由文本,空格分隔
@@ -3260,15 +3269,10 @@ elif [[ $WANT_SIGCHECK -eq 1 || $WANT_ENVCHECK -eq 1 ]]; then
   #    这是「功能整体失效但构建全绿」——AGENTS.md §3.3 那类最危险的失败。
   #    修法：条件加 `|| $WANT_ENVCHECK -eq 1`。两模块同勾时只跑一次
   #    （脚本本身幂等，但没必要执行两遍）。
-  if [[ "$NC_HIDE_LOAD" == "1" ]]; then
-    # NC_HIDE_LOAD=1：不插 loadLibrary，改由 DT_NEEDED 让 linker 带起 nc。
-    # 插桩点留在这里显式跳过而不是删掉条件 —— 让人一眼看到"这里本该有插桩，
-    # 是被开关跳过的"，而不是以为代码丢了。
-    echo "🔇 NC_HIDE_LOAD=1：跳过 loadLibrary 插桩（改用 DT_NEEDED 隐式加载）"
-  else
-    python3 "$ROOT/scripts/inject/inject-loadlib.py" "$WORK/decompiled" \
-      --launcher --entrypoints --so-name nc
-  fi
+  # ⚠️ 2026-12-10：这里【无条件】插桩，不再受 NC_HIDE_LOAD 影响。
+  # NC_HIDE_LOAD 是「叠加」不是「替代」—— 三层冗余，不是三选一。
+  python3 "$ROOT/scripts/inject/inject-loadlib.py" "$WORK/decompiled" \
+    --launcher --entrypoints --so-name nc
 fi
 
 # ── 第三层兜底：反射 + 方法内字符串加密（2026-12-10，独立于上面两层）──
@@ -3513,7 +3517,7 @@ if [[ $WANT_SIGCHECK -eq 1 || $WANT_TRANSPILE -eq 1 || $WANT_ENVCHECK -eq 1 \
   #   ④ 改完体积变了，zipalign 由 repack_build 负责，这里不重复做
   if [[ "$NC_HIDE_LOAD" == "1" ]]; then
     echo ""
-    echo "🔇 NC_HIDE_LOAD=1：给业务 so 挂 DT_NEEDED libnc.so"
+    echo "🔗 NC_HIDE_LOAD=1：给业务 so 挂 DT_NEEDED libnc.so（叠加层，不替代插桩）"
     _hide_total=0
     _hide_fail=0
     for _abi_dir in "$WORK/decompiled"/lib/*/; do
