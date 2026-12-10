@@ -1282,8 +1282,15 @@ def main() -> int:
             open(p, 'wb').write(out)
             print(f'  ✅ {p}: {len(raw)} → {len(out)} B  {how}')
         except ElfError as exc:
-            print(f'  ❌ {p}: {exc}', file=sys.stderr)
-            rc = 1
+            # ⚠️ 「拒绝注入」是**预期行为**，不是失败（2026-12-10）。
+            #    有些 so 注入必然产出运行期崩溃的包（BSS 位移跨页 → adrp 失效），
+            #    这时主动拒绝才是对的。所以用 ⏭️ 而不是 ❌，且不计入退出码 ——
+            #    否则 protect.sh 的 `set -e` 会把整条流水线杀掉（CI 实测踩过）。
+            if '拒绝注入' in str(exc):
+                print(f'  ⏭️  {p}: {exc}')
+            else:
+                print(f'  ❌ {p}: {exc}', file=sys.stderr)
+                rc = 1
         except OSError as exc:
             print(f'  ❌ {p}: {exc}', file=sys.stderr)
             rc = 1
