@@ -208,6 +208,14 @@ jobs:
         if: steps.scope.outputs.code == 'true'
         run: python3 scripts/inject/tests/test_inject_loadlib.py
 
+      # inject-reflect-load 是第三层兜底（反射 + 字符串加密）。它踩过的坑
+      # 全是【静默失败】：真机上只表现为"删掉第①层后不崩"，而那个现象有
+      # 多种解释。26 断言钉住本轮所有教训（每个 return 都插 / Application
+      # 覆盖 / 必须传 Context / 密文能还原 / smali 无明文）。
+      - name: inject-reflect-load 第三层兜底（26 断言，纯 stdlib）
+        if: steps.scope.outputs.code == 'true'
+        run: python3 scripts/inject/tests/test_inject_reflect_load.py
+
       # mark-native 同为冻结模块，历史 11 次事故（报错十/十三/三十九），
       # 此前只有 test-javacheck 的 [5b] 间接覆盖"native 壳跳过注入"一个点。
       - name: mark-native 壳替换（42 断言，纯 stdlib）
