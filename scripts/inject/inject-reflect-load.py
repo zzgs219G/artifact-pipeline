@@ -10,9 +10,7 @@
 ═══════════════════════════════════════════════════════════════════════
   ① dex 直调   System.loadLibrary("nc")        ← inject-loadlib.py
   ② ELF 依赖   DT_NEEDED libnc.so              ← inject-needed.py
-  ③ 反射加密   Class.forName(解密(...)).invoke ← 本脚本（新增）
-
-攻击者要彻底阻止 nc 被加载，必须同时破三层。
+  ③ 反射加密   Class.forName(解密(...)).invoke ← 本脚本
 
 ═══════════════════════════════════════════════════════════════════════
 为什么第三层能躲过静态搜索（本仓库实测）
@@ -27,13 +25,26 @@
   密文以 byte[] 的 .array-data 形式存在，strings 扫不到。
 
 ═══════════════════════════════════════════════════════════════════════
+注入点选择（2026-12-10 扩，兼容性）
+═══════════════════════════════════════════════════════════════════════
+  按优先级收集，**全都插**（不是二选一）：
+    ① Application 的 onCreate()V（无参）—— 最早，覆盖全进程
+    ② LAUNCHER Activity 的 onCreate(Bundle;)V
+
+  为什么要 Application：只有 Activity 时，若 App 走「先 Application →
+    延迟创 Activity」的路径（闪屏/后台服务），第③层要等到 Activity 创建
+    才执行。Application 更早。
+
+  ⚠️ 为什么不用 attachBaseContext：那时 ApplicationInfo 可能还没就绪，
+    取 nativeLibraryDir 有风险（LoaderInit 靠它拼绝对路径）。
+
+═══════════════════════════════════════════════════════════════════════
 ⚠️ 三条纪律
 ═══════════════════════════════════════════════════════════════════════
-  ① **绝不手写 smali**。ReflectLoad.smali 由 build-guard.sh 从 .java
+  ① **绝不手写 smali**。LoaderInit.smali 由 build-guard.sh 从 .java
      编译产出。手写 smali 的真机事故见 build-guard.sh 头注（汇编器不校验
      实参个数，只有 dalvik verifier 会 → VerifyError → 类加载失败）。
-  ② **不改现有两层**。本脚本只新增类 + 插一行 invoke-static，不碰
-     inject-loadlib.py / encrypt-strings.py 的任何逻辑。
+  ② **不改现有两层**。本脚本只新增类 + 插 invoke-static。
   ③ **幂等**。目标方法已有本调用时跳过。
 
 ═══════════════════════════════════════════════════════════════════════
@@ -44,13 +55,13 @@
 退出码：0 = 成功或幂等跳过；2 = 找不到注入点（调用方决定是否 fatal）
 """
 import argparse
+import importlib.util
 import os
 import re
 import sys
 
-# 与 build-guard.sh 的产物路径保持一致
-_STUB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                         '..', 'guard', 'javalink', 'stub-src')
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_STUB_DIR = os.path.join(_HERE, '..', 'guard', 'javalink', 'stub-src')
 STUB_SMALI = os.path.normpath(os.path.join(_STUB_DIR, 'LoaderInit.smali'))
 
 # ⚠️ 类名必须中性：实测 Lcom/nc/loader/ReflectLoad; 里的 "nc" 会留在 dex
@@ -59,32 +70,39 @@ DESC = 'Lcom/android/support/loader/LoaderInit;'
 CLASS_PATH = 'com/android/support/loader/LoaderInit'
 CLASS_FILE = 'com/android/support/loader/LoaderInit.smali'
 
-# 注入点：**只插 onCreate 结尾，不插 <clinit>**（2026-12-10 用户拍板）
-#
-# 为什么只插 onCreate：
-#   <clinit> 是个纯初始化方法，通常只有几行。第①层（loadLibrary）已经插在
-#   它开头，再把第③层塞进同一个方法，无论放首尾都难免「两条 invoke-static
-#   挤在一个短方法里」的可疑形态。
-#   而 onCreate 通常几百行，第③层插在结尾、第①层在开头，中间隔着整段业务
-#   代码 —— 逆向者要逐个方法读完才能把两者关联起来。
-#
-# ⚠️ 代价（如实）：<clinit> 比 onCreate 早执行。若 App 的某个
-#   ContentProvider 在 Activity 之前就调用了加密字符串，此时 nc 还没被第③层
-#   加载 —— 但第①层（<clinit> 里的 loadLibrary）和第②层（DT_NEEDED）仍在，
-#   三层冗余的意义正在于此：任一层失效不会让整体失效。
-_ONCREATE_RE = re.compile(r'^\.method\s[^\n]*\bonCreate\s*\(\s*Landroid/os/Bundle;\s*\)V', re.M)
+# 方法签名（LoaderInit.load 需要 Context 才能取 nativeLibraryDir）
+SIG = 'Landroid/content/Context;'
+CALL = f'invoke-static {{p0}}, {DESC}->load({SIG})V'
+
+# 注入点：Application.onCreate()V（无参） + Activity.onCreate(Bundle;)V（带参）
+# 两者 p0 都是 this，本身是 Context —— 零额外寄存器
+_ONCREATE_APP_RE = re.compile(
+    r'^\.method\s[^\n]*\bonCreate\s*\(\s*\)V', re.M)
+_ONCREATE_ACT_RE = re.compile(
+    r'^\.method\s[^\n]*\bonCreate\s*\(\s*Landroid/os/Bundle;\s*\)V', re.M)
+
+
+def _load_module(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _inject_loadlib():
+    return _load_module('inject_loadlib',
+                        os.path.join(_HERE, 'inject-loadlib.py'))
+
+
+def _load_dex_capacity():
+    return _load_module('dex_capacity',
+                        os.path.join(_HERE, '..', 'repack', 'dex-capacity.py'))
 
 
 def find_smali_by_class(decompiled_dir, desc):
     """desc(Lcom/a/B;) → smali 文件路径。多 dex 目录都找。"""
     rel = desc[1:-1] + '.smali'
     for root, dirs, files in os.walk(decompiled_dir):
-        if os.path.basename(root) == os.path.dirname(rel) or rel in [
-                os.path.join(os.path.basename(root), f) for f in files]:
-            p = os.path.join(root, os.path.basename(rel))
-            if os.path.isfile(p):
-                return p
-        # 直接按 smali*/ 前缀拼
         for d in dirs:
             if re.match(r'^smali(_classes\d+)?$', d):
                 p = os.path.join(root, d, rel)
@@ -93,25 +111,50 @@ def find_smali_by_class(decompiled_dir, desc):
     return None
 
 
-def find_launcher_classes(decompiled_dir, package_name=None):
-    """复用 inject-loadlib 的 launcher 解析（同一真相源，不重复实现 AXML 解析）。"""
-    import importlib.util
-    spec = importlib.util.spec_from_file_location(
-        'inject_loadlib',
-        os.path.join(os.path.dirname(os.path.abspath(__file__)), 'inject-loadlib.py'))
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod.find_launcher_classes(decompiled_dir, package_name)
+def _load_javacheck():
+    return _load_module('inject_javacheck',
+                        os.path.join(_HERE, '..', 'guard', 'javalink',
+                                     'inject-javacheck.py'))
+
+
+def find_app_class(decompiled_dir):
+    """从 Manifest 找 android:name 的 Application 类（smali 描述符）。找不到返回 None。
+
+    为什么需要：Application.onCreate 比 Activity 早，是更好的注入点。
+    但很多 App 不写自定义 Application（用默认的 android.app.Application），
+    那就只能退到 Activity。
+
+    ⚠️ 复用 inject-javacheck.py 的 parse_manifest（单一真相）：
+      它已经处理了 AXML/文本两种 manifest、`android:name=".Foo"` 补全包名、
+      `<application>` 属性跨行等情况。自己再写一份必然分叉
+      （本仓库的既有纪律：同类解析不得抄多份）。
+    """
+    try:
+        jc = _load_javacheck()
+        info = jc.parse_manifest(decompiled_dir)
+        return info.get('app_class')
+    except Exception:
+        # manifest 解析失败不是致命 —— 退到 Activity 注入点
+        return None
 
 
 def _inject_into_method(content, method_re, desc):
-    """往匹配到的方法体【末尾 return-void 之前】插 invoke-static。
+    """往匹配到的方法体【每一个 return-void 之前】插 invoke-static。
 
-    ⚠️ 为什么不插方法开头（2026-12-10 用户指出）：
-      第①层（inject-loadlib）已经插在方法开头了。两层紧挨着放，逆向者
-      一眼就看到「连续两条 invoke-static，其中一条调一个莫名其妙的
-      LoaderInit」—— 这本身就是可疑模式。分开放（①开头 / ③结尾）后，
-      两处各自看起来都像正常的初始化代码。
+    ⚠️ 为什么插 return 前而不是方法开头（2026-12-10 用户指出）：
+      第①层（inject-loadlib）已经插在开头了。两层紧挨着放，逆向者一眼
+      看到「连续两条 invoke-static，其中一条调莫名其妙的 LoaderInit」。
+
+    ⚠️ 为什么是【每一个】return 而不是最后一个（2026-12-10 真机踩过）：
+      Compose 的 onCreate 有多条返回路径：
+        :goto_1  if-eqz v0, :cond_3
+                 ... return-void      ← 路径 A：Compose 已初始化，提前返回
+        :cond_3  ... return-void      ← 路径 B
+      只插最后一个 → 走路径 A 时永不执行 → 反射层等于不存在。
+      表现极具迷惑性：删掉第①层后**反而不崩**（因为 nc 压根没加载）。
+
+    ⚠️ 用 p0 而不是空寄存器列表：LoaderInit.load(Context) 需要 Context。
+      onCreate 的 p0 就是 this（Activity/Application 本身是 Context）。
 
     返回 (新内容, 状态)。
     """
@@ -123,87 +166,97 @@ def _inject_into_method(content, method_re, desc):
     if body_end < 0:
         return content, 'malformed'
     body = content[body_start:body_end]
-    if desc + '->load(Landroid/content/Context;)V' in body:
+    if f'{desc}->load({SIG})V' in body:
         return content, 'already'
 
-    # ⚠️ 在【每一个】return-void 前都插，不是只插最后一个。
-    #
-    # 2026-12-10 真机踩过：Compose 的 onCreate 有多条返回路径
-    #   :goto_1  if-eqz v0, :cond_3
-    #            ... return-void          ← 路径 A：Compose 已初始化，提前返回
-    #   :cond_3  ...
-    #            return-void              ← 路径 B
-    # 只插最后一个 → 走路径 A 时永远不会执行 → 反射层等于不存在。
-    # 而且当时的表现极具迷惑性：删掉直调层后**反而不崩**（因为 nc 压根没被加载）。
-    #
-    # 每个 return 前都插是安全的：LoaderInit.load() 幂等（dlopen 引用计数），
-    # 且只会在实际执行到的那条路径上跑一次。
     rets = [mm for mm in re.finditer(r'^([ \t]*)return-void[ \t]*$', body, re.M)]
     if not rets:
         return content, 'no-return'
-    # 从后往前插，避免前面的插入影响后面 match 的偏移
+    # 从后往前插，避免前面的插入影响后面的偏移
     new_body = body
     for mm in reversed(rets):
         indent = mm.group(1)
-        # ⚠️ 必须传 Context（p0）：LoaderInit 要靠它取 nativeLibraryDir
-        # 拼绝对路径调用 System.load。传空寄存器列表会编不过（签名不符）。
-        # onCreate 的 p0 就是 this（Activity 本身是 Context），零额外寄存器。
-        ins = f'{indent}invoke-static {{p0}}, {desc}->load(Landroid/content/Context;)V\n'
-        new_body = new_body[:mm.start()] + ins + new_body[mm.start():]
+        new_body = (new_body[:mm.start()] + f'{indent}{CALL}\n'
+                    + new_body[mm.start():])
     return (content[:body_start] + new_body + content[body_end:],
             f'appended x{len(rets)}')
 
 
-def install_class(decompiled_dir):
-    """把 ReflectLoad.smali 落到某个 smali 目录。返回落点或 None。"""
+def install_class(decompiled_dir, apk_path=None):
+    """把 LoaderInit.smali 落到合适的 smali 目录。返回落点。
+
+    ⚠️ 落点选择复用 dex-capacity.pick_target_dir，不自己挑「序号最大」：
+      序号最大 ≠ 最空。真实大型包 classes.dex 常贴顶（65519/65536），
+      随手塞进去会炸 "Unsigned short value out of range: 65536"
+      （报错五十九）。pick_target_dir 会读 dex header 的真实方法数。
+    """
     if not os.path.isfile(STUB_SMALI):
         raise SystemExit(f'❌ 缺 {STUB_SMALI}\n'
                          f'   先跑 scripts/guard/javalink/build-guard.sh 生成')
-    # 选目标目录：优先已有的 smali_classesN（避免撑爆主 dex）
-    targets = []
-    for root, dirs, _ in os.walk(decompiled_dir):
-        for d in dirs:
-            if re.match(r'^smali(_classes\d+)?$', d):
-                targets.append(os.path.join(root, d))
-    if not targets:
-        raise SystemExit('❌ 解包目录里没有 smali/ 或 smali_classesN/')
-    # 按序号降序 —— 落到最后一个（通常最空）
-    def _num(p):
-        m = re.search(r'smali_classes(\d+)$', p)
-        return int(m.group(1)) if m else 0
-    targets.sort(key=_num, reverse=True)
-    dst_dir = os.path.join(targets[0], os.path.dirname(CLASS_FILE))
+    # 本类很少方法（约 4 个），need_methods 给 8 留余量
+    try:
+        dc = _load_dex_capacity()
+        target_dir = dc.pick_target_dir(decompiled_dir, 8, apk_path)
+        target_root = os.path.join(decompiled_dir, target_dir)
+    except Exception:
+        # 兜底：老路径（序号最大）
+        targets = []
+        for root, dirs, _ in os.walk(decompiled_dir):
+            for d in dirs:
+                if re.match(r'^smali(_classes\d+)?$', d):
+                    targets.append(os.path.join(root, d))
+
+        def _num(p):
+            mm = re.search(r'smali_classes(\d+)$', p)
+            return int(mm.group(1)) if mm else 0
+
+        target_root = sorted(targets, key=_num, reverse=True)[0] if targets else None
+        if target_root is None:
+            raise SystemExit('❌ 解包目录里没有 smali/ 或 smali_classesN/')
+
+    dst_dir = os.path.join(target_root, os.path.dirname(CLASS_FILE))
     os.makedirs(dst_dir, exist_ok=True)
     dst = os.path.join(dst_dir, os.path.basename(CLASS_FILE))
     with open(STUB_SMALI, encoding='utf-8') as fp:
         src = fp.read()
-    # 占位符替换（当前无占位符，保留机制以便将来随机化类名）
     with open(dst, 'w', encoding='utf-8') as fp:
         fp.write(src)
     return dst
 
 
-def do_inject(decompiled_dir, package_name=None, dry_run=False):
+def do_inject(decompiled_dir, apk_path=None, dry_run=False):
     """返回 (状态dict, 是否成功插到至少一处)。"""
-    classes = find_launcher_classes(decompiled_dir, package_name)
-    if not classes:
-        return {'error': '未找到 LAUNCHER activity'}, False
+    il = _inject_loadlib()
+    launchers = il.find_launcher_classes(decompiled_dir)
+    app_cls = find_app_class(decompiled_dir)
+
+    # 收集候选：Application 优先（更早），再 LAUNCHER
+    targets = []          # [(desc, regex, 说明)]
+    if app_cls:
+        targets.append((app_cls, _ONCREATE_APP_RE, 'Application'))
+    for c in launchers:
+        targets.append((c, _ONCREATE_ACT_RE, 'Activity'))
+
+    if not targets:
+        return {'error': '未找到 Application 或 LAUNCHER Activity'}, False
 
     result = {}
     if not dry_run:
-        dst = install_class(decompiled_dir)
+        dst = install_class(decompiled_dir, apk_path)
         result['class_installed'] = os.path.relpath(dst, decompiled_dir)
+    else:
+        result['class_installed'] = '(dry-run 不落盘)'
 
     any_ok = False
-    for cls in classes:
-        path = find_smali_by_class(decompiled_dir, cls)
+    for desc, regex, kind in targets:
+        path = find_smali_by_class(decompiled_dir, desc)
         if not path:
-            result[cls] = 'missing'
+            result[f'{desc}({kind})'] = 'missing'
             continue
         with open(path, encoding='utf-8') as fp:
             content = fp.read()
-        content, st = _inject_into_method(content, _ONCREATE_RE, DESC)
-        result[cls] = f'onCreate={st}'
+        content, st = _inject_into_method(content, regex, DESC)
+        result[f'{desc}({kind})'] = st
         if st.startswith('appended') or st == 'already':
             any_ok = True
         if not dry_run and st.startswith('appended'):
@@ -215,18 +268,20 @@ def do_inject(decompiled_dir, package_name=None, dry_run=False):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('decompiled_dir')
-    ap.add_argument('--package', default=None, help='包名（可选，给 launcher 解析用）')
+    ap.add_argument('--apk', default=None,
+                    help='原 APK（给 dex-capacity 读真实方法数决定落点）')
     ap.add_argument('--dry-run', action='store_true')
     args = ap.parse_args()
 
-    result, ok = do_inject(args.decompiled_dir, args.package, args.dry_run)
+    result, ok = do_inject(args.decompiled_dir, args.apk, args.dry_run)
     for k, v in result.items():
         print(f'  {k}: {v}')
     if 'error' in result:
         print(f'❌ {result["error"]}', file=sys.stderr)
         return 2
     if not ok:
-        print('❌ 没有任何注入点成功（<clinit> 与 onCreate 都插不上）', file=sys.stderr)
+        print('❌ 没有任何注入点成功（Application 与 Activity 都插不上）',
+              file=sys.stderr)
         return 2
     return 0
 
