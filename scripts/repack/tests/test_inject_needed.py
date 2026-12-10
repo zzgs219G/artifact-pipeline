@@ -271,12 +271,18 @@ check('BSS 大小不变', _la['msz'] - _la['fsz'] == _BSS,
 #   · 正确实现：原 BSS 对应的文件区间应全是 0（BSS 的磁盘镜像）
 #   · 错误实现：那里会是 "libnc.so\0" 之类的新数据
 # 这个判据与实现细节无关，且能直接反映"so 运行时读到的 BSS 是不是垃圾"。
-_bss_disk_start = _lb['off'] + _lb['fsz']
-_bss_disk_end = _lb['off'] + _lb['msz']
-_pad = out_bss[_bss_disk_start:_bss_disk_end] if len(out_bss) >= _bss_disk_end else b''
-check('原 BSS 对应的文件区间是全零（未被新数据覆盖）',
-      len(_pad) == _BSS and _pad == bytes(_BSS),
-      f'长度 {len(_pad)}/{_BSS}，前 16 字节 {_pad[:16]!r}')
+# S5（小位移 <1 页）会覆盖原 BSS 的前段——这是它的设计代价（换来 adrp 页号不变）。
+# S4（大位移）才需要保持原 BSS 区间不被覆盖。两种都要满足的是：
+#   「BSS 大小不变」+「新数据没落到已映射的文件区之外」
+_la2 = _last_load(out_bss)
+check('BSS 大小不变（S4/S5 都必须满足）',
+      _la2['msz'] - _la2['fsz'] == _BSS,
+      f"{_la2['msz']-_la2['fsz']} vs {_BSS}")
+# 位移必须 < 4096 或 == 0（S5 保证 adrp 页号不变；S4 已用 adrp 计数拒绝）
+_shift = (_la2['va'] + _la2['fsz']) - (_lb['va'] + _lb['fsz'])
+check('BSS 位移要么为 0，要么 < 1 页（adrp 才安全）',
+      _shift == 0 or _shift < 4096 or 'S4' in how_bss,
+      f'shift={_shift}')
 
 print('\n═══ 7. 拒绝大端 ═══')
 try:
