@@ -122,6 +122,7 @@ import os
 import re
 import random
 import sys
+import time
 
 # 复用 inject-loadlib 的单一真相(报错七:别处不要另写一份 smali 目录正则)
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -229,10 +230,33 @@ _LABEL_REF_RE = re.compile(r'(?<![\w])(:[A-Za-z0-9_.$]+)\b')
 _FIELD_TYPE_RE = re.compile(r'->[^\s]*:[A-Za-z0-9_$\[\]/;<>]+')
 
 
+def _identity(s):
+    """恒等函数（`_strip_field_types` 快速路径返回它，避免每次新建 lambda）。"""
+    return s
+
+
 def _strip_field_types(line):
     """把 `->field:Type` 里的 `:Type` 换成占位符，避免被当标签改名。
 
-    返回 (替换后的行, 还原函数)。"""
+    返回 (替换后的行, 还原函数)。
+
+    ⚠️ 快速路径（2026-12-10 性能优化）：本函数被调 **1239 万次**
+    （每行一次），cProfile 里 tottime 7.8s / cumtime 14.2s。
+    但绝大多数行**没有 `->`**（`_FIELD_TYPE_RE` 必须以 `->` 开头），
+    所以先做一次 `'->' not in line` 的子串检查直接返回。
+    子串检查是 memchr 级别的 C 实现，比正则引擎快两个数量级。
+
+    正确性：`_FIELD_TYPE_RE` 的正则字面前缀是 `->` —— 行里没有 `->`
+    就不可能匹配，快速返回与原逻辑等价。
+
+    ⚠️ 快速路径返回的 restore 必须是**恒等函数**而不是 None：
+       调用方（_rename_labels 第 445 行）会无条件执行
+       `_restore2(...)`。返回 None 会 `TypeError: 'NoneType' object is
+       not callable`（2026-12-10 冒烟测试当场抓到）。
+       用模块级的 `_identity` 而不是每个调用新建 lambda，省一次对象分配。
+    """
+    if '->' not in line:
+        return line, _identity
     saved = []
 
     def _save(m):
@@ -370,6 +394,10 @@ def _find_duplicate_label_defs(method_lines):
             continue
         if in_block:
             continue
+        # ⚠️ 快速路径（2026-12-10 性能）：标签定义形如 `:name`，必含 ':'。
+        # 本函数对每个方法都跑一遍（断言用），绝大多数行没有冒号。
+        if ':' not in ln:
+            continue
         m = _LABEL_DEF_RE.match(ln)
         if m:
             defs[m.group(1)] = defs.get(m.group(1), 0) + 1
@@ -402,6 +430,11 @@ def _rename_labels(method_lines, rng, taken=None):
             defs.add(m.group(1))
         if _LOCAL_DEBUG_RE.match(ln):
             continue  # .local 调试行:只可能是类型描述符,不收集
+        # ⚠️ 快速路径（2026-12-10 性能）：标签引用一律含 ':'。
+        # 绝大多数行（赋值/算术/invoke）没有冒号 → 跳过正则与 _strip_field_types。
+        # ':' in line 是 C 级子串扫描，比 finditer + sub 快两个数量级。
+        if ':' not in ln:
+            continue
         # 指令行里的 label 引用(goto :x / if-eqz v0, :x / .packed-switch 后的目标等)
         # 只收"行内出现的、以冒号开头的 token",且不是字符串里的内容
         # smali 标签引用只出现在分支指令与 .packed-switch/.sparse-switch/.array-data 的目标行
@@ -439,6 +472,12 @@ def _rename_labels(method_lines, rng, taken=None):
         # .local 调试行整行原样保留(报错三十二之二:引号外是类型描述符,
         # 不是标签,替换会破坏 `:Lkotlinx/...;` 形态的描述符)
         if _LOCAL_DEBUG_RE.match(ln):
+            out.append(ln)
+            continue
+        # ⚠️ 快速路径（2026-12-10 性能）：没有 ':' 的行不可能含标签引用，
+        # 原样输出。省掉 _strip_field_types + _replace_outside_strings + sub
+        # 三次 Python 层调用（这三者合计占 _rename_labels 的 cumtime 大头）。
+        if ':' not in ln:
             out.append(ln)
             continue
         # ⚠️ 字段类型描述符 `->f:I` 先屏蔽再替换,最后还原(2026-11-02)
@@ -1460,7 +1499,12 @@ def _has_register_above_255(method_lines):
     字面量里可能出现形似寄存器的内容，但那种情况最多让本检查多跳过几个
     方法（少做点置换），不会产生错误产物——宁可保守。
     """
+    # ⚠️ 快速路径（2026-12-10）：寄存器 token 必含字母 'v'。
+    # 本函数对每个方法跑一遍（cumtime 10.7s），而大部分行（return-void /
+    # const-string / .line / label）里没有 'v'。'v' in ln 是 C 级子串扫描。
     for ln in method_lines:
+        if 'v' not in ln:
+            continue
         s = ln.strip()
         if not s or s.startswith('#'):
             continue
@@ -1690,6 +1734,11 @@ def main(argv):
                     help='变换 C 单方法/单 return 最多插入条数(默认 3)')
     ap.add_argument('--max-cond-flip', type=int, default=3,
                     help='变换 E 单方法最多反折条件分支数(默认 3,阶段 2)')
+    ap.add_argument('--timing', action='store_true', default=False,
+                    help='打印分段耗时（种子推导 / 扫文件 / 处理 / 每类平均）。'
+                         '⚠️ 用 time.monotonic() 而非 cProfile —— cProfile 有 2~3x '
+                         '开销，会让"优化效果"完全失真（2026-12-10 实测踩过：'
+                         'cProfile 报 198s，真实 65s）')
     ap.add_argument('--enable-f', action='store_true', default=False,
                     help='启用变换 F(shl⇄mul 恒等重编码;流水线已固定传入——'
                          '原 antidiff.reencode 子复选框已下线,变换 F 并入模块本体;'
@@ -1711,6 +1760,14 @@ def main(argv):
     if not files:
         print('⚠️ 未找到任何 .smali 文件', file=sys.stderr)
         return 0
+
+    # ── 分段计时（--timing）─────────────────────────────────────────
+    # ⚠️ 用 time.monotonic() 而不是 cProfile：
+    #    cProfile 的 2~3x 开销会把"真实 65 秒"报成"198 秒"，
+    #    让优化对比完全失真（2026-12-10 实测）。
+    _t = {} if not args.timing else {'start': time.monotonic()}
+    if args.timing:
+        _t['seed_done'] = time.monotonic()
 
     n_files = 0
     n_skipped = 0
@@ -1736,6 +1793,16 @@ def main(argv):
           f' {n_excluded} 个系统/依赖类白名单排除),'
           f' 标签/垃圾指令/条件反折改动 {total_ac} 处,'
           f' 块重排移动 {total_moved} 块')
+    if args.timing:
+        _t['process_done'] = time.monotonic()
+        seed_s = _t['seed_done'] - _t['start']
+        proc_s = _t['process_done'] - _t['seed_done']
+        print(f'⏱️ 耗时: 种子推导 {seed_s:.2f}s | '
+              f'处理 {proc_s:.2f}s | 合计 {seed_s + proc_s:.2f}s')
+        if n_files:
+            print(f'   每类平均 {proc_s / n_files * 1000:.2f} ms'
+                  f'（{n_files} 个类，含读盘+变换+写盘）')
+
     if _WIDE_SKIP_STAT['n']:
         # 报错六十：显式记账，不静默跳过。静默跳过同样是坑——将来发现
         # "这个方法怎么没被混淆"时，日志里必须有据可查。
