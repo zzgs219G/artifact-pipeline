@@ -3543,45 +3543,29 @@ if [[ $WANT_SIGCHECK -eq 1 || $WANT_TRANSPILE -eq 1 || $WANT_ENVCHECK -eq 1 \
         echo "  ⏭️  $_abi：无 libnc.so，跳过（该 ABI 不覆盖）"
         continue
       fi
-      # ⚠️⚠️ 2026-12-10 真机事故：**只能挂 1 个**。
+      # ⚠️⚠️ 2026-12-10 真机事故与最终结论
       #
-      # 现象：38 个全挂 → 进程 2 秒后 SIGILL，崩在 libnc.so+0x8a66c（.ncx 段内），
-      #       栈上 #01 call_constructors / #00 .ncx 密文。
-      # 日志：同一线程里 nc0 rc=0（第①层，通过）→ 2 秒后 nc0 rc=-13。
+      # 现象（挂 38 个时）：进程 2 秒后 SIGILL，崩在 libnc.so+0x8a66c（.ncx 段内）。
+      # 日志：主线程 nc0 rc=0（通过）→ 另一线程 nc0 rc=-13。
       #
-      # 根因：DT_NEEDED 的语义是「我依赖它」。挂在 N 个 so 上，等于告诉 linker
-      #       「这 N 个库都需要 nc」。这些库会被不同 ClassLoader / 不同 namespace
-      #       加载（实测：快手 SDK 从 dexJar.jar 里 loadLibrary），**每个 namespace
-      #       都会重新映射一份 libnc.so**。第二份的 .ncx 是磁盘上的原始密文，
-      #       而它的解锁路径要 open(自身路径) 读段表 —— jar 内路径 open 不了
-      #       → 解锁失败 → constructor 执行 .ncx 密文 → SIGILL。
+      # 根因：Android 8.0+ 的 namespace 隔离 —— 同一个 .so 在不同 namespace 里
+      #       是【不同实例，各有自己的 .bss】。第三方 SDK 从 jar 内 loadLibrary
+      #       时，linker 会在那个 namespace 里重新映射一份 libnc.so；那一份的
+      #       dladdr() 返回 jar 内 zip 路径，open() 打不开 → 解锁链断 →
+      #       执行 .ncx 密文 → SIGILL。
       #
-      # 结论：第②层的目的从来不是「覆盖率」，而是「删光 loadLibrary 后 nc 仍被
-      #       拉起」。**1 个就够，N 个只是把崩溃面放大 N 倍。**
-      #       优先选体积大、被 System.loadLibrary 直接加载的主 so（最稳）。
+      # 已在 nox 侧根治（86f95c3）：ncg_stub_realpath_from_maps 在 open 失败时
+      # 从 /proc/self/maps 反查真实路径，让每一份映射都能自己完成解锁。
+      # 所以这里**恢复挂全部 so** —— 覆盖率才是第②层的意义。
       _targets=()
-      _best=""
-      _best_sz=0
       for _so in "$_abi_dir"/*.so; do
         [[ -f "$_so" ]] || continue
+        # 纪律①：不碰 nc 自己，也不碰壳 so
         case "$(basename "$_so")" in
           libnc.so|libxixin.so) continue ;;
         esac
-        # 必须有 JNI_OnLoad（说明是主 so，被 loadLibrary 直加载，不从 jar 取）
-        nm -D "$_so" 2>/dev/null | grep -q " JNI_OnLoad" || continue
-        _sz=$(stat -c%s "$_so" 2>/dev/null || echo 0)
-        if [[ $_sz -gt $_best_sz ]]; then _best="$_so"; _best_sz=$_sz; fi
+        _targets+=("$_so")
       done
-      # 兜底：一个带 JNI_OnLoad 的都没有时，退到体积最大的 so
-      if [[ -z "$_best" ]]; then
-        for _so in "$_abi_dir"/*.so; do
-          [[ -f "$_so" ]] || continue
-          case "$(basename "$_so")" in libnc.so|libxixin.so) continue ;; esac
-          _sz=$(stat -c%s "$_so" 2>/dev/null || echo 0)
-          if [[ $_sz -gt $_best_sz ]]; then _best="$_so"; _best_sz=$_sz; fi
-        done
-      fi
-      [[ -n "$_best" ]] && _targets=("$_best")
       if [[ ${#_targets[@]} -eq 0 ]]; then
         echo "  ⏭️  $_abi：没有可挂的业务 so"
         continue
