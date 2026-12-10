@@ -94,21 +94,21 @@ def _inject_loadlib():
                         os.path.join(_HERE, 'inject-loadlib.py'))
 
 
+
 def _load_dex_capacity():
     return _load_module('dex_capacity',
                         os.path.join(_HERE, '..', 'repack', 'dex-capacity.py'))
 
 
 def find_smali_by_class(decompiled_dir, desc):
-    """desc(Lcom/a/B;) → smali 文件路径。多 dex 目录都找。"""
-    rel = desc[1:-1] + '.smali'
-    for root, dirs, files in os.walk(decompiled_dir):
-        for d in dirs:
-            if re.match(r'^smali(_classes\d+)?$', d):
-                p = os.path.join(root, d, rel)
-                if os.path.isfile(p):
-                    return p
-    return None
+    """desc(Lcom/a/B;) → smali 文件路径。委托给 inject-javacheck.find_smali_file。
+
+    ⚠️ 不复写：本仓库同一功能已有 4 份实现（inject-loadlib / inject-javacheck /
+    uncheck/inject），再加一份就是第 5 份。每份都要同步 SMALI_DIR_RE 与
+    「多 dex 目录」的处理方式，迟早分叉（报错七就是这么来的）。
+    inject-javacheck 那份最简洁（顶层 listdir + 共享正则），直接复用。
+    """
+    return _load_javacheck().find_smali_file(decompiled_dir, desc)
 
 
 def _load_javacheck():
@@ -129,13 +129,15 @@ def find_app_class(decompiled_dir):
       `<application>` 属性跨行等情况。自己再写一份必然分叉
       （本仓库的既有纪律：同类解析不得抄多份）。
     """
-    try:
-        jc = _load_javacheck()
-        info = jc.parse_manifest(decompiled_dir)
-        return info.get('app_class')
-    except Exception:
-        # manifest 解析失败不是致命 —— 退到 Activity 注入点
-        return None
+    # ⚠️ 不 catch 宽泛异常（2026-12-10 教训）：
+    #    上一版在这里 `except Exception: return None`，而我误用了不存在的
+    #    API（parse_manifest 在 inject-loadlib 里根本没有，它在 javacheck 里）
+    #    → AttributeError 被吞 → 永远找不到 Application → **静默降级到
+    #    Activity**，日志上看不出任何异常。
+    #    现在让异常冒出来：真的解析失败时构建会红，而不是悄悄少覆盖一个点。
+    jc = _load_javacheck()
+    info = jc.parse_manifest(decompiled_dir)
+    return info.get('app_class')          # 没有自定义 Application 时是 None（正常）
 
 
 def _inject_into_method(content, method_re, desc):
@@ -193,26 +195,13 @@ def install_class(decompiled_dir, apk_path=None):
     if not os.path.isfile(STUB_SMALI):
         raise SystemExit(f'❌ 缺 {STUB_SMALI}\n'
                          f'   先跑 scripts/guard/javalink/build-guard.sh 生成')
-    # 本类很少方法（约 4 个），need_methods 给 8 留余量
-    try:
-        dc = _load_dex_capacity()
-        target_dir = dc.pick_target_dir(decompiled_dir, 8, apk_path)
-        target_root = os.path.join(decompiled_dir, target_dir)
-    except Exception:
-        # 兜底：老路径（序号最大）
-        targets = []
-        for root, dirs, _ in os.walk(decompiled_dir):
-            for d in dirs:
-                if re.match(r'^smali(_classes\d+)?$', d):
-                    targets.append(os.path.join(root, d))
-
-        def _num(p):
-            mm = re.search(r'smali_classes(\d+)$', p)
-            return int(mm.group(1)) if mm else 0
-
-        target_root = sorted(targets, key=_num, reverse=True)[0] if targets else None
-        if target_root is None:
-            raise SystemExit('❌ 解包目录里没有 smali/ 或 smali_classesN/')
+    # 本类很少方法（约 4 个），need_methods 给 8 留余量。
+    # ⚠️ 不 catch 宽泛异常：pick_target_dir 失败说明解包目录异常，
+    #    静默降级到「序号最大」正是报错五十九（classes.dex 贴顶 → 回编炸）
+    #    的成因。让它红。
+    dc = _load_dex_capacity()
+    target_dir = dc.pick_target_dir(decompiled_dir, 8, apk_path)
+    target_root = os.path.join(decompiled_dir, target_dir)
 
     dst_dir = os.path.join(target_root, os.path.dirname(CLASS_FILE))
     os.makedirs(dst_dir, exist_ok=True)
