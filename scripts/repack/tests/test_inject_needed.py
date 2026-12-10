@@ -307,6 +307,40 @@ check('无名段 so 也能注入', 'libnc.so' in eb.needed(), eb.needed())
 check('无名段 so 保留原 NEEDED', 'libc.so' in eb.needed(), eb.needed())
 check('无名段 so 幂等', M.inject(o_anon, 'libnc.so')[0] is o_anon)
 
+print('\n═══ 8b. 段名被抹 + 有 BSS：PT_DYNAMIC 与 .dynamic 段头必须一致 ═══')
+# 2026-12-10 真机踩过（libsupport.so）：
+#   段名被抹 → 按 key 找不到 .dynamic 段头 → 没同步 →
+#   bionic 拒绝加载：
+#     ".dynamic section has invalid offset: 0x..., expected to match
+#      PT_DYNAMIC offset: 0x..."
+# 本用例：段名抹零 + 有 BSS + 注入，要求 dlopen 级的一致性成立。
+_both = bytearray(build_elf(True, needed=('libc.so',), bss_size=0x200))
+_eb = M.Elf(bytes(_both))
+for i in range(_eb.shnum):
+    struct.pack_into('<I', _both, _eb.shoff + i * _eb.shentsize, 0)   # 抹段名
+out_both, how_both = M.inject(bytes(_both), 'libnc.so')
+_e2 = M.Elf(out_both)
+check('段名抹零 + BSS 也能注入', 'libnc.so' in _e2.needed(), _e2.needed())
+
+# 手工核对：PT_DYNAMIC 指向的区间要与某个 SHT_DYNAMIC 段头完全一致
+_dynseg = next((x for x in _e2.segments() if x['type'] == M.PT_DYNAMIC), None)
+_secs_dyn = [x for x in _e2._secs if x['type'] == M.SHT_DYNAMIC and x['has_data']]
+match = any(x['off'] == _dynseg['off'] and x['size'] == _dynseg['fsz']
+            for x in _secs_dyn)
+check('PT_DYNAMIC 与 .dynamic 段头一致', match,
+      f"PT_DYNAMIC off=0x{_dynseg['off']:x} sz=0x{_dynseg['fsz']:x}；"
+      f"段头 {[(hex(x['off']), hex(x['size'])) for x in _secs_dyn]}")
+
+# strtab 同样：DT_STRTAB 落在某个 SHT_STRTAB 段头范围内
+_strva = next(v for _, t, v in _e2.dyn_entries() if t == M.DT_STRTAB)
+_strsz = next(v for _, t, v in _e2.dyn_entries() if t == M.DT_STRSZ)
+_strsecs = [x for x in _e2._secs if x['type'] == M.SHT_STRTAB and x['has_data']]
+check('DT_STRTAB 落在某个 STRTAB 段头区间内',
+      any(x['addr'] <= _strva and _strva + _strsz <= x['addr'] + x['size']
+          for x in _strsecs),
+      f"DT_STRTAB=0x{_strva:x} sz={_strsz}；段头 "
+      f"{[(hex(x['addr']), hex(x['size'])) for x in _strsecs]}")
+
 print('\n═══ 9. 字符串表被剥离（连 DT_STRTAB 都没有）═══')
 # 真正的「字符串表被剥离」是两件事【同时】成立：
 #   ① 段名被抹零（读不到 .dynstr 这个名字）
