@@ -35,16 +35,23 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.dirname(os.path.dirname(os.path.dirname(_HERE)))   # javalink → sigcheck → scripts → 仓库根
 
 
-def _load_dex_capacity():
-    """加载 dex 容量模块（文件名带连字符，不能常规 import）。
+# 依赖加载统一走 scripts/lib/lib-loader.py（2026-12-10 去重）。
+# ⚠️ 加载器无法自举，下面几行是唯一允许的重复。
+def _load_by_path_bootstrap(path):
+    spec = importlib.util.spec_from_file_location('lib_loader', path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
-    路径从本文件位置推算（报错三教训：脚本移动后必须重算，别用相对 cwd）。
-    """
-    path = os.path.join(_ROOT, 'scripts', 'repack', 'dex-capacity.py')
-    spec = importlib.util.spec_from_file_location('dex_capacity', path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+
+_LL = _load_by_path_bootstrap(os.path.join(_ROOT, 'scripts/lib/lib-loader.py'))
+
+
+def _load_dex_capacity():
+    """加载 dex 容量模块（文件名带连字符，不能常规 import）。"""
+    return _LL.import_by_relpath('dex_capacity',
+                                 'scripts/repack/dex-capacity.py',
+                                 repo_root=_ROOT)
 
 
 dex_capacity = _load_dex_capacity()

@@ -33,6 +33,9 @@ def _load_by_path_bootstrap(path):
 
 
 _LL = _load_by_path_bootstrap(os.path.join(_ROOT, 'scripts/lib/lib-loader.py'))
+# smali 文本原语（方法头解析 / 寄存器行正则）的单一真相
+_LIB_SMALI = _LL.import_by_path('lib_smali',
+                                os.path.join(_ROOT, 'scripts/lib/lib-smali.py'))
 
 # 规则解析复用 dcc 侧同一脚本(用户要求"语法与 dex2c_rules 完全一致")
 _RULES = _LL.import_by_relpath('rules_to_filter',
@@ -347,7 +350,9 @@ _DEST_FIRST_RE = re.compile(
 _METHOD_HDR_RE = re.compile(
     r'^\.method\b[^\n]*?\b([A-Za-z_$][\w$]*|<init>|<clinit>)?\s*'
     r'\((?P<args>[^)]*)\)[^\n]*$')
-_REGS_RE = re.compile(r'^[ \t]*\.(?P<kind>registers|locals)[ \t]+(?P<n>\d+)[ \t]*$')
+# .registers/.locals 正则走 lib-smali 单一真相（2026-12-10 去重：
+# 此前本文件 2 份 + inject-loadlib 1 份 = 3 份副本）
+_REGS_RE = _LIB_SMALI.REGS_RE
 
 def _param_reg_count(arg_desc: str, is_static: bool) -> int:
     """方法形参占用的寄存器数(J/D 占 2 个,this 占 1 个)。"""
@@ -636,13 +641,13 @@ def cert_fp_of_apk(apk_path: str):
 
     返回 None = APK 里没有 v2/v3 签名块。异常向上抛，由调用方决定处置。
     """
-    fp_py = os.path.normpath(
-        os.path.join(_HERE, '..', 'guard', 'hash', 'extract-cert-fp.py'))
-    if not os.path.isfile(fp_py):
-        raise RuntimeError(f'找不到 {fp_py}')
-    spec = importlib.util.spec_from_file_location('_cert_fp', fp_py)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    # 按路径加载走 lib-loader 单一真相（2026-12-10 去重）。
+    # 注意：lib-loader 的 fail-fast 是 FileNotFoundError（原实现是 RuntimeError），
+    # 语义等价，调用方已 catch 通用异常。
+    mod = _LL.import_by_path(
+        '_cert_fp',
+        os.path.normpath(os.path.join(_HERE, '..', 'guard', 'hash',
+                                      'extract-cert-fp.py')))
     # extract-cert-fp.py 暴露的具体函数名以文件为准，这里用它的公开入口。
     for fn_name in ('extract_first_cert_der', 'first_cert_der',
                     'extract_cert_der'):
@@ -1160,14 +1165,14 @@ def _make_stub_methods_native(stub_smali: str, work_dir: str) -> str:
             out.append(line)
             i += 1
             continue
-        m = _re.match(r'\.method\s+(.*\S)\s*(\(.*\)\S+)\s*$', s)
-        if not m:
+        # 方法头解析走 lib-smali 单一真相（报错十：R8 合成方法名里可能带
+        # 括号，用 rfind('(') 或非贪婪正则都会切错；lib-smali 用 find('(')）
+        h = _LIB_SMALI.parse_method_header(s)
+        if not h:
             out.append(line)
             i += 1
             continue
-        toks = m.group(1).split()
-        name, proto = toks[-1], m.group(2)
-        flags = ' '.join(toks[:-1])
+        name, proto, flags = h['name'], h['proto'], h['modifiers']
         if name not in target_names:
             out.append(line)
             i += 1
@@ -1213,12 +1218,10 @@ def read_app_package_name(decompiled_dir: str):
     if head == b'\x03\x00\x08\x00':          # 二进制 AXML
         try:
             # 复用 inject-loadlib 的 androguard 导入路径（含 dcc 载体定位）
-            import importlib.util as _ilu
-            spec = _ilu.spec_from_file_location(
+            # 按路径加载走 lib-loader 单一真相（2026-12-10 去重）
+            mod = _LL.import_by_path(
                 'inject_loadlib',
                 os.path.join(_HERE, '..', 'inject', 'inject-loadlib.py'))
-            mod = _ilu.module_from_spec(spec)
-            spec.loader.exec_module(mod)
             ag_dir = mod._ensure_dcc_dir()
             if ag_dir not in sys.path:
                 sys.path.insert(0, ag_dir)
@@ -1930,13 +1933,10 @@ def process_file(path: str, cls_desc: str, includes, excludes,
         li += 1
         stripped = line.strip()
         if stripped.startswith('.method'):
-            # 同 mark-native.py:名字取括号前紧邻一段,防参数里嵌方法引用的贪婪误判
-            m = re.match(r'\.method\s+(.*\S)\s*(\(.*\)\S+)\s*$', stripped)
-            if m:
-                toks = m.group(1).split()
-                cur_method = (toks[-1], m.group(2))
-            else:
-                cur_method = None
+            # 方法头解析走 lib-smali 单一真相（报错十：R8 合成方法名里可能
+            # 带括号，必须用 find('(') 而不是 rfind('(') 或非贪婪正则）
+            h = _LIB_SMALI.parse_method_header(stripped)
+            cur_method = (h['name'], h['proto']) if h else None
             out.append(line)
             continue
         if stripped == '.end method':
@@ -2145,9 +2145,11 @@ def inject_clinit_backfills(path: str, backfills) -> bool:
     if has_clinit:
         # <clinit> 的 .locals/.registers 至少要能容纳 v0
         for j in range(clinit_idx, clinit_end):
-            mm = re.match(r'[ \t]*\.(?P<kind>registers|locals)[ \t]+(?P<n>\d+)[ \t]*$',
-                          lines[j])
+            mm = _REGS_RE.match(lines[j])
             if mm and int(mm.group('n')) < 1:
+                # ⚠️ 这条正则**刻意不**走 lib-smali：lib-smali.REGS_RE 是
+                # 整行锚定的 match 用正则（^...$），这里是 re.sub 的**部分替换**，
+                # 语义不同。写成一样的东西反而会让后来者以为可以互换。
                 lines[j] = re.sub(r'\.(?P<k>registers|locals)[ \t]+\d+',
                                   lambda mo: f'.{mo.group("k")} 1', lines[j], count=1)
                 break

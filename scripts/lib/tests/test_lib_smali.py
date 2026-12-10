@@ -75,6 +75,10 @@ cases = [
     ('.method public final l۟(Landroid/os/Bundle;)V',
      dict(name='l۟', proto='(Landroid/os/Bundle;)V')),
     ('.method public static a$b(I)V', dict(name='a$b', proto='(I)V')),
+    # ⚠️ 报错十的形态：R8 合成方法名里带括号（参数里嵌套方法引用）
+    #    必须用【第一个 '('】切，用 rfind 或非贪婪正则都会切错
+    ('.method public static access$000(Lcom/A;->onCreate(Landroid/os/Bundle;)V)V',
+     dict(name='access$000', proto='(Lcom/A;->onCreate(Landroid/os/Bundle;)V)V')),
 ]
 for line, want in cases:
     h = M.parse_method_header(line)
