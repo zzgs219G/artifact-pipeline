@@ -134,5 +134,44 @@ for ln in only_others:
         break
 check('没有自己的时候返回空（交给后续 so_dir 路）', got is None, str(got))
 
+print('\n═══ 8. 第二道防线 sig_guard2 的 g2_locate_maps（独立实现，同款规则）═══')
+# sig_guard2 是「零共享」的独立实现，包名来源是 dladdr 的 so 路径（不是 cmdline）。
+# 反推规则与 sig_check 侧不同：从 so 路径反推，所以单独验一遍。
+
+def g2_pkg_from_so_path(so_path):
+    """复刻 g2_pkg_from_so_path：/data/app/~~x/<pkg>-<b64>/lib/abi/x.so → <pkg>。"""
+    lib = so_path.find('/lib/')
+    if lib <= 0:
+        return None
+    end = lib
+    begin = end
+    while begin > 0 and so_path[begin - 1] != '/':
+        begin -= 1
+    if begin == end:
+        return None
+    seg = so_path[begin:end]
+    # 取【第一个】'-'：base64 段自身可能含 '-'
+    dash = seg.find('-')
+    if dash <= 0:
+        return None
+    return seg[:dash]
+
+
+so_path = f'/data/app/~~nILoVqWzAhBWMKpUNwewoA==/{PKG}-phU5hA9vXvkYBC6fIWa63w==/lib/arm64/libnc.so'
+p2 = g2_pkg_from_so_path(so_path)
+check('从 so 路径反推出包名', p2 == PKG, str(p2))
+
+# 两个 '-' 的真实路径（base64 内部含 '-'）
+so2 = f'/data/app/~~NkkbnLrcrDpD3p5k--ss9A==/{PKG}-gp73njoN0DQBeCRr4vAVXg==/lib/arm64/libnc.so'
+p3 = g2_pkg_from_so_path(so2)
+check('两个 - 的路径也能正确反推', p3 == PKG, str(p3))
+
+check('jar 内路径返回 None', g2_pkg_from_so_path('/x/dexJar.jar!/lib/arm64/libnc.so') is None)
+check('无 /lib/ 返回 None', g2_pkg_from_so_path('/system/lib64/libc.so') is None)
+
+# 反推出的包名用于过滤
+check('g2 过滤拒绝 WebView', is_self(WEBVIEW, p2) == 0)
+check('g2 过滤放行自己', is_self(SELF, p2) == 1)
+
 print(f'\n{"─" * 50}\n通过 {_pass}，失败 {_fail}')
 sys.exit(0 if _fail == 0 else 1)
