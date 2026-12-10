@@ -3533,6 +3533,7 @@ if [[ $WANT_SIGCHECK -eq 1 || $WANT_TRANSPILE -eq 1 || $WANT_ENVCHECK -eq 1 \
     echo ""
     echo "🔗 NC_HIDE_LOAD=1：给业务 so 挂 DT_NEEDED libnc.so（叠加层，不替代插桩）"
     _hide_total=0
+    _hide_skip=0
     _hide_fail=0
     for _abi_dir in "$WORK/decompiled"/lib/*/; do
       [[ -d "$_abi_dir" ]] || continue
@@ -3560,11 +3561,14 @@ if [[ $WANT_SIGCHECK -eq 1 || $WANT_TRANSPILE -eq 1 || $WANT_ENVCHECK -eq 1 \
       # ⚠️ grep -c 无匹配时退出码 1 → 在 $(...) 里会被 set -e 杀掉整个脚本
       # （CI 实测踩过：rc=1 行号指向这行）。必须 || true 兜住。
       _n_ok=$(echo "$_out" | grep -c '✅' || true)
+      _n_skip=$(echo "$_out" | grep -c '⏭️' || true)
       _n_bad=$(echo "$_out" | grep -c '❌' || true)
       _hide_total=$(( _hide_total + _n_ok ))
+      _hide_skip=$(( _hide_skip + _n_skip ))
       _hide_fail=$(( _hide_fail + _n_bad ))
     done
-    echo "  → 成功挂载 $_hide_total 个，跳过/失败 $_hide_fail 个"
+    echo "  → 成功挂载 $_hide_total 个，安全跳过 $_hide_skip 个，失败 $_hide_fail 个"
+    [[ $_hide_skip -gt 0 ]] && echo "     （跳过=该 so 注入必然崩溃，主动拒绝；这是预期行为）"
     # 纪律③的反面：一个都没挂上 = 开关失效，必须红（静默失效最危险）
     if [[ $_hide_total -eq 0 ]]; then
       log_err "NC_HIDE_LOAD=1 但没有任何 so 挂上 DT_NEEDED —— 开关失效"
