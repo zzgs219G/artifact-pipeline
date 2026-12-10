@@ -70,7 +70,7 @@ ONCREATE_APP = '''.class public Lcom/t/App;
 '''
 
 print('═══ 1. Activity.onCreate：每个 return 前都插 ═══')
-out, st = M._inject_into_method(ONCREATE_ACT, M._ONCREATE_ACT_RE, M.DESC)
+out, st = M._inject_into_method(ONCREATE_ACT, 'onCreate', M._ONCREATE_ACT_PROTO, M.DESC)
 check('状态为 appended x2（两条返回路径）', st == 'appended x2', st)
 check('插入 2 处', out.count(f'{M.DESC}->load({M.SIG})V') == 2,
       str(out.count(f'{M.DESC}->load({M.SIG})V')))
@@ -80,7 +80,7 @@ pairs = re.findall(r'invoke-static \{p0\}, ' + re.escape(M.DESC)
 check('两处都紧挨 return-void', len(pairs) == 2, str(len(pairs)))
 
 print('\n═══ 2. Application.onCreate()V（无参） ═══')
-out2, st2 = M._inject_into_method(ONCREATE_APP, M._ONCREATE_APP_RE, M.DESC)
+out2, st2 = M._inject_into_method(ONCREATE_APP, 'onCreate', M._ONCREATE_APP_PROTO, M.DESC)
 check('状态为 appended x1', st2 == 'appended x1', st2)
 check('插入 1 处', out2.count(f'{M.DESC}->load({M.SIG})V') == 1)
 
@@ -91,7 +91,7 @@ check('签名是 (Landroid/content/Context;)V',
       f'load({M.SIG})V' in out)
 
 print('\n═══ 4. 幂等 ═══')
-out3, st3 = M._inject_into_method(out, M._ONCREATE_ACT_RE, M.DESC)
+out3, st3 = M._inject_into_method(out, 'onCreate', M._ONCREATE_ACT_PROTO, M.DESC)
 check('再插一次 → already', st3 == 'already', st3)
 check('内容不变', out3 == out)
 
@@ -103,11 +103,11 @@ NO_RET = '''.class public Lcom/t/X;
     .locals 0
 .end method
 '''
-_, st4 = M._inject_into_method(NO_RET, re.compile(r'^\.method\s[^\n]*\bfoo\(\)V', re.M), M.DESC)
+_, st4 = M._inject_into_method(NO_RET, 'foo', '()V', M.DESC)
 check('没有 return-void → no-return（不硬插）', st4 == 'no-return', st4)
 
 print('\n═══ 6. 边界：方法不存在 ═══')
-_, st5 = M._inject_into_method(ONCREATE_ACT, M._ONCREATE_APP_RE, M.DESC)
+_, st5 = M._inject_into_method(ONCREATE_ACT, 'onCreate', M._ONCREATE_APP_PROTO, M.DESC)
 check('找不到方法 → no-method', st5 == 'no-method', st5)
 
 print('\n═══ 7. 类名中性（不能带 nc）═══')
