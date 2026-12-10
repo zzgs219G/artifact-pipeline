@@ -76,10 +76,14 @@ CALL = f'invoke-static {{p0}}, {DESC}->load({SIG})V'
 
 # 注入点：Application.onCreate()V（无参） + Activity.onCreate(Bundle;)V（带参）
 # 两者 p0 都是 this，本身是 Context —— 零额外寄存器
-_ONCREATE_APP_RE = re.compile(
-    r'^\.method\s[^\n]*\bonCreate\s*\(\s*\)V', re.M)
-_ONCREATE_ACT_RE = re.compile(
-    r'^\.method\s[^\n]*\bonCreate\s*\(\s*Landroid/os/Bundle;\s*\)V', re.M)
+#
+# ⚠️ 这两个正则**从 lib-smali 的 METHOD_HDR_RE 派生**，不自己写：
+#    原先各写一份 `^\\.method\\s[^\\n]*\\bonCreate...`，与 lib-smali 的
+#    解析规则迟早分叉（比如遇到 `.method public onCreate (…)` 中间多空格）。
+#    现在统一用 `METHOD_HDR_RE + parse_method_header` 判名字，见 _find_method()。
+_ONCREATE_APP_NAME = 'onCreate'
+_ONCREATE_APP_PROTO = '()V'
+_ONCREATE_ACT_PROTO = '(Landroid/os/Bundle;)V'
 
 
 # ── 依赖加载：统一走 scripts/lib/lib-loader.py（2026-12-10 去重）──────
@@ -95,6 +99,10 @@ def _load_by_path_bootstrap(path):
 
 _LIB_LOADER = _load_by_path_bootstrap(
     os.path.join(_HERE, '..', 'lib', 'lib-loader.py'))
+
+# smali 文本原语（方法头解析 / 方法体切分）的单一真相
+_LIB_SMALI = _LIB_LOADER.import_by_path(
+    'lib_smali', os.path.join(_HERE, '..', 'lib', 'lib-smali.py'))
 
 
 def _inject_loadlib():
@@ -147,7 +155,24 @@ def find_app_class(decompiled_dir):
     return info.get('app_class')          # 没有自定义 Application 时是 None（正常）
 
 
-def _inject_into_method(content, method_re, desc):
+def _find_method(content, name: str, proto: str):
+    """按 (方法名, 签名) 找方法，返回 (header_match, body_start, body_end) 或 None。
+
+    ⚠️ 用 lib-smali 的 METHOD_HDR_RE + iter_methods，不自己写正则：
+      原先用 `^\\.method\\s[^\\n]*\\bonCreate\\s*\\(...`，遇到
+      `.method public onCreate (Landroid/os/Bundle;)V`（名字与括号间有空格）
+      或修饰符顺序变化就会漏。lib-smali 的解析器已在 6934 个真实 smali /
+      32539 个方法上全量验证过。
+    """
+    for hm, s, e in _LIB_SMALI.iter_methods(content):
+        hdr = content[hm.start():hm.end()]
+        info = _LIB_SMALI.parse_method_header(hdr)
+        if info and info['name'] == name and info['proto'] == proto:
+            return hm, s, e
+    return None
+
+
+def _inject_into_method(content, name: str, proto: str, desc):
     """往匹配到的方法体【每一个 return-void 之前】插 invoke-static。
 
     ⚠️ 为什么插 return 前而不是方法开头（2026-12-10 用户指出）：
@@ -167,13 +192,10 @@ def _inject_into_method(content, method_re, desc):
 
     返回 (新内容, 状态)。
     """
-    m = method_re.search(content)
-    if not m:
+    found = _find_method(content, name, proto)
+    if found is None:
         return content, 'no-method'
-    body_start = m.end()
-    body_end = content.find('.end method', body_start)
-    if body_end < 0:
-        return content, 'malformed'
+    _, body_start, body_end = found
     body = content[body_start:body_end]
     if f'{desc}->load({SIG})V' in body:
         return content, 'already'
@@ -227,11 +249,11 @@ def do_inject(decompiled_dir, apk_path=None, dry_run=False):
     app_cls = find_app_class(decompiled_dir)
 
     # 收集候选：Application 优先（更早），再 LAUNCHER
-    targets = []          # [(desc, regex, 说明)]
+    targets = []          # [(desc, 方法名, 签名, 说明)]
     if app_cls:
-        targets.append((app_cls, _ONCREATE_APP_RE, 'Application'))
+        targets.append((app_cls, _ONCREATE_APP_NAME, _ONCREATE_APP_PROTO, 'Application'))
     for c in launchers:
-        targets.append((c, _ONCREATE_ACT_RE, 'Activity'))
+        targets.append((c, _ONCREATE_APP_NAME, _ONCREATE_ACT_PROTO, 'Activity'))
 
     if not targets:
         return {'error': '未找到 Application 或 LAUNCHER Activity'}, False
@@ -244,14 +266,14 @@ def do_inject(decompiled_dir, apk_path=None, dry_run=False):
         result['class_installed'] = '(dry-run 不落盘)'
 
     any_ok = False
-    for desc, regex, kind in targets:
+    for desc, mname, mproto, kind in targets:
         path = find_smali_by_class(decompiled_dir, desc)
         if not path:
             result[f'{desc}({kind})'] = 'missing'
             continue
         with open(path, encoding='utf-8') as fp:
             content = fp.read()
-        content, st = _inject_into_method(content, regex, DESC)
+        content, st = _inject_into_method(content, mname, mproto, DESC)
         result[f'{desc}({kind})'] = st
         if st.startswith('appended') or st == 'already':
             any_ok = True

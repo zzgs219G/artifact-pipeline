@@ -216,6 +216,14 @@ jobs:
         if: steps.scope.outputs.code == 'true'
         run: python3 scripts/inject/tests/test_inject_reflect_load.py
 
+      # lib-smali 是 smali 文本操作的**底层原语**（方法头解析 / 方法体切分 /
+      # 寄存器行定位）。被 5+ 个模块依赖 —— 原语错了上层全错，且表现各不相同
+      # （有的编不过、有的编过但语义错）。32 断言钉住整行锚定、方法名边界
+      # （<init>/<clinit>/R8 混淆名）、find_regs_line 的白名单扫描等。
+      - name: lib-smali 原语（32 断言，纯 stdlib）
+        if: steps.scope.outputs.code == 'true'
+        run: python3 scripts/lib/tests/test_lib_smali.py
+
       # mark-native 同为冻结模块，历史 11 次事故（报错十/十三/三十九），
       # 此前只有 test-javacheck 的 [5b] 间接覆盖"native 壳跳过注入"一个点。
       - name: mark-native 壳替换（42 断言，纯 stdlib）
