@@ -49,11 +49,15 @@ def check(desc, cond, detail=''):
 # ══════════════════════════════════════════════════════════════════
 # 构造最小可解析的 ELF（不依赖任何真实 so，测试才能离线跑）
 # ══════════════════════════════════════════════════════════════════
-def build_elf(is64: bool, needed=('libc.so',), soname='libtest.so'):
+def build_elf(is64: bool, needed=('libc.so',), soname='libtest.so', bss_size=0):
     """返回一个最小 ELF 字节串：有 .dynstr/.dynamic/一个 PT_LOAD。
 
     关键点：.dynamic 结尾必须留 1 个 DT_NULL 之后还有空间给 script 追加，
     这里刻意留 3 个 DT_NULL（模拟真实 so 的空槽）。
+
+    bss_size > 0 时给最后一个 PT_LOAD 制造 BSS（p_memsz > p_filesz）。
+    ⚠️ 这是 2026-12-10 真机 SIGSEGV 的关键场景：追加到文件尾的数据
+       会映射进 BSS 的虚拟地址区间，破坏未初始化变量。
     """
     esz = 16 if is64 else 8
     # .dynstr: "\0libc.so\0libtest.so\0" 之类
@@ -107,13 +111,13 @@ def build_elf(is64: bool, needed=('libc.so',), soname='libtest.so'):
     if is64:
         struct.pack_into('<II', buf, o, 1, 4)            # PT_LOAD, PF_R
         struct.pack_into('<QQ', buf, o + 8, 0, 0)        # offset, vaddr
-        struct.pack_into('<QQ', buf, o + 0x20, total, total)
+        struct.pack_into('<QQ', buf, o + 0x20, total, total + bss_size)
     else:
         struct.pack_into('<I', buf, o, 1)
         struct.pack_into('<I', buf, o + 4, 0)            # offset
         struct.pack_into('<I', buf, o + 8, 0)            # vaddr
         struct.pack_into('<I', buf, o + 0x10, total)
-        struct.pack_into('<I', buf, o + 0x14, total)
+        struct.pack_into('<I', buf, o + 0x14, total + bss_size)
         struct.pack_into('<I', buf, o + 0x18, 4)         # flags
 
     # PT_DYNAMIC（紧跟 PT_LOAD）
@@ -234,6 +238,45 @@ with tempfile.TemporaryDirectory() as td:
             check(f'{os.path.basename(path)} → FileNotFoundError', True)
         except OSError as exc:
             check(f'{os.path.basename(path) or "目录"} → OSError', True, type(exc).__name__)
+
+print('\n═══ 6b. BSS 不能被追加数据压住（2026-12-10 真机 SIGSEGV）═══')
+# 场景：so 的最后一个 PT_LOAD 有 BSS（p_memsz > p_filesz）。
+# 若把 DT_NEEDED 数据直接追加到文件尾，它的【虚拟地址】会落进 BSS 区间，
+# 破坏未初始化变量 —— 真机表现是某第三方 so 把字符串当指针解引用，SIGSEGV。
+_BSS = 0x400
+raw_bss = build_elf(True, needed=('libc.so',), bss_size=_BSS)
+
+
+def _last_load(data):
+    e = M.Elf(data)
+    ls = e.loads()
+    return max(ls, key=lambda x: x['off'] + x['fsz'])
+
+
+_lb = _last_load(raw_bss)
+check('构造出来的 so 确实有 BSS', _lb['msz'] - _lb['fsz'] == _BSS,
+      f"msz={_lb['msz']:x} fsz={_lb['fsz']:x}")
+_orig_bss_va = (_lb['va'] + _lb['fsz'], _lb['va'] + _lb['msz'])
+
+out_bss, how_bss = M.inject(raw_bss, 'libnc.so')
+check('注入成功', 'libnc.so' in M.Elf(out_bss).needed())
+_la = _last_load(out_bss)
+check('BSS 大小不变', _la['msz'] - _la['fsz'] == _BSS,
+      f"改后 BSS = {_la['msz']-_la['fsz']}")
+
+# 关键判据：新数据的【虚拟地址】必须 >= 原 BSS 末尾。
+#
+# 怎么定位"新数据在哪"：产物里最后一个 PT_LOAD 的 fsz 增长量里，
+# 增长起点就是新数据的文件偏移。更稳的判据是**直接看 BSS 区域被写成了什么**：
+#   · 正确实现：原 BSS 对应的文件区间应全是 0（BSS 的磁盘镜像）
+#   · 错误实现：那里会是 "libnc.so\0" 之类的新数据
+# 这个判据与实现细节无关，且能直接反映"so 运行时读到的 BSS 是不是垃圾"。
+_bss_disk_start = _lb['off'] + _lb['fsz']
+_bss_disk_end = _lb['off'] + _lb['msz']
+_pad = out_bss[_bss_disk_start:_bss_disk_end] if len(out_bss) >= _bss_disk_end else b''
+check('原 BSS 对应的文件区间是全零（未被新数据覆盖）',
+      len(_pad) == _BSS and _pad == bytes(_BSS),
+      f'长度 {len(_pad)}/{_BSS}，前 16 字节 {_pad[:16]!r}')
 
 print('\n═══ 7. 拒绝大端 ═══')
 try:
