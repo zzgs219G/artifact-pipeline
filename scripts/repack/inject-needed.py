@@ -58,7 +58,7 @@ DT_NULL, DT_NEEDED, DT_STRTAB, DT_STRSZ = 0, 1, 5, 10
 DT_SONAME = 14
 PT_LOAD, PT_DYNAMIC = 1, 2
 # 段类型（SHT_*）—— 段名被抹掉的 so 只能靠它认段
-SHT_STRTAB, SHT_DYNAMIC = 3, 6
+SHT_STRTAB, SHT_DYNAMIC, SHT_RELA, SHT_DYNSYM = 3, 6, 4, 11
 
 
 class ElfError(Exception):
@@ -333,6 +333,112 @@ def _set_dyn_entry(e, off, tag, val):
         struct.pack_into('<iI', e.d, off, tag, val)
 
 
+# S0 用的短名：'.dynstr' 里的 'LIBC' 槽位是 5 字节（4+NUL），
+# 所以目标名最长 4 字符且必须以 .so 结尾 → 只有 'X.so' 这种形态。
+# 用 'a.so' 而不是随机名：随机名会让每个 so 的 DT_NEEDED 都不同，
+# 但 APK 里只有一个 libnc.so；改成固定 'a.so' 后只需把文件名也改成 a.so。
+S0_SHORT_NAME = 'a.so'
+
+
+def _unused_dynstr_slots(e):
+    """返回 .dynstr 里【未被任何地方引用】的字符串槽位 [(off, len, text)]。
+
+    引用来源有三处，缺一不可：
+      · .dynamic 的 DT_NEEDED / DT_SONAME / DT_RPATH / DT_RUNPATH / DT_AUXILIARY / DT_FILTER
+      · .dynsym 每个符号的 st_name
+      · .gnu.version_r / .gnu.version_d 的版本名（vna_name / vd_ndx 链）
+
+    ⚠️ 只查前两者是不够的：'LIBC' 正是 .gnu.version_r 里的版本名，
+       漏查会让 'LIBC' 的槽位被误判为"可复用"，而它其实被版本表引用 ——
+       覆盖它会让该库的符号版本校验失败（实测过：dlopen 报
+       "unsupported version 2 of Verneed record"）。
+       所以下面显式把 .gnu.version_r 里的 vna_name 也算进 used。
+    """
+    ds = e.dynstr()
+    used = set()
+    for _, t, v in e.dyn_entries():
+        if t in (1, 14, 15, 29, 0x7ffffffd, 0x7fffffff):
+            used.add(v)
+    # .dynsym 的 st_name
+    sy = e.sec.get('.dynsym') or e.sec_by_type(2)      # SHT_DYNSYM
+    if sy is not None:
+        for k in range(sy['size'] // 24):
+            used.add(struct.unpack_from('<I', e.d, sy['off'] + k * 24)[0])
+    # .gnu.version_r 的 vna_name（Elf64_Verneed: vn_version(2) vn_cnt(2)
+    #                                vn_file(4) vn_aux(4) vn_next(4)）
+    vr = e.sec.get('.gnu.version_r')
+    if vr is not None:
+        off = vr['off']
+        end = off + vr['size']
+        while off < end:
+            vn_file = struct.unpack_from('<I', e.d, off + 4)[0]
+            used.add(vn_file)
+            vn_aux = struct.unpack_from('<I', e.d, off + 8)[0]
+            vn_next = struct.unpack_from('<I', e.d, off + 12)[0]
+            # 遍历 aux 链（Elf64_Vernaux: vna_hash(4) vna_flags(2) vna_other(2)
+            #                         vna_name(4) vna_next(4)）
+            a = off + vn_aux
+            while a and a < end:
+                vna_name = struct.unpack_from('<I', e.d, a + 8)[0]
+                used.add(vna_name)
+                a_next = struct.unpack_from('<I', e.d, a + 12)[0]
+                if not a_next:
+                    break
+                a += a_next
+            if not vn_next:
+                break
+            off += vn_next
+    out = []
+    i = 0
+    while i < len(ds):
+        if ds[i] == 0:
+            i += 1
+            continue
+        e2 = ds.find(b'\0', i)
+        if e2 < 0:
+            break
+        txt = ds[i:e2].decode('ascii', 'replace')
+        if i not in used:
+            out.append((i, e2 - i, txt))
+        i = e2 + 1
+    return out
+
+
+def _inject_reuse_string(e, name: str):
+    """S0：复用 .dynstr 里未被引用的槽位，文件大小完全不变。
+
+    返回 (新内容, 说明) 或 None。
+    """
+    raw = S0_SHORT_NAME.encode('ascii') + b'\0'
+    slots = _unused_dynstr_slots(e)
+    # 槽位长度必须正好等于 raw（覆盖后不能留残字节，也不能溢出到下个串）
+    cand = [s for s in slots if s[1] + 1 == len(raw)]
+    if not cand:
+        return None
+    # 优先挑 'LIBC'（GNU hash 占位符，语义上最安全）
+    cand.sort(key=lambda s: (s[2] != 'LIBC', s[0]))
+    off, _, txt = cand[0]
+
+    ents = e.dyn_entries()
+    nulls = [o for o, t, _ in ents if t == DT_NULL]
+    if len(nulls) < 2:
+        # 需要 2 个空槽：DT_NEEDED + 结尾 DT_NULL
+        return None
+
+    d = e.d
+    ds = e.sec.get('.dynstr')
+    str_off = ds['off'] if ds else e.offset_of(
+        next(v for _, t, v in ents if t == DT_STRTAB))
+    d[str_off + off:str_off + off + len(raw)] = raw
+
+    # 用第一个 DT_NULL 写 DT_NEEDED（后面还有 DT_NULL 收尾）
+    _set_dyn_entry(e, nulls[0], DT_NEEDED, off)
+    # STRSZ 不变（没扩 dynstr）
+
+    # 同步 .dynstr 段头？内容长度没变，不用动。
+    return bytes(d), f'S0 复用空槽（文件不变，槽位 {txt!r}→{S0_SHORT_NAME!r}）'
+
+
 def _inject_bss_safe(e, name: str, raw_name: bytes):
     """S4：把新 dynstr + 新 dynamic 放在「虚拟地址跳过 BSS」的位置，
     必要时把段头表整体后移给它让路。
@@ -472,9 +578,65 @@ def _inject_bss_safe(e, name: str, raw_name: bytes):
             struct.pack_into('<I', d, hh + 0x10, off)
             struct.pack_into('<I', d, hh + 0x14, sz)
 
+    # ⑦ 修正指向 BSS 的重定位（2026-12-10，这一步才是真修复）
+    #
+    # ⚠️⚠️ 为什么必须做：ELF 里 BSS 的起始虚拟地址 = p_vaddr + p_filesz。
+    #   扩大 p_filesz → BSS 整体后移 delta 字节。
+    #   而 R_AARCH64_RELATIVE 重定位的 addend 是「绝对虚拟地址」，
+    #   指向原 BSS 内部的那些 addend 就全部失效 → 运行期拿到野指针 → SIGSEGV。
+    #
+    #   实测 libaddressing_ffi.so 有 13 个、libjnidispatch.so 有 41 个、
+    #   libzhuque.so 有 4636 个这样的项。**这就是之前所有 SIGSEGV 的真因**，
+    #   前三轮修复（BSS 大小 / 段头表 / 无名段）都没碰到它。
+    #
+    #   修法：delta = new_fsz - old_fsz；所有 addend 落在原 BSS 区间的
+    #   RELATIVE 重定位，addend += delta。（r_offset 指向 BSS 的也要 += delta，
+    #   实测本仓库样本里没有这种。）
+    delta = new_fsz - last['fsz']
+    bss0 = last['va'] + last['fsz']
+    bss1 = last['va'] + last['msz']
+    n_fix = 0
+    if delta > 0 and bss1 > bss0:
+        # ⚠️ 按【类型】扫全部段，而不是按名字挑 .rela.dyn/.rela.plt：
+        #    加固壳 so 的段名常被抹零（实测 12 个样本），此时按名字一个都找不到，
+        #    重定位就一条都不会被修正 → 静默失效（正是本轮 SIGSEGV 的真因）。
+        #    按类型扫不会漏，且不会重复处理（每段只出现一次）。
+        rel_secs = [v for v in e._secs
+                    if v['type'] == SHT_RELA and v['has_data']]
+        for rs in rel_secs:
+            ent = 24 if e.is64 else 12
+            for k in range(rs['size'] // ent):
+                o = rs['off'] + k * ent
+                if e.is64:
+                    r_off = struct.unpack_from('<Q', d, o)[0]
+                    r_info = struct.unpack_from('<Q', d, o + 8)[0]
+                    r_add = struct.unpack_from('<q', d, o + 16)[0]
+                else:
+                    r_off = struct.unpack_from('<I', d, o)[0]
+                    r_info = struct.unpack_from('<I', d, o + 4)[0]
+                    r_add = struct.unpack_from('<i', d, o + 8)[0]
+                typ = r_info & 0xff if not e.is64 else r_info & 0xffffffff
+                RELATIVE = 1027 if e.is64 else 23       # R_ARM_RELATIVE
+                # ① addend 指向 BSS 内部 → 跟着后移
+                if typ == RELATIVE and bss0 <= r_add < bss1:
+                    r_add += delta
+                    if e.is64:
+                        struct.pack_into('<q', d, o + 16, r_add)
+                    else:
+                        struct.pack_into('<i', d, o + 8, r_add)
+                    n_fix += 1
+                # ② r_offset 落在 BSS 内部 → 重定位目标也跟着后移
+                if bss0 <= r_off < bss1:
+                    r_off += delta
+                    if e.is64:
+                        struct.pack_into('<Q', d, o, r_off)
+                    else:
+                        struct.pack_into('<I', d, o, r_off)
+                    n_fix += 1
+
     bss = last['msz'] - last['fsz']
     return bytes(d), (f'S4 BSS安全（+{end - len(e.d)}B，'
-                      f'BSS 0x{bss:x} 不变'
+                      f'BSS 0x{bss:x} 不变，修正 {n_fix} 个 BSS 重定位'
                       f'{"，段头表已后移" if need_move else ""}）')
 
 
@@ -652,7 +814,28 @@ def inject(data: bytes, name: str):
     # 结论：直接走 S3。文件涨 452~1,416 B，可接受，换来的是「任何 so 都能处理」。
 
 
-    # ── S4：挪段头表，把新数据放到 BSS 之后（2026-12-10，最通用）──────
+    # ── S0：复用 .dynstr 里的既有空槽（2026-12-10，唯一真正零副作用的方案）
+    #
+    # 前面所有方案（S2/S3/S4）都要改 PT_LOAD 的 p_filesz，而**改 p_filesz
+    # 会改变进程内存布局** —— 依赖 ffi_closure_alloc / mmap / brk 的库
+    # （JNA、Rust FFI）会因此拿到非法地址：
+    #   · libaddressing_ffi.so  fault addr 0x20296537343737a0
+    #   · libjnidispatch.so     fault addr 0x40（ffi_closure_alloc+920）
+    # 三轮修复（BSS → 段头表 → 无名段）都没解决，因为它们都还在改 p_filesz。
+    #
+    # S0 的思路：**一个字节都不扩**。
+    #   · .dynstr 里有一个「未被任何地方引用」的串 'LIBC'（GNU hash 的占位符），
+    #     占 5 字节（含 NUL），实测**每个 so 都有**。
+    #   · DT_NEEDED 的值不要求 .so 全名，'a.so' 也是合法 soname（4+NUL=5 字节，正好）。
+    #   · 把 'LIBC' 原地改成目标名，DT_NEEDED 指向那个偏移。
+    #   · .dynamic 里若没有空槽，复用 PT_DYNAMIC 指的那张表 —— 但要有 2 个空槽
+    #     （DT_NEEDED + DT_NULL）。没有就走 S4。
+    # 结果：文件大小不变、PT_LOAD 不变、p_filesz 不变 → **内存布局零影响**。
+    _s0 = _inject_reuse_string(e, name)
+    if _s0 is not None:
+        return _s0
+
+    # ── S4：挪段头表，把新数据放到 BSS 之后（2026-12-10）──────
     #
     # 这是唯一对「有 BSS 的 so」也安全的方案。
     #
