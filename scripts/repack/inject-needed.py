@@ -386,8 +386,32 @@ def inject(data: bytes, name: str):
     new_str = old_str + raw_name
     add_off = len(old_str)
 
-    new_str_off = (len(d) + 7) & ~7
-    d.extend(b'\0' * (new_str_off - len(d)))
+    # ⚠️⚠️ 新数据必须放在【BSS 之后】（2026-12-10 真机 SIGSEGV 的根因）
+    #
+    # 原实现直接追加到文件尾。对「最后一段没有 BSS」的 so 没问题，但对
+    # **有 BSS 的 so** 是灾难：
+    #
+    #   原始最后段: off=0x3e3ca0 fsz=0x2ce8 msz=0x3670
+    #               虚拟 [0x3efca0, 0x3f3310)，其中 BSS = [0x3f2988, 0x3f3310)
+    #   追加 7616 B 后 fsz 变成 0x5300，新数据的虚拟地址落在
+    #               [0x3f2988, 0x3f4fa0) —— **正好压住原来的 BSS**
+    #   → so 读 BSS 变量拿到的是我追加的 .dynstr 垃圾
+    #   → 真机表现: libaddressing_ffi.so 里 x7=0x20726f7272652073
+    #     （小端解出 "s error "）被当成指针解引用 → SIGSEGV
+    #
+    # 正确做法：文件里跳过 BSS 那么多字节（填 0），把新数据放到
+    #   「虚拟地址 = 原段末尾 + BSS 大小」之后。文件会变大（填 0 的部分
+    #   实际是 BSS 的磁盘镜像），但地址语义完全正确。
+    #   代价：只对「最后一段有 BSS」的 so 生效，普通 so 仍是最小增长。
+    # 新数据的文件偏移必须让它的【虚拟地址】落在 last 段的 memsz 之后。
+    # bias = va - off，所以要 va >= last.va + last.msz
+    #          → off >= last.off + last.msz
+    # 文件尾可能已经在 last.off+last.fsz 之后（含 .comment/.shstrtab 等
+    # 不参与 PT_LOAD 映射的内容），但那些字节的虚拟地址是「未映射」的，
+    # 所以直接追加到文件尾会让新数据落在 BSS 的虚拟区间里。
+    _base = max(len(d), last['off'] + last['msz'])
+    new_str_off = (_base + 7) & ~7
+    d.extend(b'\0' * (new_str_off - len(d)))     # 含 BSS 填充
     d.extend(new_str)
     new_str_va = new_str_off + bias
 
@@ -403,6 +427,7 @@ def inject(data: bytes, name: str):
     fixed.append((DT_NEEDED, add_off))
     fixed.append((DT_NULL, 0))
 
+    # 同上：继续往后排，不与 BSS 重叠（此时已在 BSS 之后，无需再跳）
     new_dy_off = (len(d) + 15) & ~15
     d.extend(b'\0' * (new_dy_off - len(d)))
     for t, v in fixed:
@@ -427,7 +452,21 @@ def inject(data: bytes, name: str):
 
     end = len(d)
     new_fsz = end - last['off']
-    new_msz = max(last['msz'], new_fsz)
+    # memsz 同步增长（详见下方注释）
+    #
+    # 原实现 `max(msz, fsz)` 在「有 BSS 的段」上会把 BSS 吃掉：
+    #   追加前: filesz=0x2ce8  memsz=0x3670  → BSS 有 0x988 字节
+    #   追加后: filesz=0x5300  memsz=0x5300  → max() 取了 fsz，BSS 归零
+    #   后果: 那段内存被当作「文件数据」映射，内容是我们追加的 dynstr 垃圾，
+    #         而 so 里读写的是未初始化变量 → 拿到垃圾值
+    #   真机表现: libaddressing_ffi.so 里 x7=0x20726f7272652073
+    #             （小端解出 "s error "）被当成指针解引用 → SIGSEGV
+    #
+    # 正确算法: memsz 是在「原 memsz」基础上增加「文件变长的部分」——
+    #   新增文件长度 = new_fsz - 原 filesz
+    #   新 memsz    = 原 memsz + 新增文件长度
+    # 这样 BSS（memsz - filesz）保持不变。
+    new_msz = last['msz'] + (new_fsz - last['fsz'])
     if e.is64:
         struct.pack_into('<Q', d, last['hdr'] + 0x20, new_fsz)
         struct.pack_into('<Q', d, last['hdr'] + 0x28, new_msz)
