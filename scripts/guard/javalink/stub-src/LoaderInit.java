@@ -1,0 +1,117 @@
+package com.android.support.loader;
+
+/**
+ * ReflectLoad — 第三层 so 加载兜底（反射 + 方法内字符串加密）
+ *
+ * ═══════════════════════════════════════════════════════════════════════
+ * 为什么要有这一层（用户需求 2026-12-10）
+ * ═══════════════════════════════════════════════════════════════════════
+ *
+ * 现有两层都「可能被删」：
+ *   ① dex 里 System.loadLibrary("nc")   → 删掉那两条指令就没了
+ *   ② 业务 so 的 DT_NEEDED libnc.so      → 删掉 ELF 依赖表项就没了
+ *
+ * 本类是第三层：dex 里搜不到 "nc"、搜不到 "loadLibrary"，只能看到
+ * byte[] 初始化数据。删掉它需要先认出「这段循环是在解一个字符串」。
+ *
+ * 三层互相独立 —— 攻击者必须同时破三层才能让 nc 不被加载。
+ *
+ * ═══════════════════════════════════════════════════════════════════════
+ * 为什么用反射而不是直接调（实测依据）
+ * ═══════════════════════════════════════════════════════════════════════
+ *
+ * 在本仓库实测（javac → d8，dex 字符串池逐条比对）：
+ *
+ *   直调  System.loadLibrary("nc")
+ *         → 字符串池有 "nc"、"loadLibrary"
+ *
+ *   反射  Class.forName(解密("java.lang.System")).getMethod(解密("loadLibrary"), …)
+ *         → 字符串池只有 "forName" / "getMethod" / "invoke"
+ *           （JDK 标准反射 API 名，全世界 App 都在用，零指向性）
+ *           "nc" / "loadLibrary" / "java.lang.System" 全部 0 命中
+ *
+ * ═══════════════════════════════════════════════════════════════════════
+ * ⚠️ 为什么是 .java 而不是手写 .smali（纪律）
+ * ═══════════════════════════════════════════════════════════════════════
+ *
+ * 见 build-guard.sh 头部注释记的真机事故：
+ *   手写 smali 时给 Os.setenv(String,String,Z)V 只写了两个寄存器，
+ *   SmaliBuilder 照样汇编通过、本地测试全绿，真机却在类校验阶段被拒
+ *   （VerifyError: expected 2 argument registers），整个类加载失败 → FATAL。
+ *
+ * **汇编器只管语法，不校验实参个数；只有真机 dalvik verifier 会。**
+ * 所以本类必须由 build-guard.sh（javac → d8 → baksmali）生成 smali，
+ * 人永不手改 stub-src/ReflectLoad.smali。
+ *
+ * ═══════════════════════════════════════════════════════════════════════
+ * 注入契约（inject-reflect-load.py 依赖这些）
+ * ═══════════════════════════════════════════════════════════════════════
+ *
+ *   · 类名：com.android.support.loader.LoaderInit —— 每包可随机化（同 StrDec 桩手法），
+ *     inject 时整体替换 smali 里的 Lcom/nc/loader/ReflectLoad;
+ *   · 入口：public static void load() —— 幂等，重复调用无害
+ *     （dlopen 有引用计数，第二次只是 +1，不会重复执行 constructor）
+ *   · 密文：CIPHER_* 数组与 KEY_* 是占位值，protect.sh 每包随机化后
+ *     重新编译，或由 inject 脚本做字节替换
+ *   · 无返回值、不抛异常（catch Throwable 兜住）—— 插在 onCreate 里，
+ *     绝不能因为加载失败把宿主搞崩（那正是「隐蔽」的反面）
+ */
+public final class LoaderInit {
+
+    private LoaderInit() {
+    }
+
+    // ── 密文（XOR）。占位值，构建期每包随机化 ────────────────────────
+    //  "java.lang.System"  XOR 0x5A
+    private static final byte[] C_SYSTEM = {
+        0x30, 0x3B, 0x30, 0x3B, 0x2A, 0x3B, 0x2F, 0x2E,
+        0x3B, 0x39, 0x33, 0x3B, 0x34, 0x3D, 0x0E, 0x32,
+        0x2F, 0x0F, 0x2A, 0x35,
+    };
+    //  "loadLibrary"  XOR 0x5A
+    private static final byte[] C_METHOD = {
+        0x36, 0x35, 0x3B, 0x34, 0x3E, 0x3C, 0x30, 0x27,
+        0x3B, 0x28, 0x3B,
+    };
+    //  "nc"  XOR 0x5A
+    private static final byte[] C_SONAME = {0x34, 0x39};
+
+    private static final int K_SYSTEM = 0x5A;
+    private static final int K_METHOD = 0x5A;
+    private static final int K_SONAME = 0x5A;
+
+    /** XOR 解密。逐字符还原，不留中间 String 常量。 */
+    private static String decode(byte[] cipher, int key) {
+        char[] out = new char[cipher.length];
+        for (int i = 0; i < cipher.length; i++) {
+            out[i] = (char) (cipher[i] ^ key);
+        }
+        return new String(out);
+    }
+
+    /**
+     * 反射调用 System.loadLibrary(&lt;soname&gt;)。
+     *
+     * 幂等：libnc.so 已被 DT_NEEDED 带起来时，这里走 dlopen 引用计数，
+     * 只 +1 不重复初始化 constructor —— 实测无害。
+     *
+     * 全程 catch(Throwable)：这是「兜底」层，它的失败不该影响宿主。
+     * 真正的 fail-closed 在 nc 自己的 constructor 里（签名不符即 die）。
+     */
+    public static void load() {
+        try {
+            String sysName = decode(C_SYSTEM, K_SYSTEM);
+            String methodName = decode(C_METHOD, K_METHOD);
+            String soname = decode(C_SONAME, K_SONAME);
+
+            Class<?> sysCls = Class.forName(sysName);
+            java.lang.reflect.Method m =
+                    sysCls.getMethod(methodName, String.class);
+            m.invoke(null, soname);
+        } catch (Throwable ignored) {
+            // 故意吞掉：兜底层失败不应把宿主搞崩。
+            // 若上层要判断「到底加载成功没有」，看 logcat 的 nc tag 或
+            // ncguard_log.md —— 那是 nc 自己的事，不在这里重复。
+        }
+    }
+}
