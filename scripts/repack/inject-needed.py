@@ -333,6 +333,287 @@ def _set_dyn_entry(e, off, tag, val):
         struct.pack_into('<iI', e.d, off, tag, val)
 
 
+def _inject_bss_safe(e, name: str, raw_name: bytes):
+    """S4：把新 dynstr + 新 dynamic 放在「虚拟地址跳过 BSS」的位置，
+    必要时把段头表整体后移给它让路。
+
+    返回 (新内容, 说明) 或 None（不适用）。
+
+    为什么这样能通用：
+      · 新数据的文件偏移 = max(段头表之后, last.off + last.msz - bias)
+        保证虚拟地址 >= last.va + last.msz → 不碰 BSS
+      · 若段头表挡住了这个位置，把段头表搬到新数据之后（纯静态数据，
+        dlopen 不读它，搬动无害）
+    """
+    loads = e.loads()
+    if not loads:
+        return None
+    last = max(loads, key=lambda s: s['off'] + s['fsz'])
+    bias = last['va'] - last['off']
+
+    old_str = e.dynstr()
+    new_str = old_str + raw_name
+    add_off = len(old_str)
+    ents = e.dyn_entries()
+    nn = len([1 for _, t, _ in ents if t != DT_NULL])
+    dy_sz = (nn + 2) * e.esz
+
+    sh_off = e.shoff
+    sh_sz = e.shnum * e.shentsize
+    sh_end = sh_off + sh_sz
+
+    d = bytearray(e.d)
+
+    # ① 新数据的最小文件偏移：虚拟地址要跳过 BSS
+    #
+    # ⚠️ 必须取三者最大：
+    #   · last.off + last.msz  → 虚拟地址跳过 BSS（核心约束）
+    #   · len(d)               → 不覆盖已有文件尾内容
+    #   · sh_end               → 不覆盖段头表（若它在中间）
+    # 2026-12-10 踩过：只取 max(len(d), sh_end) 会漏掉 BSS 约束，
+    # 导致新数据起点 0x3f31e0 仍压住 BSS 末尾 0x3f3310（差 0x130 字节）。
+    min_off = max(last['off'] + last['msz'], len(d), sh_end)
+    # 对齐 16
+    str_off = (min_off + 15) & ~15
+    str_end = str_off + len(new_str)
+    dy_off = (str_end + 15) & ~15
+    dy_end = dy_off + dy_sz
+
+    # ② 若新数据会盖住段头表 → 先把段头表搬到 dy_end 之后
+    need_move = not (dy_end <= sh_off or str_off >= sh_end)
+    tail_end = dy_end
+    if need_move:
+        new_sh_off = (dy_end + 15) & ~15
+        sh_bytes = bytes(d[sh_off:sh_end])
+        d.extend(b'\0' * max(0, new_sh_off - len(d)))
+        d[new_sh_off:new_sh_off + sh_sz] = sh_bytes
+        tail_end = new_sh_off + sh_sz
+        struct.pack_into('<Q' if e.is64 else '<I', d,
+                         0x28 if e.is64 else 0x20, new_sh_off)
+
+    # ③ 落盘新数据
+    d.extend(b'\0' * max(0, str_off - len(d)))
+    d[str_off:str_off + len(new_str)] = new_str
+    d.extend(b'\0' * max(0, dy_end - len(d)))     # 预留下整块空间（含 dynamic）
+    str_va = str_off + bias
+    dy_va = dy_off + bias
+
+    fixed = []
+    for _, t, v in ents:
+        if t == DT_NULL:
+            continue
+        if t == DT_STRTAB:
+            v = str_va
+        elif t == DT_STRSZ:
+            v = len(new_str)
+        fixed.append((t, v))
+    fixed.append((DT_NEEDED, add_off))
+    fixed.append((DT_NULL, 0))
+    o = dy_off
+    for t, v in fixed:
+        if e.is64:
+            struct.pack_into('<qQ', d, o, t, v)
+        else:
+            struct.pack_into('<iI', d, o, t, v)
+        o += e.esz
+
+    # ④ PT_DYNAMIC 指向新表
+    dyn_seg = next((s for s in e.segments() if s['type'] == PT_DYNAMIC), None)
+    if dyn_seg is None:
+        return None
+    h = dyn_seg['hdr']
+    if e.is64:
+        struct.pack_into('<Q', d, h + 0x08, dy_off)
+        struct.pack_into('<Q', d, h + 0x10, dy_va)
+        struct.pack_into('<Q', d, h + 0x20, dy_sz)
+        struct.pack_into('<Q', d, h + 0x28, dy_sz)
+    else:
+        struct.pack_into('<I', d, h + 0x04, dy_off)
+        struct.pack_into('<I', d, h + 0x08, dy_va)
+        struct.pack_into('<I', d, h + 0x10, dy_sz)
+        struct.pack_into('<I', d, h + 0x14, dy_sz)
+
+    # ⑤ 扩最后 PT_LOAD 覆盖新数据（filesz/memsz 同步增长，BSS 不变）
+    end = len(d)
+    new_fsz = end - last['off']
+    new_msz = last['msz'] + (new_fsz - last['fsz'])
+    if e.is64:
+        struct.pack_into('<Q', d, last['hdr'] + 0x20, new_fsz)
+        struct.pack_into('<Q', d, last['hdr'] + 0x28, new_msz)
+    else:
+        struct.pack_into('<I', d, last['hdr'] + 0x10, new_fsz)
+        struct.pack_into('<I', d, last['hdr'] + 0x14, new_msz)
+
+    # ⑥ 段头同步（readelf 显示 + linker 一致性校验都要它）
+    #
+    # ⚠️ 必须同步：bionic linker 会校验「PT_DYNAMIC 与 .dynamic 段头是否一致」，
+    #    不一致直接拒绝加载：
+    #      ".dynamic section has invalid offset: 0x6d5ac0,
+    #       expected to match PT_DYNAMIC offset: 0x8593c0"
+    #    （2026-12-10 在 libsupport.so 上实测踩到）
+    #
+    # ⚠️ 段名可能被抹掉（加固壳 so 常见）：此时按【类型】反查。
+    for key, off, va, sz in (('.dynstr', str_off, str_va, len(new_str)),
+                             ('.dynamic', dy_off, dy_va, dy_sz)):
+        sec = e.sec.get(key)
+        if sec is None and key == '.dynamic':
+            sec = e.sec_by_type(SHT_DYNAMIC)
+        elif sec is None and key == '.dynstr':
+            sec = e.sec_by_type(SHT_STRTAB)
+        if sec is None or sec.get('hdr') is None:
+            continue
+        hh = sec['hdr']
+        if e.is64:
+            struct.pack_into('<Q', d, hh + 0x10, va)
+            struct.pack_into('<Q', d, hh + 0x18, off)
+            struct.pack_into('<Q', d, hh + 0x20, sz)
+        else:
+            struct.pack_into('<I', d, hh + 0x0c, va)
+            struct.pack_into('<I', d, hh + 0x10, off)
+            struct.pack_into('<I', d, hh + 0x14, sz)
+
+    bss = last['msz'] - last['fsz']
+    return bytes(d), (f'S4 BSS安全（+{end - len(e.d)}B，'
+                      f'BSS 0x{bss:x} 不变'
+                      f'{"，段头表已后移" if need_move else ""}）')
+
+
+def _find_gap_in_loads(e, need: int):
+    """在某个 PT_LOAD 内部找一个够大的空洞（两段之间未使用的字节）。
+
+    返回 (load_segment, gap_off, gap_len) 或 None。
+
+    为什么找"LOAD 内部"：写进 LOAD 内部等于自动获得映射，不用改任何程序头。
+    空洞 = 相邻两个「有文件内容的 section」之间、且被同一条 PT_LOAD 完整覆盖
+    的区间。
+
+    ⚠️ 必须排除：
+      · NOBITS(.bss) —— 它不占文件，不是"内容"
+      · 段头表/程序头表所在区间 —— 它们不在 LOAD 内（实测大多数 so 如此），
+        但有的 so 会覆盖，所以再确认一次
+    """
+    secs = sorted((s for s in e._secs if s['has_data']),
+                  key=lambda x: x['off'])
+    if len(secs) < 2:
+        return None
+    loads = e.loads()
+    best = None
+    for i in range(len(secs) - 1):
+        a, b = secs[i], secs[i + 1]
+        g0 = a['off'] + a['size']
+        g1 = b['off']
+        if g1 - g0 < need:
+            continue
+        # 空洞必须被同一条 PT_LOAD 完整覆盖
+        owner = None
+        for L in loads:
+            if L['off'] <= g0 and g1 <= L['off'] + L['fsz']:
+                owner = L
+                break
+        if owner is None:
+            continue
+        # 不能碰段头表 / 程序头表
+        if e.shoff and not (g1 <= e.shoff or g0 >= e.shoff + e.shnum * e.shentsize):
+            if g0 < e.shoff + e.shnum * e.shentsize and g1 > e.shoff:
+                continue
+        if e.phoff and e.phnum:
+            if g0 < e.phoff + e.phnum * e.phentsize and g1 > e.phoff:
+                continue
+        cand = (owner, g0, g1 - g0)
+        if best is None or cand[2] > best[2]:
+            best = cand
+    return best
+
+
+def _inject_into_gap(e, name: str, raw_name: bytes, ents, hit):
+    """S2 实现：把新 dynstr + 新 dynamic 都写进 LOAD 内部的空洞。
+
+    只改 PT_DYNAMIC（指向新表）和 .dynstr/.dynamic 两个段头（readelf 显示用）。
+    **不改任何 PT_LOAD，文件不增长。**
+    """
+    owner, g0, glen = hit
+    d = e.d
+    bias = owner['va'] - owner['off']
+
+    old_str = e.dynstr()
+    new_str = old_str + raw_name
+    add_off = len(old_str)
+
+    # 布局： [新 dynstr][对齐到 16][新 dynamic]
+    str_off = g0
+    str_end = str_off + len(new_str)
+    dy_off = (str_end + 15) & ~15
+    dy_sz = (len([1 for _, t, _ in ents if t != DT_NULL]) + 2) * e.esz
+    if dy_off + dy_sz > g0 + glen:
+        return None                       # 放不下（调用方回退 S3）
+    if dy_off + dy_sz > owner['off'] + owner['fsz']:
+        return None
+
+    d[str_off:str_off + len(new_str)] = new_str
+    str_va = str_off + bias
+    dy_va = dy_off + bias
+
+    # 新 dynamic：去掉 DT_NULL，改写 STRTAB/STRSZ，补 DT_NEEDED + DT_NULL
+    fixed = []
+    for _, t, v in ents:
+        if t == DT_NULL:
+            continue
+        if t == DT_STRTAB:
+            v = str_va
+        elif t == DT_STRSZ:
+            v = len(new_str)
+        fixed.append((t, v))
+    fixed.append((DT_NEEDED, add_off))
+    fixed.append((DT_NULL, 0))
+    o = dy_off
+    for t, v in fixed:
+        if e.is64:
+            struct.pack_into('<qQ', d, o, t, v)
+        else:
+            struct.pack_into('<iI', d, o, t, v)
+        o += e.esz
+
+    # 只改 PT_DYNAMIC 指向
+    dyn_seg = next((s for s in e.segments() if s['type'] == PT_DYNAMIC), None)
+    if dyn_seg is None:
+        return None
+    h = dyn_seg['hdr']
+    if e.is64:
+        struct.pack_into('<Q', d, h + 0x08, dy_off)
+        struct.pack_into('<Q', d, h + 0x10, dy_va)
+        struct.pack_into('<Q', d, h + 0x20, dy_sz)
+        struct.pack_into('<Q', d, h + 0x28, dy_sz)
+    else:
+        struct.pack_into('<I', d, h + 0x04, dy_off)
+        struct.pack_into('<I', d, h + 0x08, dy_va)
+        struct.pack_into('<I', d, h + 0x10, dy_sz)
+        struct.pack_into('<I', d, h + 0x14, dy_sz)
+
+    # 段头同步（readelf 显示用；不影响加载）
+    ds = e.sec.get('.dynstr')
+    if ds is not None and ds.get('hdr') is not None:
+        if e.is64:
+            struct.pack_into('<Q', d, ds['hdr'] + 0x10, str_va)
+            struct.pack_into('<Q', d, ds['hdr'] + 0x18, str_off)
+            struct.pack_into('<Q', d, ds['hdr'] + 0x20, len(new_str))
+        else:
+            struct.pack_into('<I', d, ds['hdr'] + 0x0c, str_va)
+            struct.pack_into('<I', d, ds['hdr'] + 0x10, str_off)
+            struct.pack_into('<I', d, ds['hdr'] + 0x14, len(new_str))
+    dysec = e.sec.get('.dynamic')
+    if dysec is not None and dysec.get('hdr') is not None:
+        if e.is64:
+            struct.pack_into('<Q', d, dysec['hdr'] + 0x10, dy_va)
+            struct.pack_into('<Q', d, dysec['hdr'] + 0x18, dy_off)
+            struct.pack_into('<Q', d, dysec['hdr'] + 0x20, dy_sz)
+        else:
+            struct.pack_into('<I', d, dysec['hdr'] + 0x0c, dy_va)
+            struct.pack_into('<I', d, dysec['hdr'] + 0x10, dy_off)
+            struct.pack_into('<I', d, dysec['hdr'] + 0x14, dy_sz)
+
+    return bytes(d), f'S2 洞内（文件不变，@0x{g0:x} 空洞 {glen}B）'
+
+
 def inject(data: bytes, name: str):
     """返回 (新内容, 策略说明)。已含目标 DT_NEEDED 时返回原内容。"""
     e = Elf(data)
@@ -370,6 +651,49 @@ def inject(data: bytes, name: str):
     #     "libnc.so\0"，其余尾隙 1~5B —— 通用性太差
     # 结论：直接走 S3。文件涨 452~1,416 B，可接受，换来的是「任何 so 都能处理」。
 
+
+    # ── S4：挪段头表，把新数据放到 BSS 之后（2026-12-10，最通用）──────
+    #
+    # 这是唯一对「有 BSS 的 so」也安全的方案。
+    #
+    # 约束链：新数据的虚拟地址必须 >= last.va + last.msz（跳过 BSS）
+    #        → 文件偏移必须 >= last.off + last.msz - bias
+    #        → 而段头表常常就躺在文件尾（正好挡在这个位置）
+    #        → 所以把段头表整体移到新数据之后
+    #
+    # 为什么挪段头表安全（这点我一开始判断错了）：
+    #   **运行期 linker 只读程序头表**（PT_LOAD / PT_DYNAMIC / PT_INTERP…），
+    #   段头表（section header）只给 readelf / objdump / 静态分析用。
+    #   dlopen 全程不碰它 —— 所以它挪到哪、是否在 PT_LOAD 映射范围内，都不影响加载。
+    #   （此前误以为"段头表被纳入映射"是风险，实测无影响。）
+    _hit2 = _inject_bss_safe(e, name, raw_name)
+    if _hit2 is not None:
+        return _hit2
+
+    # ── S2：写进现有 PT_LOAD 内部的空洞（2026-12-10，首选）──────────
+    #
+    # 为什么优先于 S3：S3 要扩 PT_LOAD 的 p_filesz，而**扩它会改变映射范围**，
+    # 已经因此出过两次真机故障：
+    #   ① 压住 BSS     → 第三方 so 把字符串当指针解引用 → SIGSEGV
+    #      （libaddressing_ffi.so，fault addr 0x20296537343737a0）
+    #   ② 吞掉段头表   → 原 so 的 shdr 在 PT_LOAD 之外，扩 fsz 后它被映射进
+    #      内存，与 BSS 抢地址
+    #
+    # S2 完全不改 PT_LOAD：找任意一个 PT_LOAD 内部「两个 section 之间的空洞」，
+    # 把 新 dynstr + 新 dynamic 都写进去，然后只改 PT_DYNAMIC 指向新 dynamic。
+    # 文件不增长、段表不动、BSS 不受影响。
+    #
+    # 判据：空洞要够放 (len(name)+1) + 新 dynamic 表，且对齐。
+    _ents_now = e.dyn_entries()
+    _esz = e.esz
+    _new_dyn_sz = (len([1 for _, t, _ in _ents_now if t != DT_NULL]) + 2) * _esz
+    _need = len(raw_name) + 16 + _new_dyn_sz      # 16 = 对齐余量
+    _hit = _find_gap_in_loads(e, _need)
+    if _hit is not None:
+        _r = _inject_into_gap(e, name, raw_name, _ents_now, _hit)
+        if _r is not None:
+            return _r
+        # 放不下 → 回退 S3（不静默失败）
 
     # ── S3：追加到文件尾 ────────────────────────────────────────
     loads = e.loads()
