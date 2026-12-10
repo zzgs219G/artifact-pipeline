@@ -396,6 +396,73 @@ static int g2_locate_hosttest(char *out, size_t outlen) {
  *    行首元数据没截掉）。本线只取最后一格空格后的路径，天然不受
  *    ".so" 误命中影响 —— 但【不要】因为"看起来更简洁"就把第一线也
  *    改成这个写法：第一线的写法是两轮真机闪退换来的，改动需重新验证。 */
+/* 从本 so 的路径反推包名（2026-12-10）。
+ *
+ * 为什么用 so 路径而不是 /proc/self/cmdline：
+ *   · 本线是完全独立实现（零共享约束），不复用第一线的 get_pkg_name；
+ *   · dladdr 给的路径一定存在，且里面就含包名，比 cmdline 少一次 I/O；
+ *   · cmdline 在 constructor 极早期可能拿不到。
+ *
+ *     /data/app/~~<b64>/<包名>-<b64>/lib/<abi>/libnc.so
+ *                       ↑ 这一段
+ *
+ * ⚠️ 取【第一个】'-' 之前：base64 段自身可能含 '-'
+ *    实测 com.dskiow.cjsq.p1-8cyny5iPBtbLpSxJ-D4E3A==
+ *                              ↑ 包名分界       ↑ base64 内部的 '-'
+ *    Android 包名只允许 [A-Za-z0-9_.]，不含 '-'，所以第一个 '-' 一定是分界。
+ *
+ * 返回 0 = 成功；-1 = 路径形态不认识。 */
+G2_SEC_MARKED_NOVMP
+static int g2_pkg_from_so_path(char *out, size_t outlen) {
+    Dl_info info;
+    const char *_libp;
+    const char *p, *begin, *end, *dash;
+    size_t l;
+
+    if (dladdr((void *)&g2_pkg_from_so_path, &info) == 0 || !info.dli_fname)
+        return -1;
+    _libp = G2_DIR_LIB();
+    if (!_libp) return -1;
+    p = strstr(info.dli_fname, _libp);
+    if (!p || p == info.dli_fname) return -1;
+
+    end = p;                       /* 指向 "/lib/" 的 '/' */
+    begin = end;
+    while (begin > info.dli_fname && begin[-1] != '/') begin--;
+    if (begin == end) return -1;
+
+    dash = NULL;
+    for (const char *t = begin; t < end; t++) {
+        if (*t == '-') { dash = t; break; }
+    }
+    if (!dash || dash == begin) return -1;
+
+    l = (size_t)(dash - begin);
+    if (l == 0 || l >= outlen) return -1;
+    memcpy(out, begin, l);
+    out[l] = '\0';
+    return 0;
+}
+
+/* 候选 APK 是否属于自己（判据：路径里出现 `/<包名>-`）。
+ * ⚠️ 不能裸 strstr：包名可能互为前缀（com.p1 与 com.p10），
+ *    必须同时要求左边 '/' 与右边 '-'。
+ * self_pkg 为空 → 放行（退回旧行为）。返回 1=放行 / 0=跳过。 */
+static int g2_apk_is_self(const char *path, const char *self_pkg) {
+    size_t pl;
+    const char *q;
+
+    if (!self_pkg || !self_pkg[0]) return 1;
+    if (!path || !path[0]) return 1;
+    pl = strlen(self_pkg);
+    q = path;
+    while ((q = strstr(q, self_pkg)) != NULL) {
+        if (q > path && q[-1] == '/' && q[pl] == '-') return 1;
+        q++;
+    }
+    return 0;
+}
+
 G2_SEC_MARKED_NOVMP
 static int g2_locate_maps(char *out, size_t outlen) {
     FILE *fp;
@@ -410,6 +477,15 @@ static int g2_locate_maps(char *out, size_t outlen) {
 #endif
     if (!fp) return -1;
 
+    /* 2026-12-10 安全修复：候选必须是自己的 APK。
+     * 事故（囧次元 1.0.17）：第三方 SDK 在自己进程里映射了别人的 APK
+     * （实测 com.youdao.dict / com.google.android.webview / com.azure.authenticator），
+     * 本函数只认「第一个含 base.apk 的行」→ 读到别人的证书 →
+     * g2 ok=6/6 mismatch=1 → 判定不一致 → abort。
+     * 这不只是兼容问题：攻击者 mmap 任意同证书 APK 即可让校验放行。 */
+    char self_pkg[256];
+    if (g2_pkg_from_so_path(self_pkg, sizeof(self_pkg)) != 0) self_pkg[0] = '\0';
+
     while (fgets(line, sizeof(line), fp)) {
         /* "base.apk" 走 LSGS（报告 §6.3 点名的明文串之一） */
         const char *_apk = G2_APK_SUFFIX();
@@ -421,11 +497,14 @@ static int g2_locate_maps(char *out, size_t outlen) {
             sp = strrchr(line, ' ');
             if (sp) {
                 snprintf(out, outlen, "%s", sp + 1);
+                /* 别人的 APK 一律跳过，继续扫后续行 */
+                if (!g2_apk_is_self(out, self_pkg)) continue;
                 if (access(out, R_OK) == 0) { fclose(fp); return 0; }
             }
         }
     }
     fclose(fp);
+    /* 走到这里：maps 里没有【自己的】base.apk → 交给 so_dir 路 */
     return -1;
 }
 
