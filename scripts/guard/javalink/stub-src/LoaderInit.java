@@ -108,6 +108,15 @@ public final class LoaderInit {
         0x36, 0x3B, 0x29, 0x2E, 0x10, 0x2F, 0x3E, 0x3D, 0x3F,
     };
 
+    //  "loadLibrary" XOR 0x5A（11 字节）—— Provider 层走这条路（见 load）
+    private static final byte[] C_LOADLIB = {
+        0x36, 0x35, 0x3B, 0x3E, 0x16, 0x33, 0x38, 0x28, 0x3B, 0x28, 0x23,
+    };
+    //  "nc" XOR 0x5A（2 字节）
+    private static final byte[] C_SONAME = {
+        0x34, 0x39,
+    };
+
     private static final int K_SYSTEM = 0x5A;
     private static final int K_METHOD = 0x5A;
     private static final int K_SUFFIX = 0x5A;
@@ -202,6 +211,46 @@ public final class LoaderInit {
             //   findLibrary 只查文件，不查是否已 dlopen）。
             if (isNativeReady()) {
                 return;
+            }
+
+            // ═══ 2026-12-11 真机第二次修复：优先用 loadLibrary ═══
+            //
+            // 上一版仍崩，日志说清了原因：
+            //   nativeloader: Load libnc.so using APEX ns com_android_art
+            //                 for caller core-oj.jar
+            //   LoaderInit: reflect load failed: JNI_ERR from JNI_OnLoad
+            //
+            // 反射调 System.load 时，**调用栈顶是 core-oj.jar 的类**
+            // （java.lang.reflect.Method），ART 据此选了 APEX namespace。
+            // 而 nc 的 JNI_OnLoad 要 FindClass("com/nc/link/NcLink") ——
+            // APEX ns 里看不到 App 的类 → 返回 JNI_ERR → soinfo 变坏 →
+            // 后续 loadLibrary("nc") 拿到它 → ULE → Guard kill → 自杀。
+            //
+            // 而 System.loadLibrary("nc") 在【本类】里直接调用时，调用栈顶
+            // 是 LoaderInit（App 的类）→ ART 用 App 的 ClassLoader →
+            // **正确的 namespace** → JNI_OnLoad 能 RegisterNatives。
+            //
+            // 所以：优先 loadLibrary（正确 ns），失败才回退到 System.load
+            // （绝对路径，namespace 无关，但 JNI_OnLoad 仍可能失败 ——
+            //  那条路只在 loadLibrary 拿不到 so 时才有意义）。
+            //
+            // ⚠️ 隐蔽性代价：dex 里会多 "loadLibrary" 与 "nc" 两个字符串。
+            //    两者都已 XOR 0x5A 密文化（C_LOADLIB / C_SONAME），
+            //    strings 扫不到明文。这一点比第③层稍弱（第③层连反射方法名
+            //    都是密的），但 Provider 层若因 ns 问题直接崩，隐蔽性毫无意义。
+            String libName = decode(C_LOADLIB, K_SYSTEM);
+            String soName = decode(C_SONAME, K_SYSTEM);
+            try {
+                // ⚠️ loadLibrary 是 java.lang.System 的静态方法（不是 Runtime 的）
+                // ⚠️ 类名必须复用 C_SYSTEM 密文，不能写明文
+                //    （明文会进 dex 字符串池，strings 直接命中）
+                Class<?> rtCls = Class.forName(decode(C_SYSTEM, K_SYSTEM));
+                java.lang.reflect.Method lm =
+                        rtCls.getMethod(libName, String.class);
+                lm.invoke(null, soName);
+                return;
+            } catch (Throwable ignored) {
+                // 走到这里说明 loadLibrary 也失败 —— 回退到绝对路径
             }
 
             String sysName = decode(C_SYSTEM, K_SYSTEM);
