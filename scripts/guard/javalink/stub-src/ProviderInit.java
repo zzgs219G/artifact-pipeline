@@ -91,7 +91,7 @@ public final class ProviderInit extends ContentProvider {
             // ⚠️ 复用第③层的加载器，不重复实现。
             //    getContext() 此时已就绪（ContentProvider.attachInfo 先于
             //    onCreate 调用，mContext 已赋值）。
-            LoaderInit.load(getContext());
+            LoaderInit.load(getContext(), "L4");
         } catch (Throwable t) {
             // ⚠️ 必须吞掉：onCreate 抛异常 → installProvider 失败 →
             //    进程启动即崩。加载失败只是「少一层兜底」，不该让 App 起不来。

@@ -290,6 +290,20 @@ public final class LoaderInit {
      * @param ctx 任意 Context（MainActivity / Application 都行）
      */
     public static void load(android.content.Context ctx) {
+        load(ctx, "L3");
+    }
+
+    /**
+     * 带来源标识的加载入口（2026-12-12）。
+     *
+     * ⚠️ 为什么需要：第④层 Provider 也复用本方法，但它不是 L3。
+     *    原来日志硬编码 `[layer] L3 reflect LOADING` —— Provider 触发时
+     *    也打成 L3，导致真机日志里「L4 明明执行了却没加载」的错觉
+     *    （实际是 L4 加载的，只是日志标错了）。
+     *
+     * @param fromLayer 谁在调（"L3" 反射 / "L4" Provider）
+     */
+    public static void load(android.content.Context ctx, String fromLayer) {
         try {
             if (ctx == null) {
                 return;
@@ -338,10 +352,10 @@ public final class LoaderInit {
                 if (earlyReadyState == 0) {
                     logLayer("L1", "loadlib loaded nc (<clinit>)", ctx);
                 }
-                logLayer("L3", "reflect skip (nc already mapped)", ctx);
+                logLayer(fromLayer, "skip (nc already mapped)", ctx);
                 return;
             }
-            logLayer("L3", "reflect LOADING", ctx);
+            logLayer(fromLayer, "LOADING nc via System.load", ctx);
 
             // ⚠️⚠️ 2026-12-11 回滚：我曾在这里加「优先 loadLibrary」，是错的。
             //

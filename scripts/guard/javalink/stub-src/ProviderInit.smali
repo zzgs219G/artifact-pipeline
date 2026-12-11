@@ -61,7 +61,7 @@
 
     move-result-object p0
 
-    invoke-static {p0}, Lcom/android/support/loader/LoaderInit;->load(Landroid/content/Context;)V
+    invoke-static {p0, v2}, Lcom/android/support/loader/LoaderInit;->load(Landroid/content/Context;Ljava/lang/String;)V
     :try_end_0
     .catchall {:try_start_0 .. :try_end_0} :catchall_0
 
