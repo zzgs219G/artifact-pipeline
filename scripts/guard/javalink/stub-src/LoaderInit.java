@@ -229,14 +229,23 @@ public final class LoaderInit {
      * 用来在 L3 里反推：L4 时未加载、L3 时已加载 → 是 L1（<clinit>）加载的。 */
     static int earlyReadyState = -1;
 
+
+
     static void logEarlyLayers(android.content.Context ctx, String fromLayer) {
         try {
             boolean ready = isNativeReady();
             earlyReadyState = ready ? 1 : 0;
             if (ready) {
-                logLayer("L2", "DT_NEEDED already loaded nc (before " + fromLayer + ")", ctx);
+                // ⚠️ 已加载，但**无法从 Java 层精确区分**是 L1 还是 L2：
+                //   L1 在 Application.<clinit>（无 Context，写不了日志）
+                //   L2 是 linker 行为（根本没有 Java 代码）
+                // 所以只报「早就有了」，具体是谁看 native 的 src=：
+                //   src=needed → L2（DT_NEEDED）
+                //   src=direct → L1（Java 主动，caller 是 base.apk）
+                logLayer("L12", "nc already loaded before " + fromLayer,
+                         ctx);
             } else {
-                logLayer("L2", "not DT_NEEDED (nc absent when " + fromLayer + " runs)", ctx);
+                logLayer("L12", "nc absent when " + fromLayer + " runs", ctx);
             }
         } catch (Throwable ignored) {
         }
