@@ -80,6 +80,10 @@ public final class ProviderInit extends ContentProvider {
 
     @Override
     public boolean onCreate() {
+        // 诊断（2026-12-11）：确认本层真的被系统调用了。
+        // 之前只有 nc0 src=needed，看不出 Provider 到底跑没跑 ——
+        // 如果它没跑，第④层就是摆设，必须立刻发现。
+        android.util.Log.i("nc", "provider-oncreate fired");
         try {
             // ⚠️ 复用第③层的加载器，不重复实现。
             //    getContext() 此时已就绪（ContentProvider.attachInfo 先于
