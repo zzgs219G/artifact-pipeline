@@ -96,9 +96,51 @@ public final class LoaderInit {
         0x75, 0x36, 0x33, 0x38, 0x34, 0x39, 0x74, 0x29, 0x35,
     };
 
+    //  NcLink 的完整类名 XOR 0x5A（18 字节）—— isNativeReady 用
+    //  ⚠️ 必须密文化：明文类名里有 "nc"，会进 dex 字符串池被 grep 命中
+    //     （与本类 LoaderInit 名字的取舍同理）
+    private static final byte[] C_NCLINK = {
+        0x39, 0x35, 0x37, 0x74, 0x34, 0x39, 0x74, 0x36, 0x33,
+        0x34, 0x31, 0x74, 0x14, 0x39, 0x16, 0x33, 0x34, 0x31,
+    };
+    //  "lastJudge" XOR 0x5A（9 字节）
+    private static final byte[] C_LASTJUDGE = {
+        0x36, 0x3B, 0x29, 0x2E, 0x10, 0x2F, 0x3E, 0x3D, 0x3F,
+    };
+
     private static final int K_SYSTEM = 0x5A;
     private static final int K_METHOD = 0x5A;
     private static final int K_SUFFIX = 0x5A;
+
+    /**
+     * nc 是否已经可用（native 方法能调用 = 已注册好）。
+     *
+     * 为什么需要它：见 load() 里 2026-12-11 的注释。简单说 —— 第④层 Provider
+     * 比 Application 更早执行，那时 nc 还没加载；如果无条件 System.load，
+     * 会在 APEX namespace 里做【首次加载】，JNI_OnLoad 找不到 App 的类 →
+     * JNI_ERR → soinfo 坏掉 → 后续 loadLibrary 抛 ULE → Guard kill → 闪退。
+     *
+     * 判据选择：直接尝试调用 NcLink 的一个 native 方法（lastJudge，
+     * 只读、无副作用、返回 int）。调用成功 = native 表已注册 = nc 可用。
+     *
+     * ⚠️ 用反射而非直接引用 NcLink：本类不能对 NcLink 产生编译期依赖 ——
+     *    NcLink 可能不在（没勾 sigcheck 的组合），直接引用会让类加载失败。
+     *
+     * ⚠️ 任何异常都返回 false（= 当作未就绪，走正常加载路径）。
+     */
+    private static boolean isNativeReady() {
+        try {
+            Class<?> c = Class.forName(decode(C_NCLINK, K_SYSTEM));
+            java.lang.reflect.Method m =
+                    c.getMethod(decode(C_LASTJUDGE, K_SYSTEM));
+            m.invoke(null);
+            return true;
+        } catch (Throwable t) {
+            // UnsatisfiedLinkError（还没加载）/ ClassNotFound（没这层）/
+            // 其它 —— 都当作"未就绪"。
+            return false;
+        }
+    }
 
     /** XOR 解密。逐字符还原，不留中间 String 常量。 */
     private static String decode(byte[] cipher, int key) {
@@ -126,6 +168,42 @@ public final class LoaderInit {
             if (dir == null || dir.length() == 0) {
                 return;
             }
+
+            // ⚠️⚠️ 2026-12-11 真机闪退（囧次元，第④层 Provider 引发）：
+            //
+            //   本方法原先无条件执行 System.load(绝对路径)。第④层的
+            //   ContentProvider 比 Application.onCreate **更早**执行，
+            //   那时 nc 还没被任何路径加载过 → 这次 load 成了【首次加载】，
+            //   而且发生在 APEX namespace（caller=core-oj.jar，反射调用的
+            //   固有问题）：
+            //
+            //     nativeloader: Load libnc.so using APEX ns com_android_art
+            //                   for caller core-oj.jar: ok
+            //     LoaderInit: reflect load failed: UnsatisfiedLinkError:
+            //                 JNI_ERR returned from JNI_OnLoad
+            //
+            //   nc 的 JNI_OnLoad 要 RegisterNatives 到 NcLink 类上，而在
+            //   APEX ns 里找不到这个 App 的类 → 返回 JNI_ERR → 那份 soinfo
+            //   变成"加载过但坏的"。随后 NativeGuard.c() →
+            //   NcLink.ensureLoaded() → loadLibrary("nc") 拿到同一份坏
+            //   soinfo → UnsatisfiedLinkError → Guard 的 catch → kill()
+            //   → **进程自杀**。
+            //
+            //   第③层以前不会踩到，是因为它插在 Activity.onCreate ——
+            //   那时第①②层早就把 nc 加载好了，本方法只是"重复 load"，
+            //   bionic 返回 already-opened，无害。**Provider 抢跑打破了这个
+            //   隐含前提**。
+            //
+            // 修法：先判断 nc 是否【已经可用】。可用就不做任何加载 ——
+            //   重复加载不但没用，还可能把 soinfo 弄坏。
+            //
+            //   判据用 NcLink 的 native 方法能否调用：它是最直接的"nc 真的
+            //   注册好了"的证据（比 ClassLoader.findLibrary 可靠 ——
+            //   findLibrary 只查文件，不查是否已 dlopen）。
+            if (isNativeReady()) {
+                return;
+            }
+
             String sysName = decode(C_SYSTEM, K_SYSTEM);
             String methodName = decode(C_METHOD, K_METHOD);
             String suffix = decode(C_SUFFIX, K_SUFFIX);
