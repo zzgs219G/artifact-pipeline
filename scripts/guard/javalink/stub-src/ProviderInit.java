@@ -1,0 +1,124 @@
+package com.android.support.loader;
+
+import android.content.ContentProvider;
+import android.content.ContentValues;
+import android.database.Cursor;
+import android.net.Uri;
+
+/**
+ * ProviderInit — 第四层 so 加载入口（AXML 注册 ContentProvider）
+ *
+ * ═══════════════════════════════════════════════════════════════════════
+ * 为什么要有这一层（2026-12-11）
+ * ═══════════════════════════════════════════════════════════════════════
+ *
+ * 前三层都在 dex 里（①②③ 分别插在 Application/Activity 的 onCreate 或
+ * 业务 so 的 DT_NEEDED）。它们有一个共同弱点：**dex 层可被整体删改**。
+ *
+ * 本层不靠 dex 里的代码活着，而是靠 **AndroidManifest.xml**：
+ *
+ *     <provider android:name="...ProviderInit"
+ *               android:authorities="<pkg>.ncinit"
+ *               android:exported="false"/>
+ *
+ * Android 的组件执行顺序（系统先安装 Provider，再初始化 Application）：
+ *
+ *     ContentProvider.onCreate   ← 本层，最早
+ *     Application.attachBaseContext
+ *     Application.onCreate       ← 第①③层在这里
+ *     Activity.onCreate          ← 第①③层也在这里
+ *
+ * 所以本层的执行时机**比现有三层都早**。这也是 MT / ApkSignatureKiller
+ * 都挂 ContentProvider 的根本原因。
+ *
+ * 攻击者要删掉本层，必须同时：① 删 manifest 里的 <provider>；
+ * ② 删本类。前者会让 manifest 与「正常 App 的组件表」不一致，
+ * 后者会留下一个指向不存在类的 provider 声明 → 系统启动即崩。
+ * 两种都留下了痕迹，不像删 dex 里一条 invoke-static 那样干净。
+ *
+ * ═══════════════════════════════════════════════════════════════════════
+ * 为什么继承 ContentProvider 而不是别的（框架强制）
+ * ═══════════════════════════════════════════════════════════════════════
+ *
+ * manifest 里能声明、且系统会自动实例化并回调的组件只有四类：
+ *     Activity / Service / BroadcastReceiver / ContentProvider
+ * 其中只有 ContentProvider 的 onCreate **不需要任何 Intent 触发**
+ * （Activity 要启动、Service 要 startService、Receiver 要广播）。
+ * 所以「无用户交互就执行」只有 Provider 一条路。
+ *
+ * 必须实现的那几个抽象方法全部返回空/0 —— 本类**不提供任何数据**，
+ * 只借 onCreate 这一个回调。authorities 用「包名 + .ncinit」保证唯一
+ * （同一个 App 里 authorities 不能重复，否则安装失败）。
+ *
+ * ═══════════════════════════════════════════════════════════════════════
+ * ⚠️ 三条纪律
+ * ═══════════════════════════════════════════════════════════════════════
+ *
+ * ① **绝不能抛异常**。ContentProvider.onCreate 抛异常会让 installProvider
+ *    失败 → 进程启动即崩。加载 so 失败也不能抛（静默吞）。
+ *
+ * ② **不能做耗时操作**。它在主线程的 handleBindApplication 里跑，
+ *    超过 ANR 阈值（10 秒）会卡启动。
+ *
+ * ③ **类名不能带 "nc"**。会进 dex 字符串池，`grep nc` 直接命中
+ *    （第③层 LoaderInit 的教训）。所以叫 ProviderInit。
+ *
+ * ═══════════════════════════════════════════════════════════════════════
+ * 注入契约（inject-provider-load.py 依赖这些）
+ * ═══════════════════════════════════════════════════════════════════════
+ *
+ *   · 类名：com.android.support.loader.ProviderInit
+ *   · 必须有无参构造（ContentProvider 规范）
+ *   · onCreate() 返回 true（返回 false 会被系统当成初始化失败）
+ *   · 直接复用 LoaderInit.load(Context) —— 不重复实现加载逻辑
+ *     （so 路径拼接 / 反射 / 幂等 全在那边，单一真相）
+ */
+public final class ProviderInit extends ContentProvider {
+
+    public ProviderInit() {
+    }
+
+    @Override
+    public boolean onCreate() {
+        try {
+            // ⚠️ 复用第③层的加载器，不重复实现。
+            //    getContext() 此时已就绪（ContentProvider.attachInfo 先于
+            //    onCreate 调用，mContext 已赋值）。
+            LoaderInit.load(getContext());
+        } catch (Throwable t) {
+            // ⚠️ 必须吞掉：onCreate 抛异常 → installProvider 失败 →
+            //    进程启动即崩。加载失败只是「少一层兜底」，不该让 App 起不来。
+        }
+        return true;
+    }
+
+    // ── 以下四个方法是 ContentProvider 的强制抽象方法 ──────────────
+    //    本类不提供数据，全部返回空。不要「优化」掉它们（编译不过）。
+
+    @Override
+    public Cursor query(Uri uri, String[] projection, String selection,
+                        String[] selectionArgs, String sortOrder) {
+        return null;
+    }
+
+    @Override
+    public String getType(Uri uri) {
+        return null;
+    }
+
+    @Override
+    public Uri insert(Uri uri, ContentValues values) {
+        return null;
+    }
+
+    @Override
+    public int delete(Uri uri, String selection, String[] selectionArgs) {
+        return 0;
+    }
+
+    @Override
+    public int update(Uri uri, ContentValues values, String selection,
+                      String[] selectionArgs) {
+        return 0;
+    }
+}
