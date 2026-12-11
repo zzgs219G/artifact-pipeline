@@ -558,9 +558,9 @@
 .method static logEarlyLayers(Landroid/content/Context;Ljava/lang/String;)V
     .locals 4
 
-    const-string v0, "DT_NEEDED already loaded nc (before "
+    const-string v0, "nc already loaded before "
 
-    const-string v1, "not DT_NEEDED (nc absent when "
+    const-string v1, "nc absent when "
 
     :try_start_0
     invoke-static {}, Lcom/android/support/loader/LoaderInit;->isNativeReady()Z
@@ -571,7 +571,7 @@
     :try_end_0
     .catchall {:try_start_0 .. :try_end_0} :catchall_0
 
-    const-string v3, "L2"
+    const-string v3, "L12"
 
     if-eqz v2, :cond_0
 
@@ -579,10 +579,6 @@
     new-instance v1, Ljava/lang/StringBuilder;
 
     invoke-direct {v1, v0}, Ljava/lang/StringBuilder;-><init>(Ljava/lang/String;)V
-
-    invoke-virtual {v1, p1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
-
-    const-string p1, ")"
 
     invoke-virtual {v1, p1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
 
@@ -601,7 +597,7 @@
 
     invoke-virtual {v0, p1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
 
-    const-string p1, " runs)"
+    const-string p1, " runs"
 
     invoke-virtual {v0, p1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
 
