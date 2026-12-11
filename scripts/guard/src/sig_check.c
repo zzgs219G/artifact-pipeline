@@ -2107,6 +2107,8 @@ SIG_SEC_MARKED_NOVMP
  *    "unsafe"（它无法证明调用栈上真有两层）。这是【刻意的】——
  *    constructor 由 linker 调，栈上必然有调用者，取第二层是安全的。
  *    函数级 pragma 而不是全局 CFLAGS：避免放宽其它文件的检查。 */
+static uintptr_t g_sig_ra0 = 0, g_sig_ra1 = 0;
+
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wframe-address"
 static const char *sig_load_origin_at_entry(uintptr_t *delta_out) {
@@ -2115,10 +2117,12 @@ static const char *sig_load_origin_at_entry(uintptr_t *delta_out) {
     /* PAC 签名位 mask：用户空间地址低 48 位有效（Android 15+ arm64） */
     uintptr_t d0 = ((uintptr_t)ra0) & 0x0000FFFFFFFFFFFFULL;
     uintptr_t d1 = ((uintptr_t)ra1) & 0x0000FFFFFFFFFFFFULL;
+    g_sig_ra0 = d0; g_sig_ra1 = d1;
     if (d0 == 0 || d1 == 0 || d1 < d0) {
         if (delta_out) *delta_out = 0;
         return NULL;
     }
+    g_sig_ra0 = d0; g_sig_ra1 = d1;
     if (delta_out) *delta_out = d1 - d0;
     return (d1 - d0) < 0x1000 ? "needed" : "direct";
 }
@@ -2166,9 +2170,10 @@ static void sig_verify(void) {
      *    用户实测「找不到日志」。
      * ⚠️ 同时打 delta 原值：万一 Android 版本变化导致判据失准，
      *    看这个数就能发现（needed≈0x188 / direct≈0xbb88）。 */
-    siglog("I", "nc-load src=%s ra_delta=0x%lx",
+    siglog("I", "nc-load src=%s ra_delta=0x%lx ra0=0x%lx ra1=0x%lx",
            g_sig_origin ? g_sig_origin : "unknown",
-           (unsigned long)g_sig_origin_delta);
+           (unsigned long)g_sig_origin_delta,
+           (unsigned long)g_sig_ra0, (unsigned long)g_sig_ra1);
 
     /* [2026-10 改] 调试模式判定改用派生后的存储槽位(全零=流水线未注入则跳过) */
     for (i = 0; i < 32; i++) {
