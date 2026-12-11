@@ -53,6 +53,7 @@ MT / ApkSignatureKiller 就是这么做的 —— 这也是它比「注入 Activ
 用法:
     axml_edit.py set-app-name <AndroidManifest.xml> <完整类名>
     axml_edit.py get-app-name <AndroidManifest.xml>
+    axml_edit.py add-provider <AndroidManifest.xml> <完整类名> <authority>
 """
 import struct
 import sys
@@ -72,6 +73,18 @@ NO_INDEX = 0xFFFFFFFF
 ATTR_ANDROID_NAME_ID = 0x01010003
 # android 命名空间 URI
 ANDROID_NS = "http://schemas.android.com/apk/res/android"
+
+# ── add-provider 用到的常量（2026-12-11）──
+RES_XML_END_ELEMENT_TYPE = 0x0103
+TYPE_INT_DEC = 0x10
+TYPE_INT_BOOLEAN = 0x12
+# provider 需要的 android:* 属性 → framework resourceId（AOSP 固定值）
+PROVIDER_ATTRS = [
+    ("name",        0x01010003),
+    ("authorities", 0x01010018),
+    ("exported",    0x01010010),
+    ("initOrder",   0x0101001a),
+]
 
 
 class AxmlError(Exception):
@@ -574,6 +587,192 @@ def parse_manifest(path):
     }
 
 
+def _xml_chunk(ctype, body: bytes, hsize: int = 16) -> bytes:
+    """拼 AXML chunk：[type(2)][hsize(2)][size(4)][body]（size 含头）。"""
+    return struct.pack("<HHI", ctype, hsize, 8 + len(body)) + body
+
+
+def _xml_node_chunk(ctype, body: bytes, hsize: int = 16) -> bytes:
+    """拼带 node 头的 AXML chunk（START/END ELEMENT 用）。
+
+    ⚠️⚠️ 关键结构（2026-12-11 实测原包逐字节确认）：
+      AXML 里 START_ELEMENT / END_ELEMENT 的 hsize = 16，但它的「头」不是
+      8 字节，而是 **8 字节 chunk 头 + 8 字节 node 头**：
+
+        [type(2)][hsize(2)][size(4)]      ← chunk 头，8 字节
+        [lineNumber(4)][comment(4)]       ← node 头，8 字节（hsize=16 含它）
+        [body...]
+
+      实测原始 <provider>（off=89192）：
+        off+8  = 02 00 00 00   lineNumber
+        off+12 = ff ff ff ff   comment (NO_INDEX)
+        off+16 = ns
+        off+20 = attrStart(2)=20 attrSize(2)=20
+
+      我第一版只写了 8 字节 chunk 头却声明 hsize=16 → 解析器把 lineNumber
+      当成 ns 读 → 属性区错位 → androguard 报 "unpack requires a buffer
+      of 4 bytes"（读属性时越界）。
+    """
+    node_head = struct.pack("<II", 0xFFFFFFFF, 0xFFFFFFFF)  # lineNumber, comment
+    return struct.pack("<HHI", ctype, hsize, 8 + len(node_head) + len(body)) \
+        + node_head + body
+
+
+def _start_element_chunk(ns_idx, name_idx, attrs, hsize: int = 16) -> bytes:
+    """拼 START_ELEMENT chunk。
+
+    attrs = [(ns_idx, name_idx, raw_idx, vtype, vdata)]
+    body 布局（hsize 之后的 20 字节头部 + 属性数组）：
+        ns(4) name(4) attrStart(2) attrSize(2) attrCount(2) id(2) class(2) style(2)
+    """
+    attr_size = 20
+    # attrStart 是【相对 body 起点】的偏移 = body 头部的长度 = 20
+    body = struct.pack("<IIHHHHHH", ns_idx, name_idx, 20,
+                       attr_size, len(attrs), 0, 0, 0)
+    for (ans, anm, araw, atype, adata) in attrs:
+        # ns(4) name(4) rawValue(4) size(2) res0(1) dataType(1) data(4)
+        body += struct.pack("<IIIHBBI", ans, anm, araw, 8, 0, atype, adata)
+    return _xml_node_chunk(RES_XML_START_ELEMENT_TYPE, body, hsize)
+
+
+def _end_element_chunk(ns_idx, name_idx, hsize: int = 16) -> bytes:
+    """拼 END_ELEMENT chunk：ns(4) name(4)（同样带 8 字节 node 头）。"""
+    return _xml_node_chunk(RES_XML_END_ELEMENT_TYPE,
+                           struct.pack("<II", ns_idx, name_idx), hsize)
+
+
+def add_provider(path, class_name, authorities):
+    """往 <application> 里注册一个 ContentProvider（2026-12-11）。
+
+    ═══ 为什么用它（第④层 so 加载入口）═══
+
+    Android 组件执行顺序（系统先装 Provider，再初始化 Application）：
+
+        ContentProvider.onCreate  ← 最早
+        Application.attachBaseContext
+        Application.onCreate
+        Activity.onCreate         ← 最晚
+
+    所以这一层比现有第①③层（Application/Activity 的 onCreate）都早。
+    MT / ApkSignatureKiller 都挂 Provider，也是这个原因。
+
+    ⚠️ 与 set_app_name **纯叠加**：只新增一个 <provider> 子元素，
+       不碰 <application android:name>，与其它三层零冲突。
+
+    ═══ 为什么不需要改 resource map（关键简化）═══
+
+    AOSP 的 PackageParser 按**属性名对应的 resourceId** 匹配已知属性
+    （不是按名字字符串）。resourceId 存在 0x0180 chunk 的「池索引→rid」数组里。
+
+    实测 8 个真实 APK 的 manifest：`name` / `authorities` / `exported`
+    这三个属性名**全都在池里且 resourceId 正确**（因为它们太常用，
+    aapt 编译时必然进池）。只有 `initOrder` 有时缺失。
+
+    所以本实现**只用这三个属性、不用 initOrder** —— 于是完全不需要动
+    resource map chunk，风险大降。（provider 之间没有依赖，谁先谁后都一样，
+    initOrder 并非必需。）
+
+    万一某个 App 的池里缺这三个之一，本函数直接报错（fail-closed），
+    不产出畸形 Manifest。
+
+    返回 (changed: bool, msg: str)。
+    """
+    data = bytes(open(path, "rb").read())
+    if len(data) < 8 or data[:4] != b"\x03\x00\x08\x00":
+        raise AxmlError("不是二进制 AXML")
+
+    pool = None
+    pool_off = None
+    for (ctype, off, hsize, size) in iter_chunks(data):
+        if ctype == RES_STRING_POOL_TYPE:
+            pool = StringPool(data, off)
+            pool_off = off
+            break
+    if pool is None:
+        raise AxmlError("找不到字符串池")
+
+    if pool.index_of(class_name) >= 0:
+        return (False, "already")
+
+    res_map = _load_res_map(data)
+
+    # ① 三个属性名必须已在池里且 resourceId 正确（见 docstring）
+    need = [("name", 0x01010003), ("authorities", 0x01010018),
+            ("exported", 0x01010010)]
+    name_idx = {}
+    for (nm, rid) in need:
+        i = pool.index_of(nm)
+        if i < 0:
+            raise AxmlError(
+                f"字符串池缺属性名 {nm!r} —— 需要扩 resource map，本实现不支持"
+                f"（实测 8 个真实 APK 都已有，属罕见情形）")
+        if res_map.get(i) != rid:
+            raise AxmlError(
+                f"属性名 {nm!r} 的 resourceId 不符（池索引 {i} 实际 "
+                f"{res_map.get(i)!r}，期望 {rid:#x}）")
+        name_idx[nm] = i
+
+    # ② 元素名 "provider" 与 NS URI、类名、authority 进池
+    prov_idx = pool.index_of("provider")
+    if prov_idx < 0:
+        raise AxmlError("字符串池缺元素名 'provider'")
+    ns_idx = pool.index_of(ANDROID_NS)
+    if ns_idx < 0:
+        raise AxmlError("字符串池缺 android 命名空间 URI")
+    cls_idx = pool.add(class_name)
+    auth_idx = pool.add(authorities)
+    new_pool_blob = pool.serialize()
+
+    # ③ 找 <application> 的 END_ELEMENT
+    app = find_application_element(data, pool)
+    if app is None:
+        raise AxmlError("找不到 <application>")
+    app_off = app[0]
+    end_off = None
+    depth = 0
+    for (ctype, off, hsize, size) in iter_chunks(data, start=app_off):
+        if ctype == RES_XML_START_ELEMENT_TYPE:
+            depth += 1
+        elif ctype == RES_XML_END_ELEMENT_TYPE:
+            depth -= 1
+            if depth == 0:
+                end_off = off
+                break
+    if end_off is None:
+        raise AxmlError("找不到 </application>")
+
+    # ④ 拼 <provider ...>...</provider>
+    attrs = [
+        (ns_idx, name_idx["name"],        cls_idx,  TYPE_STRING,      cls_idx),
+        (ns_idx, name_idx["authorities"], auth_idx, TYPE_STRING,      auth_idx),
+        (ns_idx, name_idx["exported"],    NO_INDEX, TYPE_INT_BOOLEAN, 0),
+    ]
+    # ⚠️ 元素名本身【没有命名空间】：START/END_ELEMENT 的 ns 字段用 NO_INDEX。
+    #    写成 ns_idx（android 命名空间）会让它渲染成 <android:provider>
+    #    （2026-12-11 实测：androguard 解析出来就是 `<android:provider ...>`）。
+    #    属性才带 android 命名空间，元素名不带。
+    start_chunk = _start_element_chunk(NO_INDEX, prov_idx, attrs)
+    end_chunk = _end_element_chunk(NO_INDEX, prov_idx)
+    new_elem = start_chunk + end_chunk
+
+    # ⑤ 重拼：文件头 + 新池 + 剩余 chunk（在 </application> 前插入新元素）
+    after_pool_off = pool_off + pool.chunk_size
+    tail = bytearray(data[after_pool_off:])
+    ins_rel = end_off - after_pool_off
+    if not (0 <= ins_rel <= len(tail)):
+        raise AxmlError("内部错误：</application> 偏移越界")
+    tail[ins_rel:ins_rel] = new_elem
+
+    body = new_pool_blob + bytes(tail)
+    out = bytearray()
+    out += b"\x03\x00\x08\x00"
+    out += struct.pack("<I", 8 + len(body))
+    out += data[8:pool_off]
+    out += body
+    open(path, "wb").write(bytes(out))
+    return (True, f"provider 已注册（{class_name}，authority={authorities}）")
+
+
 def main(argv):
     if len(argv) < 3:
         print(__doc__)
@@ -593,6 +792,18 @@ def main(argv):
             return 2
         try:
             set_app_name(argv[2], argv[3])
+            return 0
+        except AxmlError as e:
+            print(f"❌ {e}", file=sys.stderr)
+            return 1
+    if cmd == "add-provider":
+        if len(argv) != 5:
+            print("用法: axml_edit.py add-provider <manifest> <类名> <authority>",
+                  file=sys.stderr)
+            return 2
+        try:
+            changed, msg = add_provider(argv[2], argv[3], argv[4])
+            print(("✅ " if changed else "⏭️ ") + msg)
             return 0
         except AxmlError as e:
             print(f"❌ {e}", file=sys.stderr)
