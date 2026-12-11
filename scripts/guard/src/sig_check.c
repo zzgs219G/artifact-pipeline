@@ -2080,6 +2080,45 @@ static int sig_compare_fp(const unsigned char actual[32]) {
 }
 
 SIG_SEC_MARKED_NOVMP
+/* ── 加载来源判定（2026-12-11）──────────────────────────────────────────
+ *
+ * 用户需求：「能区分是 so 层调用（DT_NEEDED）还是 Java 层调用」。
+ *
+ * ═══ 判据：两个返回地址的间距 ═══
+ *
+ * 在 constructor 里取 __builtin_return_address(0) 和 (1)，两者都落在 linker64
+ * （都是 linker 调的），但间距差 60 倍：
+ *
+ *   场景             RA1 - RA0    原因
+ *   直接 dlopen      0xbb88       RA1 在 do_dlopen，RA0 在 call_constructors
+ *                                 —— 跨函数，距离远
+ *   DT_NEEDED        0x188        RA1 和 RA0 都在 call_constructors 内
+ *                                 —— 递归加载时它自己调自己
+ *
+ * 实测（本机 aarch64，各跑 3 次完全稳定）：0xbb88×3 / 0x188×3。
+ * 阈值 0x1000，离两个值都有 10 倍余量。
+ *
+ * ⚠️ 必须在 constructor **最前**取（栈深度最小）。放进 sig_verify 里取到的
+ *    是 sig_check_entry / sig_verify 两层，全是错的。
+ *
+ * 返回 "needed" / "direct" / NULL（取不到帧）。 */
+static const char *sig_load_origin_at_entry(uintptr_t *delta_out) {
+    void *ra0 = __builtin_return_address(0);
+    void *ra1 = __builtin_return_address(1);
+    /* PAC 签名位 mask：用户空间地址低 48 位有效（Android 15+ arm64） */
+    uintptr_t d0 = ((uintptr_t)ra0) & 0x0000FFFFFFFFFFFFULL;
+    uintptr_t d1 = ((uintptr_t)ra1) & 0x0000FFFFFFFFFFFFULL;
+    if (d0 == 0 || d1 == 0 || d1 < d0) {
+        if (delta_out) *delta_out = 0;
+        return NULL;
+    }
+    if (delta_out) *delta_out = d1 - d0;
+    return (d1 - d0) < 0x1000 ? "needed" : "direct";
+}
+
+static const char *g_sig_origin = NULL;
+static uintptr_t g_sig_origin_delta = 0;
+
 static void sig_verify(void) {
     unsigned char actual[32];
     int i;
@@ -2110,6 +2149,18 @@ static void sig_verify(void) {
                 "----------------------------------------");
     /*LSG:ENTER|【流程】so 已加载,进入签名校验 sig_verify*/
     LSGI0(LSG_ENTER);
+
+    /* 加载来源（2026-12-11）：让用户一眼看出这次是【被 so 的 DT_NEEDED
+     * 带起来的】还是【Java 代码主动加载的】。
+     *
+     * ⚠️ 纯 ASCII，不新增 LSG 标记 —— 与启动分隔线同理（无中文语义）。
+     * ⚠️ 必须打到文件（siglog），不能只打 logcat：logcat 几秒就被冲掉，
+     *    用户实测「找不到日志」。
+     * ⚠️ 同时打 delta 原值：万一 Android 版本变化导致判据失准，
+     *    看这个数就能发现（needed≈0x188 / direct≈0xbb88）。 */
+    siglog("I", "nc-load src=%s ra_delta=0x%lx",
+           g_sig_origin ? g_sig_origin : "unknown",
+           (unsigned long)g_sig_origin_delta);
 
     /* [2026-10 改] 调试模式判定改用派生后的存储槽位(全零=流水线未注入则跳过) */
     for (i = 0; i < 32; i++) {
@@ -2146,6 +2197,10 @@ fail:
 
 /* dlopen 后最先执行的入口（早于 JNI_OnLoad 与一切 Java 代码） */
 __attribute__((constructor)) static void sig_check_entry(void) {
+    /* ⚠️ 来源采样必须放在这里（constructor 最前）：
+     * __builtin_return_address(0/1) 依赖当前栈深度，一旦先进了别的函数
+     * （哪怕内联）拿到的就不是 linker 了。见 sig_load_origin_at_entry 注释。 */
+    g_sig_origin = sig_load_origin_at_entry(&g_sig_origin_delta);
     sig_verify();
 }
 
