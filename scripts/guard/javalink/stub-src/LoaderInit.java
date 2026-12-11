@@ -239,10 +239,11 @@ public final class LoaderInit {
             if (isNativeReady()) {
                 // 诊断：本层被调用了，但 nc 早已在进程里 —— 直接返回。
                 // 有这行才能区分「第③层没执行」和「执行了但不需要它加载」。
-                android.util.Log.i("nc", "loaderinit skip (nc already mapped)");
+                android.util.Log.i(decode(C_SONAME, K_SYSTEM),
+                        "loaderinit skip (nc already mapped)");
                 return;
             }
-            android.util.Log.i("nc", "loaderinit load start");
+            android.util.Log.i(decode(C_SONAME, K_SYSTEM), "loaderinit load start");
 
             // ═══ 2026-12-11 真机第二次修复：优先用 loadLibrary ═══
             //
