@@ -202,6 +202,15 @@ jobs:
         if: steps.scope.outputs.code == 'true'
         run: bash scripts/repack/tests/test-patch-dex-version.sh
 
+      # inject-needed（第②层 DT_NEEDED）此前【不在 CI 里】，只有本地手跑。
+      # 2026-12-11 的教训说明了这个缺口的代价：p_align 越界 8 字节
+      # （pack_into('<QQ', ..., 0x1000, 0x1000)）把下一个程序头槽的 p_type
+      # 覆盖成 0x1000，毁掉 EH_FRAME —— 影响 87/237 个真实 so，而单包真机
+      # 跑通完全看不出来（只有 libjnidispatch 那个槽序恰好撞上才崩）。
+      - name: inject-needed DT_NEEDED 注入（64 断言，纯 stdlib）
+        if: steps.scope.outputs.code == 'true'
+        run: python3 scripts/repack/tests/test_inject_needed.py
+
       # inject-loadlib 是冻结模块，历史上出过 14 次事故（53 条报错里最多），
       # 却一直没有独立测试。纯 stdlib，秒级，无外部依赖。
       - name: inject-loadlib 插桩（73 断言，纯 stdlib）
