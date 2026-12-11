@@ -238,10 +238,13 @@ public final class LoaderInit {
                 // 所以只报「早就有了」，具体是谁看 native 的 src=：
                 //   src=needed → L2（DT_NEEDED）
                 //   src=direct → L1（Java 主动，caller 是 base.apk）
-                logLayer("L12", "nc already loaded before " + fromLayer,
-                         ctx);
+                // ⚠️ 用 "early" 而不是 "L12"（2026-12-12 用户反馈：
+                //    "L12" 是我自造的名字，看不懂）。
+                //    含义就是「进 " + fromLayer + " 之前 nc 已经在进程里了」——
+                //    是谁加载的看 native 的 src=（needed=L2 / direct=L1）。
+                logLayer("early", fromLayer + " 之前 nc 已被加载（可能是 ①或②，看 src=）", ctx);
             } else {
-                logLayer("L12", "nc absent when " + fromLayer + " runs", ctx);
+                logLayer("early", fromLayer + " 执行时 nc 还没加载", ctx);
             }
         } catch (Throwable ignored) {
         }
@@ -348,10 +351,10 @@ public final class LoaderInit {
                  *    Provider 也复用本方法、它自己会加载，而那个状态标记是 L4
                  *    进入时记的、不会更新 → 真机把「L4 加载的」误报成 L1。
                  *    现在每层都自己打 `[layer] X LOADING`，反推只会制造假信息。 */
-                logLayer(fromLayer, "skip (nc already mapped)", ctx);
+                logLayer(fromLayer, "⏭️ 跳过（nc 已加载，不是本层干的）", ctx);
                 return;
             }
-            logLayer(fromLayer, "LOADING nc via System.load", ctx);
+            logLayer(fromLayer, "✅ 本层正在加载 nc", ctx);
 
             // ⚠️⚠️ 2026-12-11 回滚：我曾在这里加「优先 loadLibrary」，是错的。
             //
