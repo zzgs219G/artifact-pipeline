@@ -2203,8 +2203,15 @@ fail:
     sig_kill_via(killvar);
 }
 
-/* dlopen 后最先执行的入口（早于 JNI_OnLoad 与一切 Java 代码） */
-__attribute__((constructor)) static void sig_check_entry(void) {
+/* dlopen 后最先执行的入口（早于 JNI_OnLoad 与一切 Java 代码）
+ *
+ * ⚠️⚠️ noinline 不可省（2026-12-11 真机实测）：
+ *    第一版没加 noinline，-Oz 把本函数内联进了 .init_array 的调用点，
+ *    __builtin_return_address(1) 拿到的是完全无关的地址 ——
+ *    真机打出来 ra_delta=0x37758df0c / 0x2efa0df0c（预期 0x188 或 0xbb88）。
+ *    加 noinline 后本函数有自己的栈帧，RA0=调用者(linker)、RA1=上上层。 */
+__attribute__((constructor, noinline))
+static void sig_check_entry(void) {
     /* ⚠️ 来源采样必须放在这里（constructor 最前）：
      * __builtin_return_address(0/1) 依赖当前栈深度，一旦先进了别的函数
      * （哪怕内联）拿到的就不是 linker 了。见 sig_load_origin_at_entry 注释。 */
