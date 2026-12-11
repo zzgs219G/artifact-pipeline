@@ -172,6 +172,31 @@ def _find_method(content, name: str, proto: str):
     return None
 
 
+def _proto_reg_count(proto: str) -> int:
+    """proto 里占几个寄存器（long/double 算 2）。例：'(I)V' → 1, '(JD)V' → 3。"""
+    inner = proto[proto.find('(') + 1:proto.rfind(')')]
+    n, i = 0, 0
+    while i < len(inner):
+        c = inner[i]
+        if c == '[':
+            # 数组：跳到基本类型，整体算 1
+            while i < len(inner) and inner[i] == '[':
+                i += 1
+            i += 1
+            n += 1
+        elif c == 'L':
+            j = inner.find(';', i)
+            i = (j + 1) if j >= 0 else len(inner)
+            n += 1
+        elif c in 'JD':
+            i += 1
+            n += 2
+        else:
+            i += 1
+            n += 1
+    return n
+
+
 def _inject_into_method(content, name: str, proto: str, desc):
     """往匹配到的方法体【每一个 return-void 之前】插 invoke-static。
 
@@ -187,15 +212,38 @@ def _inject_into_method(content, name: str, proto: str, desc):
       只插最后一个 → 走路径 A 时永不执行 → 反射层等于不存在。
       表现极具迷惑性：删掉第①层后**反而不崩**（因为 nc 压根没加载）。
 
-    ⚠️ 用 p0 而不是空寄存器列表：LoaderInit.load(Context) 需要 Context。
-      onCreate 的 p0 就是 this（Activity/Application 本身是 Context）。
+    ⚠️⚠️ 2026-12-11 真机 VerifyError（简盒 2.1.3）：**不能用 p0**。
+      旧实现直接插 `invoke-static {p0}, LoaderInit->load(Context)V`，
+      注释里写着「p0 就是 this，本身是 Context」—— 那个假设**只在方法开头成立**。
+
+      实测反例（com.xixin.box.xiApplication.onCreate）方法末尾：
+          sget-object p0, Lcom/.../AppLogger;->INSTANCE:...   ← p0 被改成 AppLogger
+          invoke-virtual {p0, v0}, Lcom/.../AppLogger;->i(...)V
+          invoke-static {p0}, Lcom/.../LoaderInit;->load(Context;)V   ← 我们插的
+          return-void
+      dalvik verifier 报：
+          [0x105] register v6 has type Reference: AppLogger
+                  but expected Reference: android.content.Context
+      （.registers 7 + 无参数 → p0 就是 v6）
+      → 类加载失败 → FATAL EXCEPTION → 启动即崩。
+
+      修法：方法**开头**把 this 存进一个新增的局部寄存器，return 前用它。
+        · `.locals N` → 改成 `.locals N+1`，新寄存器 = vN（p 的编号不变，
+          因为 .locals 语义下 p 从末尾倒推，增 locals 不影响 p 编号）
+        · `.registers N` → 改成 `.registers N+1`，新寄存器 = vN，
+          但 **p 的编号会整体 +1**！方法体里所有 pX 引用都会错位。
+          所以 .registers 形态【跳过不插】—— 与 inject-loadlib 的既有纪律一致
+          （那边注释：「零局部方法跳过不插 —— 若给 .registers +1，参数寄存器
+          在末尾、编号会全体平移，方法体里用 v 别名引用参数的指令全部错位」）。
+          baksmali 产出的 onCreate 绝大多数是 .locals 形态，跳过率极低。
 
     返回 (新内容, 状态)。
     """
     found = _find_method(content, name, proto)
     if found is None:
         return content, 'no-method'
-    _, body_start, body_end = found
+    hm, body_start, body_end = found
+    hdr_text = content[hm.start():hm.end()]
     body = content[body_start:body_end]
     if f'{desc}->load({SIG})V' in body:
         return content, 'already'
@@ -203,14 +251,79 @@ def _inject_into_method(content, name: str, proto: str, desc):
     rets = [mm for mm in re.finditer(r'^([ \t]*)return-void[ \t]*$', body, re.M)]
     if not rets:
         return content, 'no-return'
-    # 从后往前插，避免前面的插入影响后面的偏移
-    new_body = body
-    for mm in reversed(rets):
+
+    # ── 分配一个新局部寄存器存 this ────────────────────────────────
+    lines = body.split('\n')
+    regs = _LIB_SMALI.find_regs_line(lines)
+    if regs is None:
+        return content, 'no-registers'
+    reg_line, kind, n = regs
+
+    # ⚠️ 两种形态都 +1，新寄存器都是 vN：
+    #   · `.locals N`  → vN 是新的局部（p 从末尾倒推，增 locals 不影响 p 编号）
+    #   · `.registers N` → vN 是新的局部；p 编号整体 +1，但**smali 里参数
+    #     寄存器是字面写 `p0`/`p1` 的**（baksmali 不写 v6），所以方法体里
+    #     原有的 pX 引用语义不变，一行都不用改。
+    #     （实测确认：xiApplication.onCreate 的 `.registers 7` + 无参 →
+    #      p0 = v6，与 verifier 报的「v6 has type AppLogger」完全对上。）
+    # ⚠️⚠️ 新寄存器必须落在【局部区】，不能是 vN。
+    #
+    # 反例（第一版实现踩的）：`.registers 7` → 8 后取 v7 当新寄存器，
+    # 而 .registers 语义下 p0 = v(N-P) = v(8-1) = v7 —— **v7 就是 p0**！
+    # 于是 `move-object v7, p0` 汇编后变成 `move-object p0, p0`（空操作），
+    # return 前那条仍读到被覆盖的 p0 → verifier 照样报错。
+    #
+    # 正确：新寄存器取 v(N-1)（+1 之后的最后一个【局部】），它在 p 区之前。
+    #   .registers N, P 个参数 → 局部区是 v0..v(N-P-1)，p 区是 v(N-P)..v(N-1)
+    #   +1 后 → 局部区 v0..v(N-P)，取 v(N-P) 即最后一个局部
+    # 参数寄存器个数（含 this）：非 static 方法有 this
+    is_static = ' static ' in f' {hdr_text} '
+    params = _proto_reg_count(proto) + (0 if is_static else 1)
+
+    # ⚠️⚠️ 新寄存器必须落在【局部区】，不能取 vN。
+    # 反例（第一版踩的）：`.registers 7` → 8 后取 v7 当新寄存器，
+    # 而 .registers 语义下 p0 = v(N-P) = v(8-1) = v7 —— **v7 就是 p0**！
+    # `move-object v7, p0` 汇编后变成 `move-object p0, p0`（空操作），
+    # return 前那条仍读到被覆盖的 p0 → verifier 照样报错。
+    # （实测：反汇编后看到 `move-object p0, p0` 才发现。）
+    #
+    # 正确：取 +1 之后的【最后一个局部】。
+    #   .registers N → 局部区 v0..v(N-P-1)；+1 后局部区扩到 v(N-P)
+    #   → 新寄存器 = v(N-P)
+    # ⚠️ 两种形态的公式【不同】，别混：
+    #   · `.locals N`   → 局部寄存器就是 v0..v(N-1)，p 从 vN 起
+    #                     → +1 后新局部 = vN
+    #   · `.registers N`→ 局部是 v0..v(N-P-1)，p 从 v(N-P) 起
+    #                     → +1 后新局部 = v(N-P)
+    #                     ⚠️ 这里绝不能取 vN —— .registers 语义下
+    #                     p0 = v(N-P)，而 N+1 时 vN 恰好等于新 p0 之前的
+    #                     最后一格…… 实测更坑：`.registers 7`+1=8 时
+    #                     p0 = v7，取 v7 等于取 p0（第一版踩的就是这个，
+    #                     反汇编看到 `move-object p0, p0` 才发现）。
+    if kind == 'locals':
+        new_local_idx = n            # .locals N → 新局部 vN
+    else:
+        new_local_idx = n - params   # .registers N → 新局部 v(N-P)
+    if new_local_idx <= 0:
+        return content, 'no-local-register'
+    new_reg = f'v{new_local_idx}'
+    lines[reg_line] = lines[reg_line].replace(
+        f'.{kind} {n}', f'.{kind} {n + 1}', 1)
+    # 在寄存器声明行之后立即存 this（此时 p0 一定还是 this）
+    save_insn = f'    move-object {new_reg}, p0'
+    lines.insert(reg_line + 1, save_insn)
+    body2 = '\n'.join(lines)
+
+    # 重新定位 return（插入一行后偏移全变了，必须重扫）
+    rets2 = [mm for mm in re.finditer(r'^([ \t]*)return-void[ \t]*$', body2, re.M)]
+    call = f'invoke-static {{{new_reg}}}, {DESC}->load({SIG})V'
+    new_body = body2
+    for mm in reversed(rets2):
         indent = mm.group(1)
-        new_body = (new_body[:mm.start()] + f'{indent}{CALL}\n'
+        new_body = (new_body[:mm.start()] + f'{indent}{call}\n'
                     + new_body[mm.start():])
     return (content[:body_start] + new_body + content[body_end:],
-            f'appended x{len(rets)}')
+            f'appended x{len(rets2)} (this→{new_reg})')
 
 
 def install_class(decompiled_dir, apk_path=None):
