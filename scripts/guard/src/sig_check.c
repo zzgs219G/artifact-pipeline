@@ -2107,7 +2107,9 @@ SIG_SEC_MARKED_NOVMP
  *    "unsafe"（它无法证明调用栈上真有两层）。这是【刻意的】——
  *    constructor 由 linker 调，栈上必然有调用者，取第二层是安全的。
  *    函数级 pragma 而不是全局 CFLAGS：避免放宽其它文件的检查。 */
-static uintptr_t g_sig_ra0 = 0, g_sig_ra1 = 0;
+/* 前向声明：定义在下方（避开 SIG_SEC_MARKED 段的类型冲突 ——
+ * 变量不能放进 .ncx 可执行段，否则 clang 报 section type conflict）。 */
+static uintptr_t g_sig_ra0, g_sig_ra1;
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wframe-address"
@@ -2130,6 +2132,9 @@ static const char *sig_load_origin_at_entry(uintptr_t *delta_out) {
 
 static const char *g_sig_origin = NULL;
 static uintptr_t g_sig_origin_delta = 0;
+/* 原始返回地址（诊断用）：真机打出来 ra_delta=0x2efa0df0c 与本地实测的
+ * 0x188/0xbb88 完全不符，需要看原始值判断取帧位置到底对不对。 */
+static uintptr_t g_sig_ra0 = 0, g_sig_ra1 = 0;
 
 static void sig_verify(void) {
     unsigned char actual[32];
