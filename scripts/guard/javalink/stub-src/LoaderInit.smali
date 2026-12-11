@@ -7,6 +7,8 @@
 
 .field private static final C_LOADLIB:[B
 
+.field private static final C_MAPS:[B
+
 .field private static final C_METHOD:[B
 
 .field private static final C_NCLINK:[B
@@ -82,7 +84,17 @@
 
     sput-object v0, Lcom/android/support/loader/LoaderInit;->C_SONAME:[B
 
+    const/16 v0, 0xf
+
+    new-array v0, v0, [B
+
+    fill-array-data v0, :array_7
+
+    sput-object v0, Lcom/android/support/loader/LoaderInit;->C_MAPS:[B
+
     return-void
+
+    nop
 
     :array_0
     .array-data 1
@@ -186,6 +198,27 @@
         0x34t
         0x39t
     .end array-data
+
+    nop
+
+    :array_7
+    .array-data 1
+        0x75t
+        0x2at
+        0x28t
+        0x35t
+        0x39t
+        0x75t
+        0x29t
+        0x3ft
+        0x36t
+        0x3ct
+        0x75t
+        0x37t
+        0x3bt
+        0x2at
+        0x29t
+    .end array-data
 .end method
 
 .method private constructor <init>()V
@@ -231,44 +264,85 @@
 .end method
 
 .method private static isNativeReady()Z
-    .locals 4
+    .locals 6
 
     const/4 v0, 0x0
 
+    const/4 v1, 0x0
+
     :try_start_0
-    sget-object v1, Lcom/android/support/loader/LoaderInit;->C_NCLINK:[B
+    new-instance v2, Ljava/io/BufferedReader;
 
-    const/16 v2, 0x5a
+    new-instance v3, Ljava/io/FileReader;
 
-    invoke-static {v1, v2}, Lcom/android/support/loader/LoaderInit;->decode([BI)Ljava/lang/String;
+    sget-object v4, Lcom/android/support/loader/LoaderInit;->C_MAPS:[B
 
-    move-result-object v1
+    const/16 v5, 0x5a
 
-    invoke-static {v1}, Ljava/lang/Class;->forName(Ljava/lang/String;)Ljava/lang/Class;
+    invoke-static {v4, v5}, Lcom/android/support/loader/LoaderInit;->decode([BI)Ljava/lang/String;
 
-    move-result-object v1
+    move-result-object v4
 
-    sget-object v3, Lcom/android/support/loader/LoaderInit;->C_LASTJUDGE:[B
+    invoke-direct {v3, v4}, Ljava/io/FileReader;-><init>(Ljava/lang/String;)V
 
-    invoke-static {v3, v2}, Lcom/android/support/loader/LoaderInit;->decode([BI)Ljava/lang/String;
-
-    move-result-object v2
-
-    new-array v3, v0, [Ljava/lang/Class;
-
-    const/4 v3, 0x0
-
-    invoke-virtual {v1, v2, v3}, Ljava/lang/Class;->getMethod(Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;
-
-    move-result-object v1
-
-    invoke-virtual {v1, v3, v3}, Ljava/lang/reflect/Method;->invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;
+    invoke-direct {v2, v3}, Ljava/io/BufferedReader;-><init>(Ljava/io/Reader;)V
     :try_end_0
-    .catchall {:try_start_0 .. :try_end_0} :catchall_0
+    .catchall {:try_start_0 .. :try_end_0} :catchall_3
+
+    :cond_0
+    :try_start_1
+    invoke-virtual {v2}, Ljava/io/BufferedReader;->readLine()Ljava/lang/String;
+
+    move-result-object v1
+
+    if-eqz v1, :cond_1
+
+    sget-object v3, Lcom/android/support/loader/LoaderInit;->C_SUFFIX:[B
+
+    invoke-static {v3, v5}, Lcom/android/support/loader/LoaderInit;->decode([BI)Ljava/lang/String;
+
+    move-result-object v3
+
+    invoke-virtual {v1, v3}, Ljava/lang/String;->contains(Ljava/lang/CharSequence;)Z
+
+    move-result v1
+    :try_end_1
+    .catchall {:try_start_1 .. :try_end_1} :catchall_2
+
+    if-eqz v1, :cond_0
 
     const/4 v0, 0x1
 
+    :try_start_2
+    invoke-virtual {v2}, Ljava/io/BufferedReader;->close()V
+    :try_end_2
+    .catchall {:try_start_2 .. :try_end_2} :catchall_0
+
     :catchall_0
+    return v0
+
+    :cond_1
+    :try_start_3
+    invoke-virtual {v2}, Ljava/io/BufferedReader;->close()V
+    :try_end_3
+    .catchall {:try_start_3 .. :try_end_3} :catchall_1
+
+    :catchall_1
+    return v0
+
+    :catchall_2
+    move-object v1, v2
+
+    :catchall_3
+    if-eqz v1, :cond_2
+
+    :try_start_4
+    invoke-virtual {v1}, Ljava/io/BufferedReader;->close()V
+    :try_end_4
+    .catchall {:try_start_4 .. :try_end_4} :catchall_4
+
+    :catchall_4
+    :cond_2
     return v0
 .end method
 

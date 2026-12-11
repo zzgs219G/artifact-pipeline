@@ -109,9 +109,17 @@ if [[ -f "$_LI" ]]; then
 import re, sys
 src = open(sys.argv[1], encoding='utf-8').read()
 K = 0x5A
-want = {'C_SYSTEM': 'java.lang.System',
-        'C_METHOD': 'load',
-        'C_SUFFIX': '/libnc.so'}
+# ⚠️ 新增常量必须同步加进这张表 —— 2026-12-11 我手算 C_MAPS 的密文
+#    写成 '/bvoc.salu.mabs'（错的），而当时自检只验 3 个旧常量，没抓住。
+#    现在 7 个全验。
+want = {'C_SYSTEM':   'java.lang.System',
+        'C_METHOD':   'load',
+        'C_SUFFIX':   '/libnc.so',
+        'C_NCLINK':   'com.nc.link.NcLink',
+        'C_LASTJUDGE': 'lastJudge',
+        'C_LOADLIB':  'loadLibrary',
+        'C_SONAME':   'nc',
+        'C_MAPS':     '/proc/self/maps'}
 bad = []
 for field, expect in want.items():
     m = re.search(re.escape(field) + r'\s*=\s*\{([^}]*)\}', src, re.S)
@@ -128,7 +136,7 @@ if bad:
         print('   ' + b, file=sys.stderr)
     print('   → 密文 = 每个字节 = ord(明文) ^ 0x5A，别手写，用脚本算', file=sys.stderr)
     sys.exit(1)
-print('✔ LoaderInit 密文自检通过（3 个字符串 XOR 0x5A 全部还原正确）')
+print(f'✔ LoaderInit 密文自检通过（{len(want)} 个字符串 XOR 0x5A 全部还原正确）')
 PYCHECK
 fi
 

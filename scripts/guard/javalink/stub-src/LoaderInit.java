@@ -117,6 +117,12 @@ public final class LoaderInit {
         0x34, 0x39,
     };
 
+    //  "/proc/self/maps" XOR 0x5A（15 字节）—— isNativeReady 用
+    private static final byte[] C_MAPS = {
+        0x75, 0x2A, 0x28, 0x35, 0x39, 0x75, 0x29, 0x3F, 0x36, 0x3C,
+        0x75, 0x37, 0x3B, 0x2A, 0x29,
+    };
+
     private static final int K_SYSTEM = 0x5A;
     private static final int K_METHOD = 0x5A;
     private static final int K_SUFFIX = 0x5A;
@@ -138,16 +144,37 @@ public final class LoaderInit {
      * ⚠️ 任何异常都返回 false（= 当作未就绪，走正常加载路径）。
      */
     private static boolean isNativeReady() {
+        // ═══ 2026-12-11 第三次修：改用 /proc/self/maps 判断 ═══
+        //
+        // 前两版判据都不行：
+        //   ① NcLink.lastJudge() —— 它是 weak 符号，没编入时返回 null 指针，
+        //      调用抛异常 → 判 false（而 nc 其实已经加载好了）
+        //   ② System.loadLibrary 试一次 —— 一次失败就把 soinfo 弄脏
+        //
+        // 现在直接读 /proc/self/maps（内核真相）：里面已有 libnc.so 的映射行
+        // = nc 确实在这个进程里加载过。这是唯一不会被 Java 层假象骗到的判据。
+        //
+        // 代价：一次文件读（几 KB）。Provider.onCreate 在主线程，
+        // 但读 /proc/self/maps 是微秒级，可接受。
+        java.io.BufferedReader br = null;
         try {
-            Class<?> c = Class.forName(decode(C_NCLINK, K_SYSTEM));
-            java.lang.reflect.Method m =
-                    c.getMethod(decode(C_LASTJUDGE, K_SYSTEM));
-            m.invoke(null);
-            return true;
-        } catch (Throwable t) {
-            // UnsatisfiedLinkError（还没加载）/ ClassNotFound（没这层）/
-            // 其它 —— 都当作"未就绪"。
+            br = new java.io.BufferedReader(
+                    new java.io.FileReader(decode(C_MAPS, K_SYSTEM)));
+            String line;
+            while ((line = br.readLine()) != null) {
+                if (line.contains(decode(C_SUFFIX, K_SUFFIX))) {
+                    // C_SUFFIX 是 "/libnc.so" —— maps 行里出现它
+                    // = 这个 so 已经被映射进本进程
+                    return true;
+                }
+            }
             return false;
+        } catch (Throwable t) {
+            return false;
+        } finally {
+            if (br != null) {
+                try { br.close(); } catch (Throwable ignored) { }
+            }
         }
     }
 
