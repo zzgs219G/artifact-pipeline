@@ -872,6 +872,13 @@ def main() -> int:
                     help="【默认已开】第③层：反射 + 字符串加密加载 nc")
     ap.add_argument("--no-reflect-load", dest="reflect_load", action="store_false",
                     help="关掉第③层（对比排查用）")
+    # 2026-12-11：验证第③层能否独立兜底时必须能关掉第①层。
+    # 不加这个开关就只能手工改 dex（麻烦且易错 —— 试过一次，还得重签名）。
+    ap.add_argument("--loadlib", dest="loadlib", action="store_true",
+                    default=None,
+                    help="【默认已开】第①层：dex 插桩 System.loadLibrary(\"nc\")")
+    ap.add_argument("--no-loadlib", dest="loadlib", action="store_false",
+                    help="关掉第①层（仅用于验证第③层能否独立兜底，不要用于生产）")
 
     g = ap.add_argument_group("模块勾选")
     g.add_argument("--sigcheck", action="store_true", help="签名校验")
@@ -1198,6 +1205,9 @@ def _do_build(args, config, token, key, base_name):
         payload["hide_load"] = args.hide_load
     if getattr(args, "reflect_load", None) is not None:
         payload["reflect_load"] = args.reflect_load
+    # loadlib（2026-12-11）：第①层开关，仅用于验证第③层独立兜底能力。
+    if getattr(args, "loadlib", None) is not None:
+        payload["loadlib"] = args.loadlib
     if args.abi:
         # 单 ABI 是本地/CI 调试专用的加速开关，只在 --direct 模式有意义
         # （relay 侧只转发它认识的字段，新参数会被静默丢弃）。
