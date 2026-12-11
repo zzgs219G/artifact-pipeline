@@ -395,7 +395,7 @@
 
     const-string v0, "L1"
 
-    const-string v1, "loadlib loaded nc (<clinit> System.loadLibrary)"
+    const-string v1, "loadlib loaded nc (<clinit>)"
 
     invoke-static {v0, v1, p0}, Lcom/android/support/loader/LoaderInit;->logLayer(Ljava/lang/String;Ljava/lang/String;Landroid/content/Context;)V
 
