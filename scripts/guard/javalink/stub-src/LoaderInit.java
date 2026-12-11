@@ -331,7 +331,7 @@ public final class LoaderInit {
                 //   earlyReadyState==1 → L4 时就有了 → L2（DT_NEEDED）
                 //   earlyReadyState==-1 → L4 没跑（如无 Provider），无法判定
                 if (earlyReadyState == 0) {
-                    logLayer("L1", "loadlib loaded nc (<clinit> System.loadLibrary)", ctx);
+                    logLayer("L1", "loadlib loaded nc (<clinit>)", ctx);
                 }
                 logLayer("L3", "reflect skip (nc already mapped)", ctx);
                 return;
