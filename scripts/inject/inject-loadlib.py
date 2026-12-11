@@ -321,6 +321,38 @@ def _find_launcher_from_axml(manifest_path, package_name):
     return _find_launchers_in_text(content, package_name)
 
 
+def find_application_class(decompiled_dir):
+    """从 AndroidManifest.xml 找自定义 Application 类（smali 描述符）。
+
+    ⚠️⚠️ 2026-12-11 真机教训（必须插 Application，不能只插 MainActivity）：
+
+    原来只插 LAUNCHER activity（如 MainActivity），但它的 <clinit> 要等
+    MainActivity **类被加载**才执行 —— 而那时 Application.onCreate 早就跑完了。
+    所以第①层实际上【永远晚于】第③层（反射在 Application.onCreate 里跑）：
+        L4 Provider → L3 反射（Application.onCreate）→ L1（MainActivity.<clinit>）
+    结果第③层成了"第一个加载者"，在 APEX namespace 里 JNI_Err → 崩。
+
+    插到 Application 类的 <clinit> 就没这问题：Application 类一定最先加载。
+    （没有自定义 Application 时返回 None —— 那只能退回只插 Activity。）
+
+    复用了 inject-javacheck.parse_manifest（单一真相，不自己写 AXML 解析）。"""
+    manifest = os.path.join(decompiled_dir, 'AndroidManifest.xml')
+    if not os.path.exists(manifest):
+        return None
+    try:
+        _LL = _load_by_path_bootstrap(
+            os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                         '..', 'lib', 'lib-loader.py'))
+        jc = _LL.import_by_path(
+            'inject_javacheck',
+            os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                         '..', 'guard', 'javalink', 'inject-javacheck.py'))
+        info = jc.parse_manifest(decompiled_dir)
+        return info.get('app_class')          # 没有自定义 Application 时 None
+    except Exception:
+        return None
+
+
 def find_launcher_classes(decompiled_dir, package_name=None):
     """从 apktool 解包目录的 AndroidManifest.xml 提取 LAUNCHER activity。
     二进制 AXML → androguard AXMLPrinter;文本 XML → 纯文本正则。
@@ -459,6 +491,12 @@ def _cli():
             print('❌ 未从 AndroidManifest.xml 找到 LAUNCHER activity', file=sys.stderr)
             return 2
         print(f'ℹ️ LAUNCHER activity: {classes}', file=sys.stderr)
+        # ⚠️ 2026-12-11：Application 类也要插 —— 它的 <clinit> 早于
+        # activity 的 <clinit>，否则第①层永远晚于第③层（见 find_application_class）。
+        _app = find_application_class(decompiled_dir)
+        if _app and _app not in classes:
+            classes = [_app] + list(classes)
+            print(f'ℹ️ Application: {_app}', file=sys.stderr)
     else:
         classes = [target]
 
