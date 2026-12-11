@@ -221,6 +221,13 @@ NC_HIDE_LOAD="${NC_HIDE_LOAD:-1}"
 #   密文以 byte[] 的 .array-data 形式存在，strings 扫不到。
 #   · **默认开启**（同上）。排查时 NC_REFLECT_LOAD=0 关掉。
 NC_REFLECT_LOAD="${NC_REFLECT_LOAD:-1}"
+# NC_PROVIDER_LOAD（2026-12-11）：第四层兜底 —— AXML 注册 ContentProvider。
+#   与前三层的本质区别：它活**在 AndroidManifest.xml 里**，不在 dex 里。
+#   前三层删 dex 里几条 invoke 就全没了；本层必须动 manifest，且删不干净
+#   会留下可检测的不一致（声明了类不在 / 类在没声明）。
+#   **执行时机最早**（系统先装 Provider，再初始化 Application）。
+#   · 默认开启。排查时 NC_PROVIDER_LOAD=0 关掉。
+NC_PROVIDER_LOAD="${NC_PROVIDER_LOAD:-1}"
 WANT_PROFILEABLE=${WANT_PROFILEABLE:-0}   # 调试开关（2026-11-26）：注入 profileable，开 shell 采样许可。env 或 --profileable 均可
 PACKER_SMALLER=0   # 报错四十三:--packer-smaller(体积优化)→ 环境变量传 packer.sh
 DPT_EXTRA_ARGS_TEXT=""  # 通用 dpt 参数通道(报错四十三后方向调整):自由文本,空格分隔
@@ -3307,6 +3314,32 @@ if [[ "$NC_REFLECT_LOAD" == "1" ]]; then
       exit 1
     fi
     log_warn "NC_REFLECT_LOAD=1 但本组合无 so / 无 LAUNCHER，跳过第三层（符合预期）"
+  fi
+fi
+
+# ── 第④层：AXML 注册 ContentProvider（2026-12-11）──────────────────
+# ⚠️ 必须排在第③层【之后】：本层复用第③层的 LoaderInit.load(Context)，
+#    不重复实现加载逻辑（so 路径拼接/反射/幂等都在那边，单一真相）。
+#
+# 为什么这一层值得单独立：前三层全在 dex 里，删几条 invoke 就没了。
+# 本层在 AndroidManifest.xml 里 —— 删它必须动 manifest，而且删不干净会
+# 留下可检测的不一致（声明了类不在 → 启动即崩；类在没声明 → 可扫出来）。
+# 执行时机也最早：系统先安装 Provider，再初始化 Application。
+if [[ "$NC_PROVIDER_LOAD" == "1" ]]; then
+  echo ""
+  echo "📦 NC_PROVIDER_LOAD=1：注入第四层兜底（AXML 注册 ContentProvider）"
+  _pv_rc=0
+  python3 "$ROOT/scripts/inject/inject-provider-load.py" "$WORK/decompiled" \
+      --apk "$IN_APK" || _pv_rc=$?
+  if [[ $_pv_rc -ne 0 ]]; then
+    # 与第③层同一判断：有 so 的组合必然有 manifest，注入失败是真缺口。
+    # 纯 dex 组合 / 桩环境（假 manifest）→ 跳过是预期。
+    if [[ $WANT_SIGCHECK -eq 1 || $WANT_TRANSPILE -eq 1 || $WANT_ENVCHECK -eq 1 \
+          || $WANT_NATIVE_STUB -eq 1 ]]; then
+      log_err "NC_PROVIDER_LOAD=1 但注入失败（rc=$_pv_rc）——本组合有 so，构建终止"
+      exit 1
+    fi
+    log_warn "NC_PROVIDER_LOAD=1 但本次无 so / manifest 不可用，跳过第四层（符合预期）"
   fi
 fi
 
