@@ -359,14 +359,38 @@ public final class LoaderInit {
             //    教训：**loadLibrary 和 System.load 的 namespace 语义完全不同**，
             //    不能为了「少一次失败」就把 loadLibrary 放前面 —— 它失败后
             //    还会污染 soinfo，让后续 Guard 的 loadLibrary 也失败。
-            String sysName = decode(C_SYSTEM, K_SYSTEM);
-            String methodName = decode(C_METHOD, K_METHOD);
-            String suffix = decode(C_SUFFIX, K_SUFFIX);
+            // ═══ 2026-12-12 真机实测：必须【直接调用】，不能反射 ═══
+            //
+            // 对比同一个包、同样只剩第③层时的两种写法：
+            //
+            //   反射调用：  Load libnc.so using APEX ns
+            //              for caller core-oj.jar          ← 错的 ns
+            //              → JNI_ERR from JNI_OnLoad → kill
+            //
+            //   直接调用：  Load libnc.so using class loader ns clns-10
+            //              caller=base.apk                 ← 正确的 ns ✅
+            //
+            // 根因：ART 按【调用栈顶的 ClassLoader】选 namespace。反射时栈顶是
+            // java.lang.reflect.Method（core-oj.jar 的类）→ 选 APEX ns；直接调时
+            // 栈顶是本类（App 的类）→ 选 App 的 clns-* ns → 能看到 NcLink。
+            //
+            // 所以：字符串仍然加密（静态隐蔽性不丢），但调用方式改成直接。
+            // 代价：dex 里会出现 System.load 的符号引用（不是字符串，静态扫描
+            // 要反汇编才看得到，比明文字符串弱一点，但功能优先）。
 
-            Class<?> sysCls = Class.forName(sysName);
-            java.lang.reflect.Method m =
-                    sysCls.getMethod(methodName, String.class);
-            m.invoke(null, dir + suffix);
+            // ⚠️ 先试 loadLibrary（system.loadLibrary 也走 caller 的 ns，
+            //    但需要 so 在 nativeLibraryDir 里；我们的 so 在）
+            // 还是用 System.load(绝对路径) —— 它不走 soname 解析，更稳。
+            String suffix = decode(C_SUFFIX, K_SUFFIX);
+            try {
+                // 直接调用：栈顶是本类 → ART 用 App 的 ClassLoader → 正确 ns
+                System.load(dir + suffix);
+            } catch (Throwable t2) {
+                // 直接调用失败 —— 记录但不抛（兜底层失败不该把宿主搞崩）
+                android.util.Log.w(decode(C_SONAME, K_SYSTEM),
+                        "direct load failed: " + t2.getClass().getName()
+                                + ": " + t2.getMessage());
+            }
         } catch (Throwable t) {
             // 故意吞掉（兜底层失败不该把宿主搞崩），但要留下痕迹。
             //
