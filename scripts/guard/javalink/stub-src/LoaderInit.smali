@@ -365,14 +365,14 @@
 
     if-eqz v3, :cond_2
 
-    const-string v1, "skip (nc already mapped)"
+    const-string v1, "\u23ed\ufe0f \u8df3\u8fc7\uff08nc \u5df2\u52a0\u8f7d\uff0c\u4e0d\u662f\u672c\u5c42\u5e72\u7684\uff09"
 
     invoke-static {p1, v1, p0}, Lcom/android/support/loader/LoaderInit;->logLayer(Ljava/lang/String;Ljava/lang/String;Landroid/content/Context;)V
 
     return-void
 
     :cond_2
-    const-string v3, "LOADING nc via System.load"
+    const-string v3, "\u2705 \u672c\u5c42\u6b63\u5728\u52a0\u8f7d nc"
 
     invoke-static {p1, v3, p0}, Lcom/android/support/loader/LoaderInit;->logLayer(Ljava/lang/String;Ljava/lang/String;Landroid/content/Context;)V
 
@@ -553,46 +553,27 @@
 .end method
 
 .method static logEarlyLayers(Landroid/content/Context;Ljava/lang/String;)V
-    .locals 4
-
-    const-string v0, "nc already loaded before "
-
-    const-string v1, "nc absent when "
+    .locals 2
 
     :try_start_0
     invoke-static {}, Lcom/android/support/loader/LoaderInit;->isNativeReady()Z
 
-    move-result v2
+    move-result v0
     :try_end_0
     .catchall {:try_start_0 .. :try_end_0} :catchall_0
 
-    const-string v3, "L12"
+    const-string v1, "early"
 
-    if-eqz v2, :cond_0
+    if-eqz v0, :cond_0
 
     :try_start_1
-    new-instance v1, Ljava/lang/StringBuilder;
-
-    invoke-direct {v1, v0}, Ljava/lang/StringBuilder;-><init>(Ljava/lang/String;)V
-
-    invoke-virtual {v1, p1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
-
-    invoke-virtual {v1}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
-
-    move-result-object p1
-
-    invoke-static {v3, p1, p0}, Lcom/android/support/loader/LoaderInit;->logLayer(Ljava/lang/String;Ljava/lang/String;Landroid/content/Context;)V
-
-    return-void
-
-    :cond_0
     new-instance v0, Ljava/lang/StringBuilder;
 
-    invoke-direct {v0, v1}, Ljava/lang/StringBuilder;-><init>(Ljava/lang/String;)V
+    invoke-direct {v0}, Ljava/lang/StringBuilder;-><init>()V
 
     invoke-virtual {v0, p1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
 
-    const-string p1, " runs"
+    const-string p1, " \u4e4b\u524d nc \u5df2\u88ab\u52a0\u8f7d\uff08\u53ef\u80fd\u662f \u2460\u6216\u2461\uff0c\u770b src=\uff09"
 
     invoke-virtual {v0, p1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
 
@@ -600,7 +581,26 @@
 
     move-result-object p1
 
-    invoke-static {v3, p1, p0}, Lcom/android/support/loader/LoaderInit;->logLayer(Ljava/lang/String;Ljava/lang/String;Landroid/content/Context;)V
+    invoke-static {v1, p1, p0}, Lcom/android/support/loader/LoaderInit;->logLayer(Ljava/lang/String;Ljava/lang/String;Landroid/content/Context;)V
+
+    return-void
+
+    :cond_0
+    new-instance v0, Ljava/lang/StringBuilder;
+
+    invoke-direct {v0}, Ljava/lang/StringBuilder;-><init>()V
+
+    invoke-virtual {v0, p1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+
+    const-string p1, " \u6267\u884c\u65f6 nc \u8fd8\u6ca1\u52a0\u8f7d"
+
+    invoke-virtual {v0, p1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+
+    invoke-virtual {v0}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+
+    move-result-object p1
+
+    invoke-static {v1, p1, p0}, Lcom/android/support/loader/LoaderInit;->logLayer(Ljava/lang/String;Ljava/lang/String;Landroid/content/Context;)V
     :try_end_1
     .catchall {:try_start_1 .. :try_end_1} :catchall_0
 
