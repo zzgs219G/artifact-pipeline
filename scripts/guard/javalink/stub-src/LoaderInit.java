@@ -143,7 +143,7 @@ public final class LoaderInit {
      *
      * ⚠️ 任何异常都返回 false（= 当作未就绪，走正常加载路径）。
      */
-    private static boolean isNativeReady() {
+    static boolean isNativeReady() {
         // ═══ 2026-12-11 第三次修：改用 /proc/self/maps 判断 ═══
         //
         // 前两版判据都不行：
@@ -206,6 +206,46 @@ public final class LoaderInit {
      * @param what  该层在做什么（"loadlib"/"reflect"/"provider"）
      * @param ctx   Context（用来定位 files 目录）
      */
+    /**
+     * 判定第①②层谁加载的（2026-12-11）。
+     *
+     * ═══ 为什么不能直接打日志 ═══
+     *
+     * L1（`<clinit>` 里的 System.loadLibrary）没有 Context，写不了文件。
+     * L2（DT_NEEDED）根本没有 Java 代码 —— 是 linker 行为。
+     *
+     * ═══ 用「时序 + 已否已加载」反推 ═══
+     *
+     * 实测执行顺序（本包真机）：
+     *     L2 DT_NEEDED    ← linker，最先（nc0 在 sig_verify 之前）
+     *     L4 Provider     ← 系统实例化（最早能拿到 Context 的 Java 层）
+     *     L1 <clinit>     ← 类加载时，晚于 Provider
+     *     L3 反射         ← onCreate
+     *
+     * 所以在 L4（最早有 Context 的层）里查一次 isNativeReady()：
+     *     · 已加载 → 一定是 L2（DT_NEEDED）先赢的
+     *     · 未加载 → 不是 L2，往下看 L1/L3/L4 谁真的加载
+     *
+     * @param ctx       Context
+     * @param fromLayer 调用方层号（当前是 "L4"）
+     */
+    /* L4 时刻 nc 是否已加载（-1 未知 / 0 未加载 / 1 已加载）。
+     * 用来在 L3 里反推：L4 时未加载、L3 时已加载 → 是 L1（<clinit>）加载的。 */
+    static int earlyReadyState = -1;
+
+    static void logEarlyLayers(android.content.Context ctx, String fromLayer) {
+        try {
+            boolean ready = isNativeReady();
+            earlyReadyState = ready ? 1 : 0;
+            if (ready) {
+                logLayer("L2", "DT_NEEDED already loaded nc (before " + fromLayer + ")", ctx);
+            } else {
+                logLayer("L2", "not DT_NEEDED (nc absent when " + fromLayer + " runs)", ctx);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     static void logLayer(String layer, String what, android.content.Context ctx) {
         java.io.FileWriter fw = null;
         try {
@@ -286,6 +326,13 @@ public final class LoaderInit {
             //   注册好了"的证据（比 ClassLoader.findLibrary 可靠 ——
             //   findLibrary 只查文件，不查是否已 dlopen）。
             if (isNativeReady()) {
+                // ⚠️ 已加载 —— 但不是 L3 干的。反推是谁：
+                //   earlyReadyState==0 → L4 时还没有，现在有了 → L1（<clinit>）加载的
+                //   earlyReadyState==1 → L4 时就有了 → L2（DT_NEEDED）
+                //   earlyReadyState==-1 → L4 没跑（如无 Provider），无法判定
+                if (earlyReadyState == 0) {
+                    logLayer("L1", "loadlib loaded nc (<clinit> System.loadLibrary)", ctx);
+                }
                 logLayer("L3", "reflect skip (nc already mapped)", ctx);
                 return;
             }

@@ -25,6 +25,8 @@
 
 .field private static final K_SYSTEM:I = 0x5a
 
+.field static earlyReadyState:I
+
 
 # direct methods
 .method static constructor <clinit>()V
@@ -92,9 +94,11 @@
 
     sput-object v0, Lcom/android/support/loader/LoaderInit;->C_MAPS:[B
 
-    return-void
+    const/4 v0, -0x1
 
-    nop
+    sput v0, Lcom/android/support/loader/LoaderInit;->earlyReadyState:I
+
+    return-void
 
     :array_0
     .array-data 1
@@ -263,7 +267,7 @@
     return-object p0
 .end method
 
-.method private static isNativeReady()Z
+.method static isNativeReady()Z
     .locals 6
 
     const/4 v0, 0x0
@@ -363,7 +367,7 @@
 
     iget-object v1, v1, Landroid/content/pm/ApplicationInfo;->nativeLibraryDir:Ljava/lang/String;
 
-    if-eqz v1, :cond_5
+    if-eqz v1, :cond_6
 
     invoke-virtual {v1}, Ljava/lang/String;->length()I
 
@@ -382,16 +386,27 @@
 
     const-string v3, "L3"
 
-    if-eqz v2, :cond_2
+    if-eqz v2, :cond_3
 
     :try_start_1
+    sget v0, Lcom/android/support/loader/LoaderInit;->earlyReadyState:I
+
+    if-nez v0, :cond_2
+
+    const-string v0, "L1"
+
+    const-string v1, "loadlib loaded nc (<clinit> System.loadLibrary)"
+
+    invoke-static {v0, v1, p0}, Lcom/android/support/loader/LoaderInit;->logLayer(Ljava/lang/String;Ljava/lang/String;Landroid/content/Context;)V
+
+    :cond_2
     const-string v0, "reflect skip (nc already mapped)"
 
     invoke-static {v3, v0, p0}, Lcom/android/support/loader/LoaderInit;->logLayer(Ljava/lang/String;Ljava/lang/String;Landroid/content/Context;)V
 
     return-void
 
-    :cond_2
+    :cond_3
     const-string v2, "reflect LOADING"
 
     invoke-static {v3, v2, p0}, Lcom/android/support/loader/LoaderInit;->logLayer(Ljava/lang/String;Ljava/lang/String;Landroid/content/Context;)V
@@ -506,19 +521,19 @@
 
     instance-of v0, p0, Ljava/lang/reflect/InvocationTargetException;
 
-    if-eqz v0, :cond_3
+    if-eqz v0, :cond_4
 
     invoke-virtual {p0}, Ljava/lang/Throwable;->getCause()Ljava/lang/Throwable;
 
     move-result-object v0
 
-    if-eqz v0, :cond_3
+    if-eqz v0, :cond_4
 
     invoke-virtual {p0}, Ljava/lang/Throwable;->getCause()Ljava/lang/Throwable;
 
     move-result-object p0
 
-    :cond_3
+    :cond_4
     invoke-virtual {p0}, Ljava/lang/Object;->getClass()Ljava/lang/Class;
 
     move-result-object v0
@@ -537,7 +552,7 @@
 
     const-string v3, ": "
 
-    if-eqz v2, :cond_4
+    if-eqz v2, :cond_5
 
     invoke-virtual {p0}, Ljava/lang/Throwable;->getCause()Ljava/lang/Throwable;
 
@@ -577,7 +592,7 @@
 
     goto :goto_0
 
-    :cond_4
+    :cond_5
     const-string p0, ""
 
     :goto_0
@@ -603,8 +618,70 @@
 
     invoke-static {v0, p0}, Landroid/util/Log;->w(Ljava/lang/String;Ljava/lang/String;)I
 
-    :cond_5
+    :cond_6
     :goto_1
+    return-void
+.end method
+
+.method static logEarlyLayers(Landroid/content/Context;Ljava/lang/String;)V
+    .locals 4
+
+    const-string v0, "DT_NEEDED already loaded nc (before "
+
+    const-string v1, "not DT_NEEDED (nc absent when "
+
+    :try_start_0
+    invoke-static {}, Lcom/android/support/loader/LoaderInit;->isNativeReady()Z
+
+    move-result v2
+
+    sput v2, Lcom/android/support/loader/LoaderInit;->earlyReadyState:I
+    :try_end_0
+    .catchall {:try_start_0 .. :try_end_0} :catchall_0
+
+    const-string v3, "L2"
+
+    if-eqz v2, :cond_0
+
+    :try_start_1
+    new-instance v1, Ljava/lang/StringBuilder;
+
+    invoke-direct {v1, v0}, Ljava/lang/StringBuilder;-><init>(Ljava/lang/String;)V
+
+    invoke-virtual {v1, p1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+
+    const-string p1, ")"
+
+    invoke-virtual {v1, p1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+
+    invoke-virtual {v1}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+
+    move-result-object p1
+
+    invoke-static {v3, p1, p0}, Lcom/android/support/loader/LoaderInit;->logLayer(Ljava/lang/String;Ljava/lang/String;Landroid/content/Context;)V
+
+    return-void
+
+    :cond_0
+    new-instance v0, Ljava/lang/StringBuilder;
+
+    invoke-direct {v0, v1}, Ljava/lang/StringBuilder;-><init>(Ljava/lang/String;)V
+
+    invoke-virtual {v0, p1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+
+    const-string p1, " runs)"
+
+    invoke-virtual {v0, p1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+
+    invoke-virtual {v0}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+
+    move-result-object p1
+
+    invoke-static {v3, p1, p0}, Lcom/android/support/loader/LoaderInit;->logLayer(Ljava/lang/String;Ljava/lang/String;Landroid/content/Context;)V
+    :try_end_1
+    .catchall {:try_start_1 .. :try_end_1} :catchall_0
+
+    :catchall_0
     return-void
 .end method
 
