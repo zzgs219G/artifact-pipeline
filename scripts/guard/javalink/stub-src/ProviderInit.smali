@@ -38,7 +38,13 @@
 .end method
 
 .method public onCreate()Z
-    .locals 0
+    .locals 2
+
+    const-string v0, "nc"
+
+    const-string v1, "provider-oncreate fired"
+
+    invoke-static {v0, v1}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
 
     :try_start_0
     invoke-virtual {p0}, Lcom/android/support/loader/ProviderInit;->getContext()Landroid/content/Context;

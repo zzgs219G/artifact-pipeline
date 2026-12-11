@@ -377,12 +377,25 @@
     invoke-static {}, Lcom/android/support/loader/LoaderInit;->isNativeReady()Z
 
     move-result v1
+    :try_end_0
+    .catchall {:try_start_0 .. :try_end_0} :catchall_1
+
+    const-string v2, "nc"
 
     if-eqz v1, :cond_2
 
-    goto/16 :goto_1
+    :try_start_1
+    const-string p0, "loaderinit skip (nc already mapped)"
+
+    invoke-static {v2, p0}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
+
+    return-void
 
     :cond_2
+    const-string v1, "loaderinit load start"
+
+    invoke-static {v2, v1}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
+
     sget-object v1, Lcom/android/support/loader/LoaderInit;->C_LOADLIB:[B
 
     const/16 v2, 0x5a
@@ -396,8 +409,8 @@
     invoke-static {v3, v2}, Lcom/android/support/loader/LoaderInit;->decode([BI)Ljava/lang/String;
 
     move-result-object v3
-    :try_end_0
-    .catchall {:try_start_0 .. :try_end_0} :catchall_1
+    :try_end_1
+    .catchall {:try_start_1 .. :try_end_1} :catchall_1
 
     const/4 v4, 0x0
 
@@ -405,7 +418,7 @@
 
     const/4 v6, 0x1
 
-    :try_start_1
+    :try_start_2
     sget-object v7, Lcom/android/support/loader/LoaderInit;->C_SYSTEM:[B
 
     invoke-static {v7, v2}, Lcom/android/support/loader/LoaderInit;->decode([BI)Ljava/lang/String;
@@ -429,13 +442,13 @@
     move-result-object v3
 
     invoke-virtual {v1, v4, v3}, Ljava/lang/reflect/Method;->invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;
-    :try_end_1
-    .catchall {:try_start_1 .. :try_end_1} :catchall_0
+    :try_end_2
+    .catchall {:try_start_2 .. :try_end_2} :catchall_0
 
     return-void
 
     :catchall_0
-    :try_start_2
+    :try_start_3
     sget-object v1, Lcom/android/support/loader/LoaderInit;->C_SYSTEM:[B
 
     invoke-static {v1, v2}, Lcom/android/support/loader/LoaderInit;->decode([BI)Ljava/lang/String;
@@ -483,8 +496,8 @@
     move-result-object p0
 
     invoke-virtual {v0, v4, p0}, Ljava/lang/reflect/Method;->invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;
-    :try_end_2
-    .catchall {:try_start_2 .. :try_end_2} :catchall_1
+    :try_end_3
+    .catchall {:try_start_3 .. :try_end_3} :catchall_1
 
     goto :goto_1
 
