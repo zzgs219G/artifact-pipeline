@@ -879,6 +879,12 @@ def main() -> int:
                     help="【默认已开】第①层：dex 插桩 System.loadLibrary(\"nc\")")
     ap.add_argument("--no-loadlib", dest="loadlib", action="store_false",
                     help="关掉第①层（仅用于验证第③层能否独立兜底，不要用于生产）")
+    # 2026-12-12：四层加载链的每一层都要能单独关 —— 否则没法验证「某层独立兜底」。
+    ap.add_argument("--provider-load", dest="provider_load", action="store_true",
+                    default=None,
+                    help="【默认已开】第④层：AXML 注册 ContentProvider")
+    ap.add_argument("--no-provider-load", dest="provider_load", action="store_false",
+                    help="关掉第④层（验证其它层独立兜底用）")
 
     g = ap.add_argument_group("模块勾选")
     g.add_argument("--sigcheck", action="store_true", help="签名校验")
@@ -1208,6 +1214,8 @@ def _do_build(args, config, token, key, base_name):
     # loadlib（2026-12-11）：第①层开关，仅用于验证第③层独立兜底能力。
     if getattr(args, "loadlib", None) is not None:
         payload["loadlib"] = args.loadlib
+    if getattr(args, "provider_load", None) is not None:
+        payload["provider_load"] = args.provider_load
     if args.abi:
         # 单 ABI 是本地/CI 调试专用的加速开关，只在 --direct 模式有意义
         # （relay 侧只转发它认识的字段，新参数会被静默丢弃）。

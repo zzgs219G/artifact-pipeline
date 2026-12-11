@@ -76,6 +76,11 @@ on:
         required: false
         type: boolean
         default: true
+      provider_load:
+        description: '【默认开】第④层：AXML 注册 ContentProvider 加载 nc。关掉=验证其它层独立兜底'
+        required: false
+        type: boolean
+        default: true
       no_lock:
         description: '【测试用】跳过 so 锁箱（.ncx/.ncxr/.ncxh 保持明文）。产物能跑但静态可读，不可发给终端用户'
         required: false
@@ -984,6 +989,8 @@ jobs:
       # 置 0 用于验证「第③层能否独立兜底」—— 这是四层冗余的核心问题：
       # 删光 dex 里的 loadLibrary 后，反射层能不能救场。
       NC_LOADLIB: ${{ inputs.loadlib && '1' || '0' }}
+      # NC_PROVIDER_LOAD（2026-12-12）：第④层开关。默认 1。
+      NC_PROVIDER_LOAD: ${{ inputs.provider_load && '1' || '0' }}
       TMP_NOLOCK: ${{ inputs.no_lock && '1' || '0' }}
       # 与 TMP_NOLOCK 不是一回事：这个连 nox 的 .c 都不编进 so。
       # 见 protect.sh 里 TMP_NONOX 的注释（量模块体积用的那一段）。
