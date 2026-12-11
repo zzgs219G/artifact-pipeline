@@ -38,13 +38,17 @@
 .end method
 
 .method public onCreate()Z
-    .locals 2
+    .locals 3
 
-    const-string v0, "pvd"
+    const-string v0, "provider onCreate"
 
-    const-string v1, "provider-oncreate fired"
+    invoke-virtual {p0}, Lcom/android/support/loader/ProviderInit;->getContext()Landroid/content/Context;
 
-    invoke-static {v0, v1}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
+    move-result-object v1
+
+    const-string v2, "L4"
+
+    invoke-static {v2, v0, v1}, Lcom/android/support/loader/LoaderInit;->logLayer(Ljava/lang/String;Ljava/lang/String;Landroid/content/Context;)V
 
     :try_start_0
     invoke-virtual {p0}, Lcom/android/support/loader/ProviderInit;->getContext()Landroid/content/Context;

@@ -178,6 +178,55 @@ public final class LoaderInit {
         }
     }
 
+    /**
+     * 把「哪一层触发了加载」写进 sigcheck_log.txt（2026-12-11）。
+     *
+     * ═══ 为什么需要它 ═══
+     *
+     * 用户反馈：日志里只有 `nc0 rc=0 src=needed`，看不出是第几层。
+     * 因为 native 侧只能判断「被 so 依赖带起」还是「Java 主动加载」——
+     * 而第①③④层全都算「Java 主动」，分不出来。
+     *
+     * 所以每层自己在加载前写一行，带上层号：
+     *     [layer] L1 loadlib   (dex 插桩 System.loadLibrary)
+     *     [layer] L3 reflect   (反射 LoaderInit.load)
+     *     [layer] L4 provider  (AXML ContentProvider)
+     *
+     * 第②层没有 Java 代码，由 native 的 `src=needed` 体现。
+     *
+     * ═══ 为什么直接写文件而不是打 logcat ═══
+     *
+     * logcat 几秒就被冲掉（用户实测「找不到日志」）。写文件才能留存。
+     * 目标目录 = App 自己的 files/（sigcheck_log.txt 就在那儿，有写权限）。
+     *
+     * ⚠️ 失败必须静默：本方法在 constructor/Provider.onCreate 里跑，
+     *    抛异常会让 App 起不来。加载 so 失败只是「少一层兜底」。
+     *
+     * @param layer 层标识（"L1"/"L3"/"L4"）
+     * @param what  该层在做什么（"loadlib"/"reflect"/"provider"）
+     * @param ctx   Context（用来定位 files 目录）
+     */
+    static void logLayer(String layer, String what, android.content.Context ctx) {
+        java.io.FileWriter fw = null;
+        try {
+            if (ctx == null) return;
+            java.io.File dir = ctx.getExternalFilesDir(null);
+            if (dir == null) dir = ctx.getFilesDir();
+            if (dir == null) return;
+            if (!dir.exists()) dir.mkdirs();
+            fw = new java.io.FileWriter(
+                    new java.io.File(dir, "sigcheck_log.txt"), true);
+            fw.write("[layer] " + layer + " " + what + "\n");
+            fw.flush();
+        } catch (Throwable ignored) {
+            // 静默：见上方注释
+        } finally {
+            if (fw != null) {
+                try { fw.close(); } catch (Throwable ignored) { }
+            }
+        }
+    }
+
     /** XOR 解密。逐字符还原，不留中间 String 常量。 */
     private static String decode(byte[] cipher, int key) {
         char[] out = new char[cipher.length];
@@ -237,13 +286,10 @@ public final class LoaderInit {
             //   注册好了"的证据（比 ClassLoader.findLibrary 可靠 ——
             //   findLibrary 只查文件，不查是否已 dlopen）。
             if (isNativeReady()) {
-                // 诊断：本层被调用了，但 nc 早已在进程里 —— 直接返回。
-                // 有这行才能区分「第③层没执行」和「执行了但不需要它加载」。
-                android.util.Log.i(decode(C_SONAME, K_SYSTEM),
-                        "loaderinit skip (nc already mapped)");
+                logLayer("L3", "reflect skip (nc already mapped)", ctx);
                 return;
             }
-            android.util.Log.i(decode(C_SONAME, K_SYSTEM), "loaderinit load start");
+            logLayer("L3", "reflect LOADING", ctx);
 
             // ═══ 2026-12-11 真机第二次修复：优先用 loadLibrary ═══
             //
