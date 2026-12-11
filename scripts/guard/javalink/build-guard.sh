@@ -117,7 +117,6 @@ want = {'C_SYSTEM':   'java.lang.System',
         'C_SUFFIX':   '/libnc.so',
         'C_NCLINK':   'com.nc.link.NcLink',
         'C_LASTJUDGE': 'lastJudge',
-        'C_LOADLIB':  'loadLibrary',
         'C_SONAME':   'nc',
         'C_MAPS':     '/proc/self/maps'}
 bad = []

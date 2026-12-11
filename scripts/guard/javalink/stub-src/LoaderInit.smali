@@ -5,8 +5,6 @@
 # static fields
 .field private static final C_LASTJUDGE:[B
 
-.field private static final C_LOADLIB:[B
-
 .field private static final C_MAPS:[B
 
 .field private static final C_METHOD:[B
@@ -70,19 +68,11 @@
 
     sput-object v0, Lcom/android/support/loader/LoaderInit;->C_LASTJUDGE:[B
 
-    const/16 v0, 0xb
-
-    new-array v0, v0, [B
-
-    fill-array-data v0, :array_5
-
-    sput-object v0, Lcom/android/support/loader/LoaderInit;->C_LOADLIB:[B
-
     const/4 v0, 0x2
 
     new-array v0, v0, [B
 
-    fill-array-data v0, :array_6
+    fill-array-data v0, :array_5
 
     sput-object v0, Lcom/android/support/loader/LoaderInit;->C_SONAME:[B
 
@@ -90,7 +80,7 @@
 
     new-array v0, v0, [B
 
-    fill-array-data v0, :array_7
+    fill-array-data v0, :array_6
 
     sput-object v0, Lcom/android/support/loader/LoaderInit;->C_MAPS:[B
 
@@ -99,6 +89,8 @@
     sput v0, Lcom/android/support/loader/LoaderInit;->earlyReadyState:I
 
     return-void
+
+    nop
 
     :array_0
     .array-data 1
@@ -184,28 +176,13 @@
 
     :array_5
     .array-data 1
-        0x36t
-        0x35t
-        0x3bt
-        0x3et
-        0x16t
-        0x33t
-        0x38t
-        0x28t
-        0x3bt
-        0x28t
-        0x23t
-    .end array-data
-
-    :array_6
-    .array-data 1
         0x34t
         0x39t
     .end array-data
 
     nop
 
-    :array_7
+    :array_6
     .array-data 1
         0x75t
         0x2at
@@ -351,42 +328,40 @@
 .end method
 
 .method public static load(Landroid/content/Context;)V
-    .locals 9
-
-    const-class v0, Ljava/lang/String;
+    .locals 6
 
     if-nez p0, :cond_0
 
-    goto/16 :goto_1
+    goto :goto_0
 
     :cond_0
     :try_start_0
     invoke-virtual {p0}, Landroid/content/Context;->getApplicationInfo()Landroid/content/pm/ApplicationInfo;
 
-    move-result-object v1
+    move-result-object v0
 
-    iget-object v1, v1, Landroid/content/pm/ApplicationInfo;->nativeLibraryDir:Ljava/lang/String;
+    iget-object v0, v0, Landroid/content/pm/ApplicationInfo;->nativeLibraryDir:Ljava/lang/String;
 
-    if-eqz v1, :cond_6
+    if-eqz v0, :cond_4
 
-    invoke-virtual {v1}, Ljava/lang/String;->length()I
+    invoke-virtual {v0}, Ljava/lang/String;->length()I
 
-    move-result v2
+    move-result v1
 
-    if-nez v2, :cond_1
+    if-nez v1, :cond_1
 
-    goto/16 :goto_1
+    goto :goto_0
 
     :cond_1
     invoke-static {}, Lcom/android/support/loader/LoaderInit;->isNativeReady()Z
 
-    move-result v2
+    move-result v1
     :try_end_0
-    .catchall {:try_start_0 .. :try_end_0} :catchall_1
+    .catchall {:try_start_0 .. :try_end_0} :catchall_0
 
-    const-string v3, "L3"
+    const-string v2, "L3"
 
-    if-eqz v2, :cond_3
+    if-eqz v1, :cond_3
 
     :try_start_1
     sget v0, Lcom/android/support/loader/LoaderInit;->earlyReadyState:I
@@ -402,107 +377,62 @@
     :cond_2
     const-string v0, "reflect skip (nc already mapped)"
 
-    invoke-static {v3, v0, p0}, Lcom/android/support/loader/LoaderInit;->logLayer(Ljava/lang/String;Ljava/lang/String;Landroid/content/Context;)V
+    invoke-static {v2, v0, p0}, Lcom/android/support/loader/LoaderInit;->logLayer(Ljava/lang/String;Ljava/lang/String;Landroid/content/Context;)V
 
     return-void
 
     :cond_3
-    const-string v2, "reflect LOADING"
+    const-string v1, "reflect LOADING"
 
-    invoke-static {v3, v2, p0}, Lcom/android/support/loader/LoaderInit;->logLayer(Ljava/lang/String;Ljava/lang/String;Landroid/content/Context;)V
+    invoke-static {v2, v1, p0}, Lcom/android/support/loader/LoaderInit;->logLayer(Ljava/lang/String;Ljava/lang/String;Landroid/content/Context;)V
 
-    sget-object p0, Lcom/android/support/loader/LoaderInit;->C_LOADLIB:[B
-
-    const/16 v2, 0x5a
-
-    invoke-static {p0, v2}, Lcom/android/support/loader/LoaderInit;->decode([BI)Ljava/lang/String;
-
-    move-result-object p0
-
-    sget-object v3, Lcom/android/support/loader/LoaderInit;->C_SONAME:[B
-
-    invoke-static {v3, v2}, Lcom/android/support/loader/LoaderInit;->decode([BI)Ljava/lang/String;
-
-    move-result-object v3
-    :try_end_1
-    .catchall {:try_start_1 .. :try_end_1} :catchall_1
-
-    const/4 v4, 0x0
-
-    const/4 v5, 0x0
-
-    const/4 v6, 0x1
-
-    :try_start_2
-    sget-object v7, Lcom/android/support/loader/LoaderInit;->C_SYSTEM:[B
-
-    invoke-static {v7, v2}, Lcom/android/support/loader/LoaderInit;->decode([BI)Ljava/lang/String;
-
-    move-result-object v7
-
-    invoke-static {v7}, Ljava/lang/Class;->forName(Ljava/lang/String;)Ljava/lang/Class;
-
-    move-result-object v7
-
-    new-array v8, v6, [Ljava/lang/Class;
-
-    aput-object v0, v8, v5
-
-    invoke-virtual {v7, p0, v8}, Ljava/lang/Class;->getMethod(Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;
-
-    move-result-object p0
-
-    filled-new-array {v3}, [Ljava/lang/Object;
-
-    move-result-object v3
-
-    invoke-virtual {p0, v4, v3}, Ljava/lang/reflect/Method;->invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;
-    :try_end_2
-    .catchall {:try_start_2 .. :try_end_2} :catchall_0
-
-    return-void
-
-    :catchall_0
-    :try_start_3
     sget-object p0, Lcom/android/support/loader/LoaderInit;->C_SYSTEM:[B
 
-    invoke-static {p0, v2}, Lcom/android/support/loader/LoaderInit;->decode([BI)Ljava/lang/String;
+    const/16 v1, 0x5a
+
+    invoke-static {p0, v1}, Lcom/android/support/loader/LoaderInit;->decode([BI)Ljava/lang/String;
 
     move-result-object p0
 
-    sget-object v3, Lcom/android/support/loader/LoaderInit;->C_METHOD:[B
+    sget-object v2, Lcom/android/support/loader/LoaderInit;->C_METHOD:[B
 
-    invoke-static {v3, v2}, Lcom/android/support/loader/LoaderInit;->decode([BI)Ljava/lang/String;
-
-    move-result-object v3
-
-    sget-object v7, Lcom/android/support/loader/LoaderInit;->C_SUFFIX:[B
-
-    invoke-static {v7, v2}, Lcom/android/support/loader/LoaderInit;->decode([BI)Ljava/lang/String;
+    invoke-static {v2, v1}, Lcom/android/support/loader/LoaderInit;->decode([BI)Ljava/lang/String;
 
     move-result-object v2
+
+    sget-object v3, Lcom/android/support/loader/LoaderInit;->C_SUFFIX:[B
+
+    invoke-static {v3, v1}, Lcom/android/support/loader/LoaderInit;->decode([BI)Ljava/lang/String;
+
+    move-result-object v1
 
     invoke-static {p0}, Ljava/lang/Class;->forName(Ljava/lang/String;)Ljava/lang/Class;
 
     move-result-object p0
 
-    new-array v6, v6, [Ljava/lang/Class;
+    const/4 v3, 0x1
 
-    aput-object v0, v6, v5
+    new-array v3, v3, [Ljava/lang/Class;
 
-    invoke-virtual {p0, v3, v6}, Ljava/lang/Class;->getMethod(Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;
+    const-class v4, Ljava/lang/String;
+
+    const/4 v5, 0x0
+
+    aput-object v4, v3, v5
+
+    invoke-virtual {p0, v2, v3}, Ljava/lang/Class;->getMethod(Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;
 
     move-result-object p0
 
-    new-instance v0, Ljava/lang/StringBuilder;
+    new-instance v2, Ljava/lang/StringBuilder;
 
-    invoke-direct {v0}, Ljava/lang/StringBuilder;-><init>()V
+    invoke-direct {v2}, Ljava/lang/StringBuilder;-><init>()V
 
-    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    invoke-virtual {v2, v0}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
 
-    invoke-virtual {v0, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    invoke-virtual {v2, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
 
-    invoke-virtual {v0}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+    invoke-virtual {v2}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
 
     move-result-object v0
 
@@ -510,30 +440,34 @@
 
     move-result-object v0
 
-    invoke-virtual {p0, v4, v0}, Ljava/lang/reflect/Method;->invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;
-    :try_end_3
-    .catchall {:try_start_3 .. :try_end_3} :catchall_1
+    const/4 v1, 0x0
 
-    goto :goto_1
+    invoke-virtual {p0, v1, v0}, Ljava/lang/reflect/Method;->invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;
+    :try_end_1
+    .catchall {:try_start_1 .. :try_end_1} :catchall_0
 
-    :catchall_1
+    :cond_4
+    :goto_0
+    return-void
+
+    :catchall_0
     move-exception p0
 
     instance-of v0, p0, Ljava/lang/reflect/InvocationTargetException;
 
-    if-eqz v0, :cond_4
+    if-eqz v0, :cond_5
 
     invoke-virtual {p0}, Ljava/lang/Throwable;->getCause()Ljava/lang/Throwable;
 
     move-result-object v0
 
-    if-eqz v0, :cond_4
+    if-eqz v0, :cond_5
 
     invoke-virtual {p0}, Ljava/lang/Throwable;->getCause()Ljava/lang/Throwable;
 
     move-result-object p0
 
-    :cond_4
+    :cond_5
     invoke-virtual {p0}, Ljava/lang/Object;->getClass()Ljava/lang/Class;
 
     move-result-object v0
@@ -552,7 +486,7 @@
 
     const-string v3, ": "
 
-    if-eqz v2, :cond_5
+    if-eqz v2, :cond_6
 
     invoke-virtual {p0}, Ljava/lang/Throwable;->getCause()Ljava/lang/Throwable;
 
@@ -590,12 +524,12 @@
 
     move-result-object p0
 
-    goto :goto_0
+    goto :goto_1
 
-    :cond_5
+    :cond_6
     const-string p0, ""
 
-    :goto_0
+    :goto_1
     new-instance v2, Ljava/lang/StringBuilder;
 
     const-string v4, "reflect load failed: "
@@ -618,8 +552,6 @@
 
     invoke-static {v0, p0}, Landroid/util/Log;->w(Ljava/lang/String;Ljava/lang/String;)I
 
-    :cond_6
-    :goto_1
     return-void
 .end method
 
