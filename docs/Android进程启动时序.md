@@ -63,6 +63,30 @@ zygote fork 出新进程
 
 ---
 
+### ⚠️ 2026-12-12 真机实测：Provider 可能早于 Application.onCreate 末尾
+
+上面是 AOSP 的**标准顺序**，但真机日志出现了不同结果：
+
+```
+[layer] L4 本层已执行（ContentProvider.onCreate）   ← Provider 先跑
+[layer] L4 ✅ 本层正在加载 nc
+[NCG-TRACE] new launch (sig_verify)                ← nc 构造函数
+[layer] L3 ⏭️ 跳过                                  ← Application.onCreate 末尾的 L3 后跑
+```
+
+**原因**：第③层的注入点在 `Application.onCreate` 的**每一个 `return-void` 之前**
+（Compose 有多条返回路径），所以是 `onCreate` **末尾**才执行；而 Provider 由
+`installContentProviders()` 拉起 —— 若 App 的 `onCreate` 中途有条路径先返回，
+或系统把 Provider 提前装（`initOrder` 影响同一批 Provider 的先后，但不改
+「Provider vs onCreate」的大顺序），实测就可能看到 Provider 先。
+
+**结论（对四层冗余的意义）**：
+- 不要假设「L4 一定晚于 L3」。**谁先加载是不确定的**，四层各自独立才是对的。
+- 验证某层能否独立兜底，唯一可靠办法是**关掉其它层**（四个开关都支持）。
+- 日志里看 `[layer] X ✅ 本层正在加载 nc` 就知道实际是谁加载的。
+
+---
+
 ## 2. 五个可选挂载点逐一对比
 
 | # | 挂载点 | 时机 | 怎么改 | 隐蔽性 | 删除难度 |
