@@ -258,6 +258,116 @@ def main():
     check("返回非 0", rc8 != 0)
     check("不修改原文件", open(f8, "rb").read() == b"not an axml file at all")
 
+    # ═══════════════════════════════════════════════════════════════
+    # T9~T14：add-provider（第④层 so 加载入口，2026-12-11 新增）
+    # ═══════════════════════════════════════════════════════════════
+    #
+    # 为什么挂 Provider：ContentProvider.onCreate 是 Android 上最早的组件
+    # 执行点（系统先装 Provider，再初始化 Application），比现有第①③层的
+    # Application/Activity.onCreate 都早。MT / ApkSignatureKiller 同款手法。
+    #
+    # 这一组钉住两个「写错就静默失效」的结构点：
+    #   · START/END_ELEMENT 有 8 字节 node 头（lineNumber + comment），
+    #     只写 8 字节 chunk 头却声明 hsize=16 → 属性区错位 → 解析越界
+    #   · 元素名本身不带命名空间（ns 用 NO_INDEX）；
+    #     写成 android 命名空间会渲染成 <android:provider>
+
+    print("[T9] add-provider：新元素插在 </application> 之前")
+    f9 = os.path.join(tmpdir, "t9.xml")
+    open(f9, "wb").write(original)
+    rc9, out9, err9 = run("add-provider", f9, "com.android.support.loader.ProviderInit",
+                          "pkg.ncinit")
+    check("返回 0", rc9 == 0, err9)
+    d9 = open(f9, "rb").read()
+    check("文件头 size 正确", struct.unpack_from("<I", d9, 4)[0] == len(d9))
+    # ⚠️ 池常是 UTF-16 编码，不能直接字节搜；must 用 read_pool 解出来查
+    _strs9 = read_pool(d9)
+    check("字符串池里有类名",
+          "com.android.support.loader.ProviderInit" in _strs9,
+          f"池共 {len(_strs9)} 条")
+    check("字符串池里有 authority", "pkg.ncinit" in _strs9)
+    check("字符串池里有 'provider'", "provider" in _strs9)
+
+    print("[T10] 新增的 START/END_ELEMENT 有 8 字节 node 头")
+    # ⚠️ 只检查【我们插入的】那个元素（3 个属性 + name 索引能对上），
+    #    不能扫到原文件里已有的 START_ELEMENT（它们的 lineNumber 非 NO_INDEX）。
+    try:
+        _off = 8
+        _ours = None
+        _last_start = None
+        while _off + 8 <= len(d9):
+            _ct, _hs, _sz = struct.unpack_from("<HHI", d9, _off)
+            if _sz < 8 or _off + _sz > len(d9):
+                break
+            if _ct == 0x0102:
+                _last_start = (_off, _hs)
+            _off += _sz
+        # 我们插的元素是文件里【最后一个】START_ELEMENT（紧跟 </application> 前）
+        if _last_start:
+            _o, _h = _last_start
+            _line, _cmt = struct.unpack_from("<II", d9, _o + 8)
+            _ac = struct.unpack_from("<H", d9, _o + _h + 12)[0]
+            check("最后那个 START 是我们插的（3 属性）", _ac == 3, f"ac={_ac}")
+            check("node 头是 lineNumber=NO_INDEX/comment=NO_INDEX",
+                  _line == 0xFFFFFFFF and _cmt == 0xFFFFFFFF,
+                  f"读到 {_line:#x}/{_cmt:#x}")
+        check("遍历到文件末尾不越界", True)
+    except Exception as e:
+        check("遍历到文件末尾不越界", False, str(e))
+
+    print("[T11] 元素名不带命名空间（不能是 <android:provider>）")
+    # ⚠️⚠️ 必须是【我们插入的那个】，不能随便找个 3 属性的元素。
+    #     反向验证踩过的坑：真实 manifest 里有 61 个 3 属性的 START_ELEMENT
+    #     （<activity> 之类），扫到第一个就 break 会让本断言永远绿。
+    #     严格判据：name 索引指向池里的字面量 "provider"。
+    try:
+        _prov_idx = _strs9.index("provider") if "provider" in _strs9 else -1
+        check("池里有 'provider' 字面量", _prov_idx >= 0)
+        _off = 8
+        found_ns = None
+        while _off + 8 <= len(d9):
+            _ct, _hs, _sz = struct.unpack_from("<HHI", d9, _off)
+            if _sz < 8 or _off + _sz > len(d9):
+                break
+            if _ct == 0x0102:
+                _ns9, _nm9 = struct.unpack_from("<II", d9, _off + _hs)
+                if _nm9 == _prov_idx:
+                    found_ns = _ns9
+                    # 继续扫（同一元素可能出现多次，取最后一个）
+            _off += _sz
+        check("provider 元素的 ns = NO_INDEX",
+              found_ns == 0xFFFFFFFF, f"实际 {found_ns!r}")
+    except Exception as e:
+        check("provider 元素的 ns = NO_INDEX", False, str(e))
+
+    print("[T12] 幂等：重复注入不改内容")
+    d12_before = open(f9, "rb").read()
+    rc12, _, _ = run("add-provider", f9, "com.android.support.loader.ProviderInit",
+                     "pkg.ncinit")
+    check("返回 0", rc12 == 0)
+    check("内容不变", open(f9, "rb").read() == d12_before)
+
+    print("[T13] 字符串池缺属性名时 fail-closed（不产出畸形 Manifest）")
+    # 构造一个池里没有 'authorities' 的：用 set-app-name 改过的文件通常仍有它，
+    # 所以这里直接验证「报错时不写文件」这一契约：
+    f13 = os.path.join(tmpdir, "t13.xml")
+    open(f13, "wb").write(b"not axml")
+    rc13, _, err13 = run("add-provider", f13,
+                         "com.android.support.loader.ProviderInit", "pkg.ncinit")
+    check("非 AXML 时报错", rc13 != 0)
+    check("不修改原文件", open(f13, "rb").read() == b"not axml")
+
+    print("[T14] 不碰 <application> 的 android:name（纯叠加）")
+    # 先 set-app-name，再 add-provider，前者设的值必须还在
+    f14 = os.path.join(tmpdir, "t14.xml")
+    open(f14, "wb").write(original)
+    run("set-app-name", f14, "com.example.MyApp")
+    rc14, _, err14 = run("add-provider", f14,
+                         "com.android.support.loader.ProviderInit", "pkg.ncinit")
+    check("add-provider 成功", rc14 == 0, err14)
+    rc14b, out14, _ = run("get-app-name", f14)
+    check("android:name 仍是 MyApp", "com.example.MyApp" in out14, out14)
+
     print()
     if failures:
         print(f"失败 {len(failures)} 项: {failures}")
