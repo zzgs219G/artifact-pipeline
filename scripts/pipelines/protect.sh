@@ -3278,8 +3278,15 @@ elif [[ $WANT_SIGCHECK -eq 1 || $WANT_ENVCHECK -eq 1 ]]; then
   #    （脚本本身幂等，但没必要执行两遍）。
   # ⚠️ 2026-12-10：这里【无条件】插桩，不再受 NC_HIDE_LOAD 影响。
   # NC_HIDE_LOAD 是「叠加」不是「替代」—— 三层冗余，不是三选一。
-  python3 "$ROOT/scripts/inject/inject-loadlib.py" "$WORK/decompiled" \
-    --launcher --entrypoints --so-name nc
+  # ⚠️ 2026-12-11 加开关 NC_LOADLIB（默认 1）：
+  #   置 0 时跳过第①层，用于【单独验证第③层反射能否独立兜底】。
+  #   这是排障开关，不要在生产包上用（少一层冗余）。
+  if [[ "${NC_LOADLIB:-1}" == "1" ]]; then
+    python3 "$ROOT/scripts/inject/inject-loadlib.py" "$WORK/decompiled" \
+      --launcher --entrypoints --so-name nc
+  else
+    echo "⏭️  NC_LOADLIB=0：跳过第①层（dex 插桩），仅用于验证第③层"
+  fi
 fi
 
 # ── 第三层兜底：反射 + 方法内字符串加密（2026-12-10，独立于上面两层）──
