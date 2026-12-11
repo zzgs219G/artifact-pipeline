@@ -221,6 +221,11 @@ NC_HIDE_LOAD="${NC_HIDE_LOAD:-1}"
 #   密文以 byte[] 的 .array-data 形式存在，strings 扫不到。
 #   · **默认开启**（同上）。排查时 NC_REFLECT_LOAD=0 关掉。
 NC_REFLECT_LOAD="${NC_REFLECT_LOAD:-1}"
+# NC_LOADLIB（2026-12-11）：第①层开关 —— dex 插桩 System.loadLibrary("nc")。
+#   · 默认开启。置 0 仅用于验证「第③层反射能否独立兜底」（四层冗余的核心问题：
+#     删光 dex 里的 loadLibrary 后，反射层能不能救场）。
+#   · **非生产用途**：置 0 会少一层冗余。
+NC_LOADLIB="${NC_LOADLIB:-1}"
 # NC_PROVIDER_LOAD（2026-12-11）：第四层兜底 —— AXML 注册 ContentProvider。
 #   与前三层的本质区别：它活**在 AndroidManifest.xml 里**，不在 dex 里。
 #   前三层删 dex 里几条 invoke 就全没了；本层必须动 manifest，且删不干净
@@ -3281,7 +3286,7 @@ elif [[ $WANT_SIGCHECK -eq 1 || $WANT_ENVCHECK -eq 1 ]]; then
   # ⚠️ 2026-12-11 加开关 NC_LOADLIB（默认 1）：
   #   置 0 时跳过第①层，用于【单独验证第③层反射能否独立兜底】。
   #   这是排障开关，不要在生产包上用（少一层冗余）。
-  if [[ "${NC_LOADLIB:-1}" == "1" ]]; then
+  if [[ "$NC_LOADLIB" == "1" ]]; then
     python3 "$ROOT/scripts/inject/inject-loadlib.py" "$WORK/decompiled" \
       --launcher --entrypoints --so-name nc
   else
