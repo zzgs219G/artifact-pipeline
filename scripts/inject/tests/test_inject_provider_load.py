@@ -74,8 +74,10 @@ if os.path.isfile(M.STUB_SMALI):
     check('继承 ContentProvider',
           '.super Landroid/content/ContentProvider;' in sm)
     check('有 onCreate()Z', '.method public onCreate()Z' in sm)
-    check('onCreate 复用 LoaderInit.load(Context)',
-          f'{M.LOADER_DESC}->load(Landroid/content/Context;)V' in sm,
+    # 2026-12-12：加了 fromLayer 参数（修「L4 加载却标成 L3」），
+    # 签名从 load(Context)V 变成 load(Context,String)V。
+    check('onCreate 复用 LoaderInit.load(Context, String)',
+          f'{M.LOADER_DESC}->load(Landroid/content/Context;Ljava/lang/String;)V' in sm,
           '不能自己重复实现加载逻辑')
     # ⚠️ 类名/方法名里不能出现 "nc"（会进 dex 字符串池，grep 直接命中）
     check('smali 里无明文 "nc"（除 authority 变量）',
