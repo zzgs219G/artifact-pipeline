@@ -40,7 +40,7 @@
 .method public onCreate()Z
     .locals 2
 
-    const-string v0, "nc"
+    const-string v0, "pvd"
 
     const-string v1, "provider-oncreate fired"
 
