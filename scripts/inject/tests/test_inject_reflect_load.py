@@ -137,14 +137,25 @@ if os.path.isfile(stub):
     for plain in ('"nc"', 'loadLibrary', 'java.lang.System'):
         check(f'smali 无明文 {plain}', plain not in sm)
     # 密文数组在，且能还原
+    #
+    # ⚠️ 2026-12-11：从 3 个变成 5 个 —— 新增 isNativeReady() 需要两个
+    #    密文常量（NcLink 类名 + lastJudge 方法名）。断言不写死个数，
+    #    改为「每个数组都能正确还原 + 关键明文必须存在于还原结果里」，
+    #    这样以后再加常量不用同步改这里（但漏加密文仍会被下面两条抓到）。
     blocks = re.findall(r'\.array-data 1\n(.*?)\.end array-data', sm, re.S)
-    check('有 3 个密文数组', len(blocks) == 3, str(len(blocks)))
-    if len(blocks) == 3:
-        want = ['java.lang.System', 'load', '/libnc.so']
-        for i, blk in enumerate(blocks):
-            nums = [int(x, 16) for x in re.findall(r'0x([0-9a-fA-F]{1,2})t', blk)]
-            got = ''.join(chr(b ^ 0x5A) for b in nums)
-            check(f'密文[{i}] 还原 = {want[i]!r}', got == want[i], f'解出 {got!r}')
+    check('至少 5 个密文数组（3 加载 + 2 isNativeReady）', len(blocks) >= 5,
+          str(len(blocks)))
+    decoded = []
+    for i, blk in enumerate(blocks):
+        nums = [int(x, 16) for x in re.findall(r'0x([0-9a-fA-F]{1,2})t', blk)]
+        got = ''.join(chr(b ^ 0x5A) for b in nums)
+        decoded.append(got)
+    for want in ('java.lang.System', 'load', '/libnc.so',
+                 'com.nc.link.NcLink', 'lastJudge'):
+        check(f'密文里含 {want!r}', want in decoded, str(decoded))
+    # ⚠️ 关键：这些明文字面量绝不能直接出现在 smali 里（否则 grep 就命中）
+    for plain in ('com.nc.link.NcLink', 'lastJudge'):
+        check(f'smali 无明文 {plain}', plain not in sm)
 
 print('\n═══ 9. 端到端：解包目录注入 ═══')
 with tempfile.TemporaryDirectory() as td:
