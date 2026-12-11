@@ -71,24 +71,37 @@ ONCREATE_APP = '''.class public Lcom/t/App;
 
 print('═══ 1. Activity.onCreate：每个 return 前都插 ═══')
 out, st = M._inject_into_method(ONCREATE_ACT, 'onCreate', M._ONCREATE_ACT_PROTO, M.DESC)
-check('状态为 appended x2（两条返回路径）', st == 'appended x2', st)
+check('状态含 appended x2（两条返回路径）', st.startswith('appended x2'), st)
 check('插入 2 处', out.count(f'{M.DESC}->load({M.SIG})V') == 2,
       str(out.count(f'{M.DESC}->load({M.SIG})V')))
+# ⚠️ 2026-12-11 起不再用 {p0}：改用「方法开头存 this 到新局部寄存器」。
+#    真机 VerifyError 事故：p0 在方法末尾可能已被覆盖成别的类型
+#    （简盒 xiApplication.onCreate 末尾 p0 = AppLogger），
+#    直接传 p0 → verifier 报 "v6 has type AppLogger but expected Context"。
+m = re.search(r'^[ \t]*move-object (v\d+), p0[ \t]*$', out, re.M)
+check('方法开头有 move-object vN, p0（存 this）', m is not None, out[:200])
+new_reg = m.group(1) if m else 'v?'
+check('插入的调用用该寄存器而非 p0',
+      f'invoke-static {{{new_reg}}}, {M.DESC}->load({M.SIG})V' in out,
+      f'期望 {{{new_reg}}}')
 # 每处都紧邻 return-void
-pairs = re.findall(r'invoke-static \{p0\}, ' + re.escape(M.DESC)
+pairs = re.findall(r'invoke-static \{' + re.escape(new_reg) + r'\}, '
+                   + re.escape(M.DESC)
                    + r'->load\(Landroid/content/Context;\)V\n[ \t]*return-void', out)
 check('两处都紧挨 return-void', len(pairs) == 2, str(len(pairs)))
 
 print('\n═══ 2. Application.onCreate()V（无参） ═══')
 out2, st2 = M._inject_into_method(ONCREATE_APP, 'onCreate', M._ONCREATE_APP_PROTO, M.DESC)
-check('状态为 appended x1', st2 == 'appended x1', st2)
+check('状态含 appended x1', st2.startswith('appended x1'), st2)
 check('插入 1 处', out2.count(f'{M.DESC}->load({M.SIG})V') == 1)
 
-print('\n═══ 3. 注入语句必须传 Context（p0）═══')
-check('用 {p0} 而不是 {}',
-      'invoke-static {p0}' in out and 'invoke-static {}' not in out)
+print('\n═══ 3. 注入语句必须传 Context（局部寄存器，不是 p0）═══')
+check('不传空寄存器列表', 'invoke-static {}' not in out)
 check('签名是 (Landroid/content/Context;)V',
       f'load({M.SIG})V' in out)
+check('用新分配的局部寄存器（不是 p0）',
+      not re.search(r'invoke-static \{p0\}, ' + re.escape(M.DESC), out),
+      '仍在用 p0 → 真机 VerifyError')
 
 print('\n═══ 4. 幂等 ═══')
 out3, st3 = M._inject_into_method(out, 'onCreate', M._ONCREATE_ACT_PROTO, M.DESC)
@@ -173,6 +186,83 @@ with tempfile.TemporaryDirectory() as td:
     check('幂等：全部 already',
           all('already' in str(v) for k, v in result2.items()
               if k != 'class_installed'), str(result2))
+
+print('\n═══ 10. .registers 形态：新寄存器必须是局部，不能是 vN ═══')
+# ⚠️ 这是 2026-12-11 真机 VerifyError 的核心。简盒 xiApplication.onCreate：
+#       .registers 7, 无参 → p0 = v6
+#       方法末尾 p0 被 sget-object 改成 AppLogger
+#       旧实现插 `invoke-static {p0}, LoaderInit->load(Context)V`
+#     → verifier: "[0x105] register v6 has type AppLogger but expected Context"
+#       → 类加载失败 → 启动即崩
+#
+# 修法：方法开头 move-object vNEW, p0，return 前用 vNEW。
+# ⚠️ vNEW 必须是【局部】寄存器：
+#     .registers 7 + 1 = 8 时 p0 = v7，若取 v7 就等于取 p0（等于没修）。
+#     正确值是 v6（= 原始 n - params = 7 - 1）。
+REG_FORM = '''.class public Lcom/t/RegApp;
+.super Landroid/app/Application;
+
+.method public onCreate()V
+    .registers 7
+
+    invoke-super {p0}, Landroid/app/Application;->onCreate()V
+
+    sget-object p0, Lcom/t/Logger;->INSTANCE:Lcom/t/Logger;
+
+    invoke-virtual {p0}, Lcom/t/Logger;->init()V
+
+    return-void
+.end method
+'''
+out_r, st_r = M._inject_into_method(REG_FORM, 'onCreate', '()V', M.DESC)
+check('.registers 形态注入成功', st_r.startswith('appended x1'), st_r)
+check('.registers 7 → 8', '.registers 8' in out_r, out_r[:120])
+mr = re.search(r'^[ \t]*move-object (v\d+), p0[ \t]*$', out_r, re.M)
+check('有 move-object vN, p0', mr is not None)
+if mr:
+    got = mr.group(1)
+    check('新寄存器是 v6（局部），不是 v7（=p0）', got == 'v6',
+          f'got {got} —— 取 v7 等于取 p0，真机必 VerifyError')
+    check('插入的调用用 v6 而非 p0',
+          f'invoke-static {{v6}}, {M.DESC}->load({M.SIG})V' in out_r)
+    check('原方法体里的 p0 引用未被改动',
+          'sget-object p0, Lcom/t/Logger;->INSTANCE' in out_r)
+
+print('\n═══ 11. .locals 形态：新寄存器就是 vN ═══')
+LOC_FORM = '''.class public Lcom/t/LocApp;
+.super Landroid/app/Application;
+
+.method public onCreate()V
+    .locals 2
+
+    invoke-super {p0}, Landroid/app/Application;->onCreate()V
+
+    sget-object p0, Lcom/t/Logger;->INSTANCE:Lcom/t/Logger;
+
+    return-void
+.end method
+'''
+out_l, st_l = M._inject_into_method(LOC_FORM, 'onCreate', '()V', M.DESC)
+check('.locals 形态注入成功', st_l.startswith('appended x1'), st_l)
+check('.locals 2 → 3', '.locals 3' in out_l)
+ml = re.search(r'^[ \t]*move-object (v\d+), p0[ \t]*$', out_l, re.M)
+check('.locals 形态新寄存器是 v2', ml is not None and ml.group(1) == 'v2',
+      ml.group(1) if ml else 'none')
+
+print('\n═══ 12. 带参数的 Activity：参数寄存器个数算对 ═══')
+out_a, st_a = M._inject_into_method(ONCREATE_ACT, 'onCreate',
+                                    M._ONCREATE_ACT_PROTO, M.DESC)
+ma = re.search(r'^[ \t]*move-object (v\d+), p0[ \t]*$', out_a, re.M)
+# ONCREATE_ACT 是 .locals 2 + 2 参数 → 新局部 v2
+check('Activity 新寄存器 v2', ma is not None and ma.group(1) == 'v2',
+      ma.group(1) if ma else 'none')
+
+print('\n═══ 13. 幂等：第二次不改内容 ═══')
+for name, src, proto in (('.registers', REG_FORM, '()V'),
+                         ('.locals', LOC_FORM, '()V')):
+    o1, _ = M._inject_into_method(src, 'onCreate', proto, M.DESC)
+    o2, s2 = M._inject_into_method(o1, 'onCreate', proto, M.DESC)
+    check(f'{name} 形态幂等', s2 == 'already' and o1 == o2, s2)
 
 print(f'\n{"─" * 50}\n通过 {_pass}，失败 {_fail}')
 sys.exit(0 if _fail == 0 else 1)
