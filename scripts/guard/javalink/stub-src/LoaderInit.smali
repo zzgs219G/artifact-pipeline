@@ -23,8 +23,6 @@
 
 .field private static final K_SYSTEM:I = 0x5a
 
-.field static earlyReadyState:I
-
 
 # direct methods
 .method static constructor <clinit>()V
@@ -84,13 +82,7 @@
 
     sput-object v0, Lcom/android/support/loader/LoaderInit;->C_MAPS:[B
 
-    const/4 v0, -0x1
-
-    sput v0, Lcom/android/support/loader/LoaderInit;->earlyReadyState:I
-
     return-void
-
-    nop
 
     :array_0
     .array-data 1
@@ -356,7 +348,7 @@
 
     iget-object v2, v2, Landroid/content/pm/ApplicationInfo;->nativeLibraryDir:Ljava/lang/String;
 
-    if-eqz v2, :cond_6
+    if-eqz v2, :cond_5
 
     invoke-virtual {v2}, Ljava/lang/String;->length()I
 
@@ -371,26 +363,15 @@
 
     move-result v3
 
-    if-eqz v3, :cond_3
+    if-eqz v3, :cond_2
 
-    sget v1, Lcom/android/support/loader/LoaderInit;->earlyReadyState:I
-
-    if-nez v1, :cond_2
-
-    const-string v1, "L1"
-
-    const-string v2, "loadlib loaded nc (<clinit>)"
-
-    invoke-static {v1, v2, p0}, Lcom/android/support/loader/LoaderInit;->logLayer(Ljava/lang/String;Ljava/lang/String;Landroid/content/Context;)V
-
-    :cond_2
     const-string v1, "skip (nc already mapped)"
 
     invoke-static {p1, v1, p0}, Lcom/android/support/loader/LoaderInit;->logLayer(Ljava/lang/String;Ljava/lang/String;Landroid/content/Context;)V
 
     return-void
 
-    :cond_3
+    :cond_2
     const-string v3, "LOADING nc via System.load"
 
     invoke-static {p1, v3, p0}, Lcom/android/support/loader/LoaderInit;->logLayer(Ljava/lang/String;Ljava/lang/String;Landroid/content/Context;)V
@@ -471,19 +452,19 @@
 
     instance-of p1, p0, Ljava/lang/reflect/InvocationTargetException;
 
-    if-eqz p1, :cond_4
+    if-eqz p1, :cond_3
 
     invoke-virtual {p0}, Ljava/lang/Throwable;->getCause()Ljava/lang/Throwable;
 
     move-result-object p1
 
-    if-eqz p1, :cond_4
+    if-eqz p1, :cond_3
 
     invoke-virtual {p0}, Ljava/lang/Throwable;->getCause()Ljava/lang/Throwable;
 
     move-result-object p0
 
-    :cond_4
+    :cond_3
     invoke-virtual {p0}, Ljava/lang/Object;->getClass()Ljava/lang/Class;
 
     move-result-object p1
@@ -500,7 +481,7 @@
 
     move-result-object v2
 
-    if-eqz v2, :cond_5
+    if-eqz v2, :cond_4
 
     invoke-virtual {p0}, Ljava/lang/Throwable;->getCause()Ljava/lang/Throwable;
 
@@ -540,7 +521,7 @@
 
     goto :goto_0
 
-    :cond_5
+    :cond_4
     const-string p0, ""
 
     :goto_0
@@ -566,7 +547,7 @@
 
     invoke-static {p1, p0}, Landroid/util/Log;->w(Ljava/lang/String;Ljava/lang/String;)I
 
-    :cond_6
+    :cond_5
     :goto_1
     return-void
 .end method
@@ -582,8 +563,6 @@
     invoke-static {}, Lcom/android/support/loader/LoaderInit;->isNativeReady()Z
 
     move-result v2
-
-    sput v2, Lcom/android/support/loader/LoaderInit;->earlyReadyState:I
     :try_end_0
     .catchall {:try_start_0 .. :try_end_0} :catchall_0
 

@@ -225,16 +225,12 @@ public final class LoaderInit {
      * @param ctx       Context
      * @param fromLayer 调用方层号（当前是 "L4"）
      */
-    /* L4 时刻 nc 是否已加载（-1 未知 / 0 未加载 / 1 已加载）。
-     * 用来在 L3 里反推：L4 时未加载、L3 时已加载 → 是 L1（<clinit>）加载的。 */
-    static int earlyReadyState = -1;
 
 
 
     static void logEarlyLayers(android.content.Context ctx, String fromLayer) {
         try {
             boolean ready = isNativeReady();
-            earlyReadyState = ready ? 1 : 0;
             if (ready) {
                 // ⚠️ 已加载，但**无法从 Java 层精确区分**是 L1 还是 L2：
                 //   L1 在 Application.<clinit>（无 Context，写不了日志）
@@ -345,13 +341,13 @@ public final class LoaderInit {
             //   注册好了"的证据（比 ClassLoader.findLibrary 可靠 ——
             //   findLibrary 只查文件，不查是否已 dlopen）。
             if (isNativeReady()) {
-                // ⚠️ 已加载 —— 但不是 L3 干的。反推是谁：
-                //   earlyReadyState==0 → L4 时还没有，现在有了 → L1（<clinit>）加载的
-                //   earlyReadyState==1 → L4 时就有了 → L2（DT_NEEDED）
-                //   earlyReadyState==-1 → L4 没跑（如无 Provider），无法判定
-                if (earlyReadyState == 0) {
-                    logLayer("L1", "loadlib loaded nc (<clinit>)", ctx);
-                }
+                /* 已加载 —— 不是本层干的，直接跳过。
+                 *
+                 * ⚠️ 2026-12-12 删掉了这里的「反推是哪层加载的」逻辑。
+                 *    原实现假设「L4 时未加载 + 现在已加载 = L1 干的」，但第④层
+                 *    Provider 也复用本方法、它自己会加载，而那个状态标记是 L4
+                 *    进入时记的、不会更新 → 真机把「L4 加载的」误报成 L1。
+                 *    现在每层都自己打 `[layer] X LOADING`，反推只会制造假信息。 */
                 logLayer(fromLayer, "skip (nc already mapped)", ctx);
                 return;
             }
