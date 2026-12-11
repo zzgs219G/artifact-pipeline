@@ -742,10 +742,27 @@ def add_provider(path, class_name, authorities):
         raise AxmlError("找不到 </application>")
 
     # ④ 拼 <provider ...>...</provider>
+    # ⚠️⚠️ 属性必须按 resourceId **升序**排列（2026-12-11 真机踩过）。
+    #
+    # AOSP 的 PackageParser 解析 <provider> 的属性时，用
+    # `while (i < count && resId 严格递增)` 的循环。一旦遇到降序就 **break**，
+    # 后面所有属性被丢弃 → 该 provider 被系统判为无效 → 根本不注册
+    # （`dumpsys package` 的 Registered ContentProviders 里看不到它）。
+    #
+    # 实测这个包的 27 个 provider 全部是升序，我的第一版写成
+    #   name(0x01010003) → authorities(0x01010018) → exported(0x01010010)
+    #                                  ↑ 0x18 > 0x10，降序！
+    # 结果：`androguard` 解析看起来完全正常（它不校验顺序），
+    #       系统却静默丢弃 —— 这是「格式对但语义错」的典型。
+    #
+    # 正确顺序（按 resourceId 升序）：
+    #   name        0x01010003
+    #   exported    0x01010010
+    #   authorities 0x01010018
     attrs = [
         (ns_idx, name_idx["name"],        cls_idx,  TYPE_STRING,      cls_idx),
-        (ns_idx, name_idx["authorities"], auth_idx, TYPE_STRING,      auth_idx),
         (ns_idx, name_idx["exported"],    NO_INDEX, TYPE_INT_BOOLEAN, 0),
+        (ns_idx, name_idx["authorities"], auth_idx, TYPE_STRING,      auth_idx),
     ]
     # ⚠️ 元素名本身【没有命名空间】：START/END_ELEMENT 的 ns 字段用 NO_INDEX。
     #    写成 ns_idx（android 命名空间）会让它渲染成 <android:provider>

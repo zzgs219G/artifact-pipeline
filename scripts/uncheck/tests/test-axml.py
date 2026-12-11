@@ -340,6 +340,44 @@ def main():
     except Exception as e:
         check("provider 元素的 ns = NO_INDEX", False, str(e))
 
+    print("[T15] 属性必须按 resourceId 升序（否则系统静默丢弃该 provider）")
+    # ⚠️⚠️ 2026-12-11 真机踩过：AOSP 的 PackageParser 用
+    #   `while (i < count && resId 严格递增)` 读属性，遇到降序就 break，
+    #   后面全丢 → provider 不注册（dumpsys 的 Registered ContentProviders
+    #   里看不到）。而 androguard 不校验顺序，所以「解析正常」骗过了我。
+    #   实测这个包的 27 个 provider 全部升序。
+    # 正确顺序：name(0x01010003) → exported(0x01010010) → authorities(0x01010018)
+    try:
+        _rm = read_res_map(d9)
+        _prov_id = _strs9.index("provider") if "provider" in _strs9 else -1
+        _off = 8
+        _found = False
+        while _off + 8 <= len(d9):
+            _ct, _hs, _sz = struct.unpack_from("<HHI", d9, _off)
+            if _sz < 8 or _off + _sz > len(d9):
+                break
+            if _ct == 0x0102:
+                _ns9, _nm9 = struct.unpack_from("<II", d9, _off + _hs)
+                if _nm9 == _prov_id:
+                    _as = struct.unpack_from("<H", d9, _off + _hs + 8)[0]
+                    _ac = struct.unpack_from("<H", d9, _off + _hs + 12)[0]
+                    _ids = []
+                    for _i in range(_ac):
+                        _p = _off + _hs + _as + _i * 20
+                        _attr_name = struct.unpack_from("<I", d9, _p + 4)[0]
+                        _ids.append(_rm[_attr_name] if _attr_name < len(_rm) else 0xFFFFFFFF)
+                    _sorted_ok = all(a < b for a, b in zip(_ids, _ids[1:]))
+                    check("provider 属性按 resourceId 严格升序", _sorted_ok,
+                          f"实际 {[hex(x) for x in _ids]}")
+                    check("name 在最前（0x01010003）",
+                          _ids and _ids[0] == 0x01010003,
+                          f"实际 {hex(_ids[0]) if _ids else 'none'}")
+                    _found = True
+            _off += _sz
+        check("找到 provider 元素做顺序检查", _found)
+    except Exception as e:
+        check("provider 属性按 resourceId 严格升序", False, str(e))
+
     print("[T12] 幂等：重复注入不改内容")
     d12_before = open(f9, "rb").read()
     rc12, _, _ = run("add-provider", f9, "com.android.support.loader.ProviderInit",
