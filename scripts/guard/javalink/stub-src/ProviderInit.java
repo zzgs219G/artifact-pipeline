@@ -84,6 +84,9 @@ public final class ProviderInit extends ContentProvider {
         // 之前只有 nc0 src=needed，看不出 Provider 到底跑没跑 ——
         // 如果它没跑，第④层就是摆设，必须立刻发现。
         LoaderInit.logLayer("L4", "provider onCreate", getContext());
+        // 判定 L2：Provider 是最早能拿到 Context 的 Java 层，
+        // 如果这时 nc 已加载，说明是 L2（DT_NEEDED）先赢的。
+        LoaderInit.logEarlyLayers(getContext(), "L4");
         try {
             // ⚠️ 复用第③层的加载器，不重复实现。
             //    getContext() 此时已就绪（ContentProvider.attachInfo 先于

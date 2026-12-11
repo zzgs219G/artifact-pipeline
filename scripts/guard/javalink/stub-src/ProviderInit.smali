@@ -50,6 +50,12 @@
 
     invoke-static {v2, v0, v1}, Lcom/android/support/loader/LoaderInit;->logLayer(Ljava/lang/String;Ljava/lang/String;Landroid/content/Context;)V
 
+    invoke-virtual {p0}, Lcom/android/support/loader/ProviderInit;->getContext()Landroid/content/Context;
+
+    move-result-object v0
+
+    invoke-static {v0, v2}, Lcom/android/support/loader/LoaderInit;->logEarlyLayers(Landroid/content/Context;Ljava/lang/String;)V
+
     :try_start_0
     invoke-virtual {p0}, Lcom/android/support/loader/ProviderInit;->getContext()Landroid/content/Context;
 
