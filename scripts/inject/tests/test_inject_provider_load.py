@@ -85,9 +85,16 @@ print('\n═══ 2. 端到端：真实 manifest 注入 ═══')
 tmp = tempfile.mkdtemp(prefix='pvtest.')
 try:
     # 造一个最小解包目录：manifest + LoaderInit.smali
+    # ⚠️ 端到端测试需要一个真实的二进制 AndroidManifest.xml 做夹具。
+    #    仓库不存 APK 样本，所以：
+    #      · 本地（有样本）→ 跑完整端到端
+    #      · CI（无样本）  → **明说跳过**，不静默绿也不误报失败
+    #    之前这里写成 `check(..., False)`，CI 直接红（gh run 48734855680）。
+    #    「跳过了什么必须打出来」是本仓库的既有纪律。
     src_manifest = None
-    for cand in ('/storage/emulated/0/简盒/简助手-5.8.0_sign.apk',
-                 '/storage/emulated/0/Download/ApkForge-正式版-v0.5.0_500-20261119-0655-b5d1420.apk'):
+    _cands = ('/storage/emulated/0/简盒/简助手-5.8.0_sign.apk',
+              '/storage/emulated/0/Download/ApkForge-正式版-v0.5.0_500-20261119-0655-b5d1420.apk')
+    for cand in _cands:
         if os.path.isfile(cand):
             import zipfile
             try:
@@ -100,7 +107,8 @@ try:
                 continue
 
     if src_manifest is None:
-        check('找到测试用真实 manifest', False, '样本 APK 不可用')
+        print('  ⏭️ 跳过端到端（本机无样本 APK；CI 上是预期行为）')
+        print('     需要真实 AXML 夹具才能测 manifest 改写，合成夹具没意义')
     else:
         loader_dir = os.path.join(tmp, 'smali', 'com', 'android', 'support', 'loader')
         os.makedirs(loader_dir, exist_ok=True)
