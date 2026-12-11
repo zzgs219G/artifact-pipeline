@@ -46,10 +46,12 @@ inputs = trigger["workflow_dispatch"]["inputs"]
 # （2026-11-02 SIGILL 漏了几个月）—— 所以生产必须双编，单 ABI 只给快速迭代用。
 # hide_load（2026-12-10）：用 DT_NEEDED 替代 loadLibrary 插桩。
 # 实验性开关 —— 等真机验证过再决定是否进 config-schema 给 App 端。
+# loadlib（2026-12-11）：第①层开关，置 0 用于验证第③层反射能否独立兜底
+# （四层冗余的核心问题）。非生产用途。
 assert set(inputs) == {"apk_url", "protect_config", "schema_v1", "dpt_extra_args",
                        "sign", "amice_probe", "no_lock", "no_nox",
                        "debug_report", "abis", "strdec_profile", "profileable",
-                       "hide_load", "reflect_load"}, \
+                       "hide_load", "reflect_load", "loadlib"}, \
     f"inputs 清单与预期不符（新增/删除 input 时必须同步本条）: {sorted(inputs)}"
 # schema_v1（2026-11-21）：声明式卡片标记，App 读它决定拉 configs/v1。
 # 是给 App 的元数据，不是用户选项 —— App 侧会把它从通用表单里过滤掉。
