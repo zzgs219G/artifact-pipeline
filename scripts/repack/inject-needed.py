@@ -487,11 +487,27 @@ def _inject_new_load(e, name: str, raw_name: bytes):
     # p_flags 取 R|W（dynamic 表被 linker 写 DT_DEBUG 等；R 是最低要求）
     pflags = 0x6
     if e.is64:
+        # ⚠️⚠️ 每个字段【单独写】，不要用 '<QQ' 一次写 16 字节。
+        #    ELF64 Phdr 是 56 字节（0x38），字段布局：
+        #      0x00 p_type(4)  0x04 p_flags(4)
+        #      0x08 p_offset   0x10 p_vaddr
+        #      0x18 p_paddr    0x20 p_filesz
+        #      0x28 p_memsz    0x30 p_align
+        #    p_align 在 0x30，只占 8 字节（到 0x37）。写 16 字节会
+        #    溢出到 0x38..0x3f —— **那正是下一个程序头槽的 p_type**！
+        #
+        #    2026-12-11 实测（libjnidispatch.so）：这里原本写
+        #      struct.pack_into('<QQ', d, h + 0x30, 0x1000, 0x1000)
+        #    把下一个槽（EH_FRAME, p_type=0x6474e550）的 p_type 覆盖成
+        #    0x1000 → 异常展开表失效。C++ 抛异常时会崩（libjnidispatch
+        #    是 JNA 的 FFI 库，正是 C++ 实现）。
+        #    这个 bug 之前没暴露，是因为多数 so 的下一个槽恰好也是我们
+        #    要牺牲的 NOTE 或已被覆盖的槽；jnidispatch 的槽序刚好撞上。
         struct.pack_into('<II', d, h, PT_LOAD, pflags)
         struct.pack_into('<QQ', d, h + 0x08, new_off, new_va)
         struct.pack_into('<QQ', d, h + 0x18, new_va, new_va)
         struct.pack_into('<QQ', d, h + 0x20, total, total)
-        struct.pack_into('<QQ', d, h + 0x30, 0x1000, 0x1000)
+        struct.pack_into('<Q', d, h + 0x30, 0x1000)    # p_align，只写 8 字节
     else:
         struct.pack_into('<I', d, h, PT_LOAD)
         struct.pack_into('<I', d, h + 0x04, new_off)

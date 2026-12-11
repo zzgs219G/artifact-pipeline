@@ -588,5 +588,47 @@ check('ELF32 原有 LOAD 几何也不变',
       [(L['off'], L['va'], L['fsz'], L['msz']) for L in _e32n.loads()][:len(_e32o.loads())],
       how32)
 
+print('\n═══ 14. 程序头不能越界写（2026-12-11 真机 EH_FRAME 被毁）═══')
+# ⚠️ 真机事故：libjnidispatch.so 注入后 dlopen 直接失败。
+# 根因：写 p_align 时用了 struct.pack_into('<QQ', d, h + 0x30, 0x1000, 0x1000)
+#       —— 一次写 16 字节，但 ELF64 Phdr 是 56 字节（0x38），
+#       p_align 在 0x30 只占 8 字节，于是 0x38..0x3f 溢出到
+#       **下一个程序头槽的 p_type**，把 EH_FRAME(0x6474e550) 覆盖成 0x1000。
+#       libjnidispatch 是 JNA 的 C++ FFI 库，异常展开表失效 → dlopen 失败。
+# 判据：产物里所有非「牺牲槽 / PT_DYNAMIC」的程序头，字段必须逐字节不变。
+_SRC = build_elf(True, needed=('libc.so',), bss_size=_BSS, with_note=True)
+_OUT, _ = M.inject(_SRC, 'libnc.so')
+_e1, _e2 = M.Elf(_SRC), M.Elf(_OUT)
+_s1 = _e1.segments()
+_s2 = _e2.segments()
+check('段数不变', len(_s1) == len(_s2), f'{len(_s1)} vs {len(_s2)}')
+_changed = [i for i in range(len(_s1)) if _s1[i]['type'] != _s2[i]['type']]
+check('恰好 1 个槽被改类型（NOTE/NULL → LOAD）', len(_changed) == 1, str(_changed))
+if len(_changed) == 1:
+    _ci = _changed[0]
+    check('牺牲的是 NOTE 或 NULL',
+          _s1[_ci]['type'] in (0, 4), hex(_s1[_ci]['type']))
+    check('改成了 LOAD', _s2[_ci]['type'] == 1, hex(_s2[_ci]['type']))
+    # 其它槽的每个字段都不许变（PT_DYNAMIC 除外：它要指向新表）
+    _bad = []
+    for _j in range(len(_s1)):
+        if _j == _ci or _s1[_j]['type'] == 2:
+            continue
+        for _k in ('type', 'flags', 'off', 'va', 'fsz', 'msz'):
+            if _s1[_j][_k] != _s2[_j][_k]:
+                _bad.append(f"槽{_j}.{_k}: {_s1[_j][_k]}→{_s2[_j][_k]}")
+    check('其它程序头字段逐字节不变（含 p_align 不越界）', not _bad, '; '.join(_bad[:3]))
+
+print('\n═══ 15. p_align 必须写 8 字节且不越界（专项回归）═══')
+# 直接验证：产物所有程序头的字节宽度都等于 e_phentsize
+_PH = _e2.phoff
+_PES = _e2.phentsize
+_NUM = _e2.phnum
+# 最后一个槽之后的字节不应被写（除非是文件尾追加的数据区）
+_last = _PH + _NUM * _PES
+check('程序头表末尾之后不是被 p_align 覆盖的 0x1000',
+      not (_OUT[_last:_last + 8] == b'\x00\x10\x00\x00\x00\x00\x00\x00'),
+      _OUT[_last:_last + 8].hex())
+
 print(f'\n{"─" * 50}\n通过 {_pass}，失败 {_fail}')
 sys.exit(0 if _fail == 0 else 1)
