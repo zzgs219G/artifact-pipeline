@@ -2102,6 +2102,13 @@ SIG_SEC_MARKED_NOVMP
  *    是 sig_check_entry / sig_verify 两层，全是错的。
  *
  * 返回 "needed" / "direct" / NULL（取不到帧）。 */
+/* ⚠️ 必须局部关掉 -Wframe-address：CI 用 -Werror，
+ *    而 __builtin_return_address(1)（非零参数）会被 clang 判为
+ *    "unsafe"（它无法证明调用栈上真有两层）。这是【刻意的】——
+ *    constructor 由 linker 调，栈上必然有调用者，取第二层是安全的。
+ *    函数级 pragma 而不是全局 CFLAGS：避免放宽其它文件的检查。 */
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wframe-address"
 static const char *sig_load_origin_at_entry(uintptr_t *delta_out) {
     void *ra0 = __builtin_return_address(0);
     void *ra1 = __builtin_return_address(1);
@@ -2115,6 +2122,7 @@ static const char *sig_load_origin_at_entry(uintptr_t *delta_out) {
     if (delta_out) *delta_out = d1 - d0;
     return (d1 - d0) < 0x1000 ? "needed" : "direct";
 }
+#pragma clang diagnostic pop
 
 static const char *g_sig_origin = NULL;
 static uintptr_t g_sig_origin_delta = 0;
