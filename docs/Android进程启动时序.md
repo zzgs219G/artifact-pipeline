@@ -93,11 +93,19 @@ Application.<clinit>  →  attachBaseContext  →  Provider.onCreate  →  Appli
 `callApplicationOnCreate()`（行 6998）之前。不是「Compose 多返回路径」
 也不是「initOrder 意外」—— 那是我 2026-12-12 早期写在此处的错误解释，已删。
 
-⚠️ 早先还有一份真机顺序写的是「L4 早于 L1（Application.<clinit>）」——
-   那条**存疑未复核**：按 AOSP，`<clinit>` 在 `makeApplicationInner`（6959）
-   就跑了，应在 L4 之前。若真机确实观察到相反，说明该机型 `Application`
-   类被提前加载（如壳的 `attachBaseContext` 直接引用）—— 需要重新抓日志确认，
-   不要凭它下结论。
+⚠️ **2026-12-12 真机已复核确认**：`Application.<clinit>`（第①层）确实
+   **早于第④层 Provider**，与 AOSP 一致。证据（四层全开的包）：
+
+```
+[layer] L4 本层已执行（ContentProvider.onCreate）
+[layer] early L4 之前 nc 已被加载（可能是 ①或②，看 src=）
+[layer] L4 ⏭️ 跳过（nc 已加载，不是本层干的）
+nc0 rc=0 src=direct ra_delta=0xbb88      ← direct=Java 主动；0xbb88=直接加载
+```
+
+`src=direct` 排除了第②层（那会是 `src=needed` / `ra_delta=0x188`），
+且在 L4 之前只有第①层能加载 → 判定为 `Application.<clinit>` 抢到的。
+**这条彻底否掉了旧文档「L1 晚于 Provider」的说法。**
 
 **结论（对四层冗余的意义）**：
 - AOSP 顺序是 `② → ①(Application.<clinit>) → ④ → ③`，但**别依赖顺序**：
