@@ -66,8 +66,13 @@ on:
         required: false
         type: boolean
         default: true
+      direct_load:
+        description: '【默认开】第③层：直接调用 System.load(绝对路径) + 方法内字符串加密（dex 里搜不到 nc/loadLibrary/java.lang.System）。关掉=少一层兜底'
+        required: false
+        type: boolean
+        default: true
       reflect_load:
-        description: '【默认开】第③层：反射 + 方法内字符串加密加载 nc（dex 里搜不到 nc/loadLibrary/java.lang.System）。关掉=只有直调层兜底'
+        description: '【已废弃，用 direct_load】旧名，2026-12-12 前叫这个（当时真是反射，现在不是）。保留仅为兼容老调用方'
         required: false
         type: boolean
         default: true
@@ -253,13 +258,14 @@ jobs:
         if: steps.scope.outputs.code == 'true'
         run: python3 scripts/inject/tests/test_inject_loadlib.py
 
-      # inject-reflect-load 是第三层兜底（反射 + 字符串加密）。它踩过的坑
-      # 全是【静默失败】：真机上只表现为"删掉第①层后不崩"，而那个现象有
-      # 多种解释。26 断言钉住本轮所有教训（每个 return 都插 / Application
-      # 覆盖 / 必须传 Context / 密文能还原 / smali 无明文）。
-      - name: inject-reflect-load 第三层兜底（26 断言，纯 stdlib）
+      # inject-reflect-load 是第③层兜底（直接调 System.load + 字符串加密）。
+      # 它踩过的坑全是【静默失败】：真机上只表现为"删掉第①层后不崩"，而那个
+      # 现象有多种解释。45 断言钉住所有教训（每个 return 都插 / Application
+      # 覆盖 / 必须传 Context / 密文能还原 / smali 无明文 / 不用反射）。
+      # ⚠️ 名字里的 reflect 是历史遗留（2026-12-12 已改直调，反射会崩）。
+      - name: inject-reflect-load 第③层兜底（45 断言，纯 stdlib）
         if: steps.scope.outputs.code == 'true'
-        run: python3 scripts/inject/tests/test_inject_reflect_load.py
+        run: python3 scripts/inject/tests/test_inject_direct_load.py
 
       # lib-smali 是 smali 文本操作的**底层原语**（方法头解析 / 方法体切分 /
       # 寄存器行定位）。被 5+ 个模块依赖 —— 原语错了上层全错，且表现各不相同
@@ -979,15 +985,19 @@ jobs:
       # 为什么用 env 而不是 CLI 参数：它不该出现在 protect.sh 的
       # usage 里（那会让人以为它是正式选项），也不进 config-schema
       # （App 端看不到，不会被误勾）。
-      # NC_HIDE_LOAD（2026-12-10）：用 DT_NEEDED 替代 loadLibrary 插桩。
-      # 见 protect.sh 里 NC_HIDE_LOAD 的注释（三处改动 + 四条纪律）。
+      # NC_HIDE_LOAD（2026-12-10）：额外叠加 DT_NEEDED libnc.so（不是替代）。
+      # 四层冗余里的第②层，见 protect.sh 里 NC_HIDE_LOAD 的注释。
       NC_HIDE_LOAD: ${{ inputs.hide_load && '1' || '0' }}
-      # NC_REFLECT_LOAD（2026-12-10）：第三层兜底，反射 + 字符串加密。
-      # 见 protect.sh 里 NC_REFLECT_LOAD 的注释（三层分工 + 实测依据）。
-      NC_REFLECT_LOAD: ${{ inputs.reflect_load && '1' || '0' }}
+      # NC_DIRECT_LOAD（2026-12-12 改名，原名 NC_REFLECT_LOAD）：第③层兜底，
+      # 直接调用 System.load + 字符串加密。
+      # ⚠️ 原名里的 REFLECT 是 2026-12-10 的实现，12-12 证明反射会走 APEX ns
+      #    → JNI_ERR → 崩，已改直调 —— 名实不符误导过人，故改名。
+      # 兼容：inputs.direct_load 优先；没给时退回旧的 inputs.reflect_load
+      #       （老调用方/workflow_dispatch 记录仍可用）。
+      NC_DIRECT_LOAD: ${{ (inputs.direct_load && inputs.reflect_load) && '1' || '0' }}
       # NC_LOADLIB（2026-12-11）：第①层开关。默认 1。
       # 置 0 用于验证「第③层能否独立兜底」—— 这是四层冗余的核心问题：
-      # 删光 dex 里的 loadLibrary 后，反射层能不能救场。
+      # 删光 dex 里的 loadLibrary 后，第③层能不能救场。
       NC_LOADLIB: ${{ inputs.loadlib && '1' || '0' }}
       # NC_PROVIDER_LOAD（2026-12-12）：第④层开关。默认 1。
       NC_PROVIDER_LOAD: ${{ inputs.provider_load && '1' || '0' }}

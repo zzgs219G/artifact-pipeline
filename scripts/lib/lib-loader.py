@@ -23,14 +23,14 @@
     scripts/anti-diff/anti-diff.py           _ROOT + relpath（import 写在函数里）
     scripts/uncheck/inject.py                _ROOT + *relpath（元组，有 fail-fast）
     scripts/uncheck/run.py                   _ROOT + *relpath（自己算 root）
-    scripts/inject/inject-reflect-load.py    传绝对路径（无 fail-fast）
+    scripts/inject/inject-direct-load.py    传绝对路径（无 fail-fast）
 
 同一个概念四种写法。更糟的是**失败是静默的**：调用方常写
 
     except Exception:
         return None
 
-本轮就踩过一次 —— `inject-reflect-load.py` 调了不存在的 `parse_manifest`，
+本轮就踩过一次 —— `inject-direct-load.py` 调了不存在的 `parse_manifest`，
 `AttributeError` 被 `except` 吞掉，导致 Application 注入点永远找不到，
 而日志上零信息。所以本模块的核心价值不只是"少写几行"，
 更是**统一的 fail-fast 行为**。

@@ -66,11 +66,58 @@ for a in "$@"; do
   case "$a" in d) mode="d" ;; b) mode="b" ;; esac
   prev="$a"
 done
+echo "CALL args=$* | apktool=$apktool mode=$mode out=$out" >> /data/data/com.termux/files/home/tmpwork/calls.txt
 [[ $apktool -eq 1 ]] || exit 0
 if [[ -n "$out" ]]; then
   if [[ "$mode" == "d" ]]; then
     mkdir -p "$out/smali"
-    printf 'x' > "$out/AndroidManifest.xml"
+    # ⚠️ 必须是【可解析】的 manifest，不能是 1 字节占位（2026-12-12 修）：
+    #    inject-javacheck.parse_manifest 对「读不出文本」会 raise RuntimeError
+    #    （那是 2026-11-27 有意改的 —— 别让它静默降级到 Activity），
+    #    set -e 下整个 protect.sh 直接退出，本测试就从"编排冒烟"变成"全红"。
+    #    文本 XML 是 parse_manifest 支持的形态（不需要造二进制 AXML）。
+    cat > "$out/AndroidManifest.xml" <<'AXML'
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+          package="com.example.stub">
+    <application android:name="com.example.stub.StubApp">
+        <activity android:name="com.example.stub.MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
+AXML
+    mkdir -p "$out/smali/com/example/stub"
+    cat > "$out/smali/com/example/stub/StubApp.smali" <<'SMALI'
+.class public Lcom/example/stub/StubApp;
+.super Landroid/app/Application;
+.method public constructor <init>()V
+    .locals 0
+    invoke-direct {p0}, Landroid/app/Application;-><init>()V
+    return-void
+.end method
+.method public onCreate()V
+    .locals 0
+    invoke-super {p0}, Landroid/app/Application;->onCreate()V
+    return-void
+.end method
+SMALI
+    cat > "$out/smali/com/example/stub/MainActivity.smali" <<'SMALI'
+.class public Lcom/example/stub/MainActivity;
+.super Landroid/app/Activity;
+.method public constructor <init>()V
+    .locals 0
+    invoke-direct {p0}, Landroid/app/Activity;-><init>()V
+    return-void
+.end method
+.method protected onCreate(Landroid/os/Bundle;)V
+    .locals 0
+    invoke-super {p0, p1}, Landroid/app/Activity;->onCreate(Landroid/os/Bundle;)V
+    return-void
+.end method
+SMALI
   elif [[ "$mode" == "b" ]]; then
     python3 -c 'import sys,zipfile; z=zipfile.ZipFile(sys.argv[1],"w"); z.writestr("AndroidManifest.xml","x"); z.writestr("classes.dex","dex"); z.close()' "$out"
   fi

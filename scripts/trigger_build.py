@@ -867,11 +867,15 @@ def main() -> int:
                     help="【默认已开】第②层：给业务 so 挂 DT_NEEDED libnc.so")
     ap.add_argument("--no-hide-load", dest="hide_load", action="store_false",
                     help="关掉第②层（对比排查用）")
-    ap.add_argument("--reflect-load", dest="reflect_load", action="store_true",
-                    default=None,
-                    help="【默认已开】第③层：反射 + 字符串加密加载 nc")
-    ap.add_argument("--no-reflect-load", dest="reflect_load", action="store_false",
-                    help="关掉第③层（对比排查用）")
+    # 2026-12-12 改名：第③层从反射改成【直接调用 System.load】，名字跟上。
+    # 旧参数 --reflect-load / --no-reflect-load 保留为别名（老脚本照旧能跑）。
+    ap.add_argument("--direct-load", "--reflect-load", dest="direct_load",
+                    action="store_true", default=None,
+                    help="【默认已开】第③层：直接调用 System.load + 字符串加密加载 nc"
+                         "（--reflect-load 是旧名，等价）")
+    ap.add_argument("--no-direct-load", "--no-reflect-load", dest="direct_load",
+                    action="store_false",
+                    help="关掉第③层（对比排查用；旧名 --no-reflect-load 等价）")
     # 2026-12-11：验证第③层能否独立兜底时必须能关掉第①层。
     # 不加这个开关就只能手工改 dex（麻烦且易错 —— 试过一次，还得重签名）。
     ap.add_argument("--loadlib", dest="loadlib", action="store_true",
@@ -1205,12 +1209,15 @@ def _do_build(args, config, token, key, base_name):
     if getattr(args, "profileable", False):
         payload["profileable"] = True
     # hide_load（2026-12-10）：DT_NEEDED 替代 loadLibrary 插桩。仅 --direct 可达
-    # hide_load / reflect_load（2026-12-10）：默认开，--no-xxx 显式关。
+    # hide_load / direct_load（2026-12-10 建，12-12 改名）：默认开，--no-xxx 显式关。
     # 只在 --direct 模式下有效（relay 会静默丢弃未知字段）。
     if getattr(args, "hide_load", None) is not None:
         payload["hide_load"] = args.hide_load
-    if getattr(args, "reflect_load", None) is not None:
-        payload["reflect_load"] = args.reflect_load
+    if getattr(args, "direct_load", None) is not None:
+        # 2026-12-12 改名。两个键都发：新服务端认 direct_load，
+        # 老服务端只认 reflect_load —— 同时给可兼容两种网关版本。
+        payload["direct_load"] = args.direct_load
+        payload["reflect_load"] = args.direct_load
     # loadlib（2026-12-11）：第①层开关，仅用于验证第③层独立兜底能力。
     if getattr(args, "loadlib", None) is not None:
         payload["loadlib"] = args.loadlib
@@ -1249,7 +1256,8 @@ def _do_build(args, config, token, key, base_name):
         # 直接喂 gh 会撞 422 Unexpected inputs（display_name 是 relay 专用）。
         _WF_INPUTS = {"apk_url", "protect_config", "dpt_extra_args", "sign",
                       "amice_probe", "no_lock", "no_nox", "debug_report",
-                      "abis", "strdec_profile", "profileable", "hide_load", "reflect_load"}
+                      "abis", "strdec_profile", "profileable", "hide_load",
+                      "direct_load", "reflect_load"}
         for k, v in payload.items():
             if k == "workflow_file" or k not in _WF_INPUTS:
                 continue
