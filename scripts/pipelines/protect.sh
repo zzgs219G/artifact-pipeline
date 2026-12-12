@@ -3795,16 +3795,64 @@ print(f"  ✅ 类描述符已进字符串池（说明有引用）")
 #   产物里消失，`'forName' not in S` 恒真 → 只要同 dex 出现任何 loadLibrary
 #   （哪怕来自 xCrash 文案）就误报失败；提示语「像是直调形态」本身也已过时。
 #
-# ⚠️ 那能不能改成「本 dex 不许有明文 nc / loadLibrary」？**不能**，已实测：
-#   拿一个已知正常的加固包（样本.apk）数字符串池，classes.dex 里
+# ⚠️ 也不能改成「本 dex 不许有明文 nc / loadLibrary」：已实测，拿已知正常的
+#   加固包（样本.apk）数字符串池，classes.dex 里
 #     · "nc" 精确命中 1 次，邻居是 nb / nbsp / ncVerify / ncguard —— 业务串
 #     · "loadLibrary" 精确命中 1 次 —— xCrash 的报错文案
-#   两者都不是我们插的，但字符串池**不记录来源**，无从区分 → 必然误报。
+#   字符串池**不记录来源**，无从区分 → 必然误报。
 #
-# 所以这里只做能判定的事：本层的类确实进了产物。至于「密文有没有生效」，
-# 由 inject-reflect-load.py 自己的 45 条断言在注入阶段保证（它直接读 smali
-# 源码，能精确判断），不必在产物里重做一遍不可靠的推断。
-print("  ℹ️ 明文隐蔽性由 inject-reflect-load.py 的 45 条断言保证（字符串池不记录来源，产物层无法判定）")
+# ── 现在查真正可判定的东西：字节码里的方法调用（2026-12-12 加）──────────
+# 判据：LoaderInit 的方法里必须有一条【直接调用】System;->load 的指令。
+# 这是结构事实，不是字符串 —— 业务代码不会有「类名 LoaderInit + 方法名 load
+# + 恰好调 System.load」这种巧合，所以不会误报。
+#
+# 为什么值得单独断言：注入阶段的 45 条断言只看 smali **源码**。如果 d8 把
+# 密文常量优化掉、或注入某步静默失败，源码层面查不出来，构建照样全绿。
+# 这条是唯一的产物级把关。
+#
+# 同时钉住 2026-12-12 那次崩溃的写法：必须是 invoke-static（直接调用），
+# 出现 invoke-virtual/call 反射链（Class.forName→getMethod→invoke）即为错误。
+rr = 0
+try:
+    sys.path.insert(0, os.path.join(os.environ.get('ROOT', '.'), 'tools', 'Dex2C'))
+    from androguard.core.bytecodes import dvm
+    d = dvm.DalvikVMFormat(z.read(found_class))
+    direct, reflect_chain = 0, 0
+    for m in d.get_methods():
+        if m.get_class_name() != DESC:
+            continue
+        code = m.get_code()
+        if code is None:
+            continue
+        for ins in code.get_bc().get_instructions():
+            out = ins.get_output()
+            nm = ins.get_name()
+            if 'System;->load(' in out:
+                if nm in ('invoke-static', 'invoke-static/range'):
+                    direct += 1
+                else:
+                    # 反射链或其它形态 —— 2026-12-12 已证明会走 APEX ns → JNI_ERR
+                    reflect_chain += 1
+                    print(f"  ❌ {m.get_name()} 用 {nm} 调 System.load —— 必须直接调用")
+            if 'reflect/Method;->invoke(' in out:
+                reflect_chain += 1
+                print(f"  ❌ {m.get_name()} 里有 Method.invoke 反射链")
+    if direct == 0:
+        print(f"  ❌ {DESC} 里找不到直接调用 System;->load 的指令（密文被优化掉？注入没生效？）")
+        rr = 4
+    elif reflect_chain:
+        rr = 5
+    else:
+        print(f"  ✅ 直接调用 System;->load（{direct} 处，invoke-static）")
+except ImportError as e:
+    # androguard 不可用时不阻断构建 —— 这条是加强检查，不是必需依赖。
+    # （注入阶段的 45 条断言仍在把关，见 inject-reflect-load.py）
+    print(f"  ⚠️ 跳过字节码检查（androguard 不可用: {e}）；注入阶段断言仍在")
+
+# ⚠️ 必须显式退出：rr 不是 0 时让 shell 侧的红灯真的亮起来。
+#    （漏了这行的话，前面所有 ❌ 都只是打印，构建照样全绿 —— 正是本仓库
+#      反复踩的「功能失效但构建全绿」那一类。AGENTS.md §3.3）
+sys.exit(rr)
 PYRASSERT
   _rassert_rc=$?
   if [[ "$_rassert_rc" != "0" ]]; then
