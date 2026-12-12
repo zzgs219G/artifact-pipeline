@@ -527,7 +527,7 @@
     :goto_0
     new-instance v2, Ljava/lang/StringBuilder;
 
-    const-string v3, "reflect load failed: "
+    const-string v3, "load failed: "
 
     invoke-direct {v2, v3}, Ljava/lang/StringBuilder;-><init>(Ljava/lang/String;)V
 

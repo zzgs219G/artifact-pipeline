@@ -4,7 +4,8 @@
 
 ═══ 为什么要有这一层 ═══
 
-前三层都活在 dex 里：删几条 invoke-static 就全没了。
+前三层都活在 dex 里（①③④ 是 dex/manifest 里的 Java 代码，
+② 是 so 的 ELF 依赖）：删几条 invoke-static 就全没了。
 第④层活在 AndroidManifest.xml 里：
 
     <provider android:name="...ProviderInit"
@@ -13,7 +14,8 @@
 
 删它必须动 manifest，且删不干净会留下可检测的不一致
 （声明了类不在 → 启动即崩；类在没声明 → 可扫出来）。
-执行时机也最早（系统先装 Provider，再初始化 Application）。
+执行时机早于 Application.onCreate（installContentProviders 在
+callApplicationOnCreate 之前），但晚于 Application.<clinit>。
 
 ═══ 这一组钉住什么 ═══
 

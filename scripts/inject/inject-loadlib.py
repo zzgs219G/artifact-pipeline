@@ -328,11 +328,17 @@ def find_application_class(decompiled_dir):
 
     原来只插 LAUNCHER activity（如 MainActivity），但它的 <clinit> 要等
     MainActivity **类被加载**才执行 —— 而那时 Application.onCreate 早就跑完了。
-    所以第①层实际上【永远晚于】第③层（反射在 Application.onCreate 里跑）：
-        L4 Provider → L3 反射（Application.onCreate）→ L1（MainActivity.<clinit>）
-    结果第③层成了"第一个加载者"，在 APEX namespace 里 JNI_Err → 崩。
+    所以第①层实际上【永远晚于】第③层：
+        L4 Provider → L3（Application.onCreate）→ L1（MainActivity.<clinit>）
+    结果第③层成了"第一个加载者"，若它当时还是反射形态就会在 APEX namespace
+    里 JNI_Err → 崩。
 
-    插到 Application 类的 <clinit> 就没这问题：Application 类一定最先加载。
+    插到 Application 类的 <clinit> 就没这问题：Application 类一定最先加载
+    （AOSP 铁证：makeApplicationInner → instantiateApplication →
+     cl.loadClass(className).newInstance()，<clinit> 在 newInstance 时触发，
+     早于 installContentProviders 与 callApplicationOnCreate）。
+    ⚠️ 所以修好之后，第①层其实是**最早**的一层 —— 别再沿用「L1 永远晚于
+       L3」这条旧结论（那是只插 LAUNCHER 时代的实测）。
     （没有自定义 Application 时返回 None —— 那只能退回只插 Activity。）
 
     复用了 inject-javacheck.parse_manifest（单一真相，不自己写 AXML 解析）。"""

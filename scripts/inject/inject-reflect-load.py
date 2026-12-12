@@ -1,28 +1,58 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""inject-reflect-load.py — 第三层 so 加载兜底：反射 + 方法内字符串加密
+"""inject-reflect-load.py — 第三层 so 加载兜底：直接调用 System.load + 字符串加密
+
+⚠️ 脚本名里的 "reflect" 是 2026-12-10 的历史遗留 —— 当时确实用反射。
+   2026-12-12 真机逐层验证证明反射不可用（见下），已改成直接调用。
+   名字不改是为了不动 workflow input、CI 与 45 条测试。
 
 注入的类是 com.android.support.loader.LoaderInit（中性名，见 DESC 注释）。
 源文件 scripts/guard/javalink/stub-src/LoaderInit.java，smali 由 build-guard.sh 生成。
 
 ═══════════════════════════════════════════════════════════════════════
-三层兜底的分工（互相独立，删任一层仍有另外两层）
+四层兜底的分工（互相独立，删任一层仍有另外三层）
 ═══════════════════════════════════════════════════════════════════════
   ① dex 直调   System.loadLibrary("nc")        ← inject-loadlib.py
   ② ELF 依赖   DT_NEEDED libnc.so              ← inject-needed.py
-  ③ 反射加密   Class.forName(解密(...)).invoke ← 本脚本
+  ③ 直调加密   System.load(绝对路径)，密文      ← 本脚本
+  ④ AXML 组件  Manifest 注册 ContentProvider    ← inject-provider-load.py
 
 ═══════════════════════════════════════════════════════════════════════
-为什么第三层能躲过静态搜索（本仓库实测）
+⚠️⚠️ 为什么是【直接调用】而不是反射（2026-12-12 真机实证）
 ═══════════════════════════════════════════════════════════════════════
-  javac → d8 后逐条比对 dex 字符串池：
+  同一个包、同样只剩第③层，只改调用方式：
 
-    直调版：  "nc" ✓  "loadLibrary" ✓  "java.lang.System" ✓
-    反射版：  "nc" ✗  "loadLibrary" ✗  "java.lang.System" ✗
-              只剩 "forName" / "getMethod" / "invoke"
-              （JDK 标准反射 API 名，全世界 App 都在用，零指向性）
+    反射调用： Load libnc.so using APEX ns com_android_art
+              for caller core-oj.jar              ← 错的 ns
+              → JNI_ERR from JNI_OnLoad → NativeGuard.kill() → 崩
+
+    直接调用： Load libnc.so using class loader ns clns-10
+              caller=base.apk                     ← 正确的 ns ✅
+
+  根因：ART 按【调用栈顶的 ClassLoader】选 namespace。反射时栈顶是
+  java.lang.reflect.Method（core-oj.jar 的类）→ APEX ns；直接调用时栈顶
+  是本类（App 的类）→ App 的 clns-* ns → 能看到 NcLink → RegisterNatives 成功。
+
+  ⚠️ 2026-12-10 的结论「System.load namespace 无关」是**错的** —— 那是
+     nc 已被加载后的重复调用，看不出 ns 问题。别再据此改回反射。
+
+═══════════════════════════════════════════════════════════════════════
+为什么第三层能躲过静态搜索（2026-12-12 真机产物实测）
+═══════════════════════════════════════════════════════════════════════
+  dex 字符串池逐条比对：
+
+    直调 loadLibrary 版： "nc" ✓  "loadLibrary" ✓  "java.lang.System" ✓
+    本层（加密 + 直调）：  "nc" ✗  "loadLibrary" ✗  "java.lang.System" ✗
 
   密文以 byte[] 的 .array-data 形式存在，strings 扫不到。
+
+  ⚠️ 代价（诚实记录）：直接调用 System.load 会在 dex 里留下
+     `Ljava/lang/System;->load(...)` 的**方法引用**（不是字符串，
+     所以上面的字符串池比对看不到）。静态扫描要反汇编才看得到 ——
+     比明文弱一点，但反射在功能上不可用，功能优先。
+
+  ⚠️ 别用 grep forName 判断本层在不在：本层已不用反射，forName 早就没了。
+     判断它存在与否看类描述符 Lcom/android/support/loader/LoaderInit;。
 
 ═══════════════════════════════════════════════════════════════════════
 注入点选择（2026-12-10 扩，兼容性）
@@ -209,7 +239,7 @@ def _inject_into_method(content, name: str, proto: str, desc):
         :goto_1  if-eqz v0, :cond_3
                  ... return-void      ← 路径 A：Compose 已初始化，提前返回
         :cond_3  ... return-void      ← 路径 B
-      只插最后一个 → 走路径 A 时永不执行 → 反射层等于不存在。
+      只插最后一个 → 走路径 A 时永不执行 → 第③层等于不存在。
       表现极具迷惑性：删掉第①层后**反而不崩**（因为 nc 压根没加载）。
 
     ⚠️⚠️ 2026-12-11 真机 VerifyError（简盒 2.1.3）：**不能用 p0**。

@@ -68,10 +68,11 @@ apksigner sign --ks my.jks --out final.apk out-unsigned.apk
 改了 `AndroidManifest.xml` 的 `android:name` 指向 `SigFixApp`，理由与时序有关：
 
 ```
-ContentProvider.onCreate      ← 最早
+Application.<clinit>          ← 最早（makeApplicationInner 里 loadClass 触发）
 Application.attachBaseContext ← 我们挂在这里（SigFixApp）
-Application.onCreate
-Activity.onCreate             ← 只挂这里会漏掉上面三种
+ContentProvider.onCreate      ← installContentProviders（早于 Application.onCreate）
+Application.onCreate          ← callApplicationOnCreate
+Activity.onCreate             ← 只挂这里会漏掉上面四种
 ```
 
 `SigFixApp` 不是"替换"原 Application，而是**代理**：

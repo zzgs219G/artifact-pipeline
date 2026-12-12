@@ -7,7 +7,7 @@
 ═══════════════════════════════════════════════════════════════════════
   ① dex 直调    System.loadLibrary("nc")      ← inject-loadlib.py
   ② ELF 依赖    DT_NEEDED libnc.so            ← inject-needed.py
-  ③ 反射加密    Class.forName(解密).invoke    ← inject-reflect-load.py
+  ③ 直调加密    System.load(绝对路径)，密文    ← inject-reflect-load.py
   ④ AXML 组件   Manifest 注册 ContentProvider ← 本脚本
 
 ═══════════════════════════════════════════════════════════════════════
@@ -23,9 +23,14 @@
 删掉它必须动 manifest（不像删 dex 里一行指令那么干净），而且删了
 manifest 声明却留着类、或留着声明删了类，都会留下可检测的不一致。
 
-而且执行时机**最早**（系统先装 Provider，再初始化 Application）：
-    ContentProvider.onCreate   ← 本层
-    Application.onCreate       ← 第①③层
+执行时机比 Application.onCreate **早**（AOSP ActivityThread.handleBindApplication，
+android14 实测行号）：
+    6959  makeApplicationInner()      ← 触发 Application.<clinit>（第①层）
+    6983  installContentProviders()   ← Provider.onCreate（本层）
+    6998  callApplicationOnCreate()   ← Application.onCreate（第③层）
+
+⚠️ 所以本层早于第③层，但**不是最早** —— Application.<clinit>（第①层）
+   在 6959 就跑了。别再写「本层执行时机最早」（旧注释是错的）。
 
 ═══════════════════════════════════════════════════════════════════════
 本脚本做三件事

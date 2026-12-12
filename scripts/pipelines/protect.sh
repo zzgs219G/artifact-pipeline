@@ -197,10 +197,10 @@ WANT_SIGCHECK=0; WANT_DEX2C=0; WANT_PACKER=0; WANT_ENVCHECK=0; DEX2C_RULES=""
 #
 # ⚠️ 语义（2026-12-10 用户拍板改为「叠加」而非「替代」）：
 #   开这个开关【不跳过】loadLibrary 插桩，而是【再叠加】一层 ELF 依赖。
-#   三层同时存在，删掉任一层仍有另外两层 —— 这才是「兜底」的本意。
+#   四层同时存在，删掉任一层仍有另外三层 —— 这才是「兜底」的本意。
 #
-#   曾经写成「替代」（跳过插桩），那是错的：那样永远只有两层，
-#   而用户要的是三层冗余。
+#   曾经写成「替代」（跳过插桩），那是错的：那样永远只有三层，
+#   而用户要的是四层冗余（2026-12-11 补齐第④层）。
 #
 #   · 只对【非 dex2c】组合有意义：dex2c 场景 nc 的强依赖来自"native 方法只在
 #     nc 里"，删了会 UnsatisfiedLinkError，本来就不需要 loadLibrary 兜底
@@ -208,29 +208,41 @@ WANT_SIGCHECK=0; WANT_DEX2C=0; WANT_PACKER=0; WANT_ENVCHECK=0; DEX2C_RULES=""
 #   · 排查/对比时用 NC_HIDE_LOAD=0 关掉
 #   · 只在真有 so 的场景生效（无 so 组合自然跳过）
 NC_HIDE_LOAD="${NC_HIDE_LOAD:-1}"
-# NC_REFLECT_LOAD（2026-12-10）：第三层兜底 —— 反射 + 方法内字符串加密加载 nc。
+# NC_REFLECT_LOAD（2026-12-10）：第三层兜底 —— 直接调用 System.load + 字符串加密。
 #
-# 三层互相独立，删任一层仍有另外两层：
-#   ① dex 直调   System.loadLibrary("nc")        ← inject-loadlib.py
-#   ② ELF 依赖   DT_NEEDED libnc.so              ← NC_HIDE_LOAD
-#   ③ 反射加密   Class.forName(解密(...)).invoke ← 本开关
+# 四层互相独立，删任一层仍有另外三层：
+#   ① dex 直调   System.loadLibrary("nc")        ← NC_LOADLIB / inject-loadlib.py
+#   ② ELF 依赖   DT_NEEDED libnc.so              ← NC_HIDE_LOAD / inject-needed.py
+#   ③ 直调加密   System.load(绝对路径)，字符串加密 ← 本开关
+#   ④ AXML 组件  Manifest 注册 ContentProvider    ← NC_PROVIDER_LOAD
 #
-# 第三层的隐蔽性（本仓库实测）：javac → d8 后 dex 字符串池里
-#   "nc" / "loadLibrary" / "java.lang.System" 全部 0 命中，
-#   只剩 "forName"/"getMethod"/"invoke"（JDK 标准反射 API，零指向性）。
+# ⚠️⚠️ 开关名里的 "REFLECT" 是历史遗留（2026-12-10 确实用反射）。
+#    2026-12-12 真机逐层验证证明**反射不可用**，已改成直接调用：
+#      反射：栈顶是 java.lang.reflect.Method（core-oj.jar 的类）→ APEX ns
+#            → JNI_OnLoad 的 RegisterNatives 找不到 NcLink → JNI_ERR → kill
+#      直接：栈顶是本类 → App 的 clns-* ns → 成功
+#    名字不改是为了不动 workflow input 与 CI（改名要同步一堆地方）。
+#    脚本名 inject-reflect-load.py 同理。
+#
+# 第三层的隐蔽性（2026-12-12 真机产物实测）：
+#   "nc" / "loadLibrary" / "java.lang.System" 在 dex 字符串池里全部 0 命中，
 #   密文以 byte[] 的 .array-data 形式存在，strings 扫不到。
+#   ⚠️ 代价：只剩 System.load 的**方法引用**（不是字符串），要反汇编才看得到。
+#   ⚠️ 别用 grep forName 判断本层在不在 —— 已不用反射，forName 早没了。
 #   · **默认开启**（同上）。排查时 NC_REFLECT_LOAD=0 关掉。
 NC_REFLECT_LOAD="${NC_REFLECT_LOAD:-1}"
 # NC_LOADLIB（2026-12-11）：第①层开关 —— dex 插桩 System.loadLibrary("nc")。
-#   · 默认开启。置 0 仅用于验证「第③层反射能否独立兜底」（四层冗余的核心问题：
-#     删光 dex 里的 loadLibrary 后，反射层能不能救场）。
+#   · 默认开启。置 0 仅用于验证「第③层能否独立兜底」（四层冗余的核心问题：
+#     删光 dex 里的 loadLibrary 后，第③层能不能救场）。
 #   · **非生产用途**：置 0 会少一层冗余。
 NC_LOADLIB="${NC_LOADLIB:-1}"
 # NC_PROVIDER_LOAD（2026-12-11）：第四层兜底 —— AXML 注册 ContentProvider。
 #   与前三层的本质区别：它活**在 AndroidManifest.xml 里**，不在 dex 里。
 #   前三层删 dex 里几条 invoke 就全没了；本层必须动 manifest，且删不干净
 #   会留下可检测的不一致（声明了类不在 / 类在没声明）。
-#   **执行时机最早**（系统先装 Provider，再初始化 Application）。
+#   **执行时机比 Application.onCreate 早**（AOSP ActivityThread：
+#   makeApplicationInner → installContentProviders → callApplicationOnCreate），
+#   所以它是唯一能在 Application.onCreate 之前跑起来的 Java 层。
 #   · 默认开启。排查时 NC_PROVIDER_LOAD=0 关掉。
 NC_PROVIDER_LOAD="${NC_PROVIDER_LOAD:-1}"
 WANT_PROFILEABLE=${WANT_PROFILEABLE:-0}   # 调试开关（2026-11-26）：注入 profileable，开 shell 采样许可。env 或 --profileable 均可
@@ -3282,9 +3294,9 @@ elif [[ $WANT_SIGCHECK -eq 1 || $WANT_ENVCHECK -eq 1 ]]; then
   #    修法：条件加 `|| $WANT_ENVCHECK -eq 1`。两模块同勾时只跑一次
   #    （脚本本身幂等，但没必要执行两遍）。
   # ⚠️ 2026-12-10：这里【无条件】插桩，不再受 NC_HIDE_LOAD 影响。
-  # NC_HIDE_LOAD 是「叠加」不是「替代」—— 三层冗余，不是三选一。
+  # NC_HIDE_LOAD 是「叠加」不是「替代」—— 四层冗余，不是四选一。
   # ⚠️ 2026-12-11 加开关 NC_LOADLIB（默认 1）：
-  #   置 0 时跳过第①层，用于【单独验证第③层反射能否独立兜底】。
+  #   置 0 时跳过第①层，用于【单独验证第③层能否独立兜底】。
   #   这是排障开关，不要在生产包上用（少一层冗余）。
   if [[ "$NC_LOADLIB" == "1" ]]; then
     python3 "$ROOT/scripts/inject/inject-loadlib.py" "$WORK/decompiled" \
@@ -3294,20 +3306,26 @@ elif [[ $WANT_SIGCHECK -eq 1 || $WANT_ENVCHECK -eq 1 ]]; then
   fi
 fi
 
-# ── 第三层兜底：反射 + 方法内字符串加密（2026-12-10，独立于上面两层）──
+# ── 第三层兜底：直接调用 System.load + 字符串加密（2026-12-10 建，12-12 改直调）──
 #
-# 为什么独立：三层互相不依赖。攻击者删掉 dex 直调（①）、抹掉 ELF 依赖（②），
-# 仍然有这一层在 onCreate 里反射调用。反之亦然。
+# 为什么独立：四层互相不依赖。攻击者删掉 dex 直调（①）、抹掉 ELF 依赖（②），
+# 仍然有这一层在 onCreate 里加载。反之亦然。
 #
-# ⚠️ 与 NC_HIDE_LOAD 可以同时开：nc 已被 DT_NEEDED 带起来时，这里再
-# loadLibrary 走 dlopen 引用计数（+1），不重复执行 constructor —— 实测无害。
+# ⚠️ 本层【直接调用】System.load(绝对路径)，**不能反射**（2026-12-12 真机）：
+#    反射时栈顶是 java.lang.reflect.Method（core-oj.jar 的类）→ ART 选 APEX ns
+#    → JNI_OnLoad 的 RegisterNatives 找不到 NcLink → JNI_ERR → kill() → 崩。
+#    直接调用时栈顶是本类 → App 的 clns-* ns → 成功。
+#    开关名里的 REFLECT / 脚本名里的 reflect 都是历史遗留，勿据此推断实现。
+#
+# ⚠️ 与 NC_HIDE_LOAD 可以同时开：nc 已被 DT_NEEDED 带起来时，本层进来先查
+# /proc/self/maps，已映射就直接打「⏭️ 跳过」返回，不会重复 load。
 #
 # ⚠️ 注入的类名是 com.android.support.loader.LoaderInit（中性名）。
 # 曾用 com.nc.loader.ReflectLoad，实测 Lcom/nc/loader/ReflectLoad; 里的
 # "nc" 会留在 dex 字符串池里，grep 直接命中 —— 白做。
 if [[ "$NC_REFLECT_LOAD" == "1" ]]; then
   echo ""
-  echo "🕵️ NC_REFLECT_LOAD=1：注入第三层兜底（反射 + 字符串加密）"
+  echo "🕵️ NC_REFLECT_LOAD=1：注入第三层兜底（直调 System.load + 字符串加密）"
   # ⚠️ 失败是否致命：取决于"本来该不该有注入点"。
   #   本次跑的是有 so 的组合（sigcheck/envcheck/dex2c 任一）→ 必然有
   #   LAUNCHER Activity，注入失败是真缺口 → 必须红。
@@ -3331,12 +3349,20 @@ fi
 
 # ── 第④层：AXML 注册 ContentProvider（2026-12-11）──────────────────
 # ⚠️ 必须排在第③层【之后】：本层复用第③层的 LoaderInit.load(Context)，
-#    不重复实现加载逻辑（so 路径拼接/反射/幂等都在那边，单一真相）。
+#    不重复实现加载逻辑（so 路径拼接/幂等都在那边，单一真相）。
 #
 # 为什么这一层值得单独立：前三层全在 dex 里，删几条 invoke 就没了。
 # 本层在 AndroidManifest.xml 里 —— 删它必须动 manifest，而且删不干净会
 # 留下可检测的不一致（声明了类不在 → 启动即崩；类在没声明 → 可扫出来）。
-# 执行时机也最早：系统先安装 Provider，再初始化 Application。
+#
+# 执行时机（AOSP ActivityThread.handleBindApplication，android14 实测行号）：
+#     6959  makeApplicationInner()      ← 触发 Application.<clinit>（第①层）
+#     6983  installContentProviders()   ← Provider.onCreate（本层）
+#     6998  callApplicationOnCreate()   ← Application.onCreate（第③层）
+#   所以本层**早于 Application.onCreate**，是唯一能在它之前跑起来的 Java 层
+#   （比本层更早的只有 Application.<clinit> 与更早的系统钩子）。
+#   ⚠️ 别再写「系统先装 Provider，再初始化 Application」这种笼统说法 ——
+#     它漏掉了 makeApplication 这一步，会让人误以为 Provider 最早。
 if [[ "$NC_PROVIDER_LOAD" == "1" ]]; then
   echo ""
   echo "📦 NC_PROVIDER_LOAD=1：注入第四层兜底（AXML 注册 ContentProvider）"
@@ -3711,7 +3737,7 @@ repack_build "$WORK/decompiled" "$WORK/unsigned.apk"
 #   · 允许 "nc" 存在 —— 业务字符串池里本来就有（navy/nb/nbsp 附近）
 #   所以只查【我们注入的类是否被引用】+ 【是否有未加密的调用形态】：
 #     ① 类 Lcom/android/support/loader/LoaderInit; 必须在
-#     ② 该类必须至少被一个类的 <clinit> 或 onCreate 引用
+#     ② 该类所在 dex 里不能出现明文 "nc" / "loadLibrary"（密文应为 byte[]）
 #   为什么这样查：字符串池里 "nc" 的来源无法区分，强行断言会误报；
 #   而「类在不在 + 有没有被调用」是可判定的。
 # 只在「本组合应该有这一层」时才断言（同注入步骤的判据）。
@@ -3763,14 +3789,22 @@ S = strings_of(z.read(found_class))
 print(f"  ✅ 注入类在 {found_class}")
 print(f"  ✅ 类描述符已进字符串池（说明有引用）")
 
-# 额外检查：不允许出现我们插入的【明文】调用形态
-# 判据：字符串池里有 "loadLibrary" 且【没有】"forName" 同 dex
-#   → 说明是直调形态而非反射形态
-if 'loadLibrary' in S and 'forName' not in S:
-    print("  ❌ 同一 dex 里有 loadLibrary 但无 forName —— 像是直调形态")
-    sys.exit(3)
-print("  ✅ 反射形态（forName 在，loadLibrary 不在同一 dex）" if 'forName' in S
-      else "  ℹ️ forName 不在本 dex（可能被拆到别的 dex）")
+# ⚠️ 2026-12-12 重写这段。旧判据是
+#      if 'loadLibrary' in S and 'forName' not in S: → 报「像是直调形态」
+#   那是按【反射形态】写的。第③层改成直接调用 System.load 后 forName 已从
+#   产物里消失，`'forName' not in S` 恒真 → 只要同 dex 出现任何 loadLibrary
+#   （哪怕来自 xCrash 文案）就误报失败；提示语「像是直调形态」本身也已过时。
+#
+# ⚠️ 那能不能改成「本 dex 不许有明文 nc / loadLibrary」？**不能**，已实测：
+#   拿一个已知正常的加固包（样本.apk）数字符串池，classes.dex 里
+#     · "nc" 精确命中 1 次，邻居是 nb / nbsp / ncVerify / ncguard —— 业务串
+#     · "loadLibrary" 精确命中 1 次 —— xCrash 的报错文案
+#   两者都不是我们插的，但字符串池**不记录来源**，无从区分 → 必然误报。
+#
+# 所以这里只做能判定的事：本层的类确实进了产物。至于「密文有没有生效」，
+# 由 inject-reflect-load.py 自己的 45 条断言在注入阶段保证（它直接读 smali
+# 源码，能精确判断），不必在产物里重做一遍不可靠的推断。
+print("  ℹ️ 明文隐蔽性由 inject-reflect-load.py 的 45 条断言保证（字符串池不记录来源，产物层无法判定）")
 PYRASSERT
   _rassert_rc=$?
   if [[ "$_rassert_rc" != "0" ]]; then

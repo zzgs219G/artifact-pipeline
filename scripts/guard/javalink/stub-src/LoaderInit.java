@@ -1,51 +1,74 @@
 package com.android.support.loader;
 
 /**
- * LoaderInit — 第三层 so 加载兜底（反射 + 方法内字符串加密）
+ * LoaderInit — 第三层 so 加载兜底（直接调用 System.load + 方法内字符串加密）
  *
  * ═══════════════════════════════════════════════════════════════════════
  * 为什么要有这一层（用户需求 2026-12-10）
  * ═══════════════════════════════════════════════════════════════════════
  *
- * 现有两层都「可能被删」：
- *   ① dex 里 System.loadLibrary("nc")   → 删掉那两条指令就没了
- *   ② 业务 so 的 DT_NEEDED libnc.so      → 删掉 ELF 依赖表项就没了
+ * 四层冗余里的第③层（完整分工见 流程文档 §3.12.12）。四层任一层单独
+ * 都能把 nc 拉起来 —— 这是「兜底」成立的前提，已逐层真机验证。
  *
- * 本类是第三层：dex 里搜不到 "nc"、搜不到 "loadLibrary"，只能看到
+ *   ① dex 直调   System.loadLibrary("nc")        ← inject-loadlib.py
+ *   ② ELF 依赖   DT_NEEDED libnc.so              ← inject-needed.py
+ *   ③ 本类       直接调用 System.load(绝对路径)   ← inject-reflect-load.py
+ *   ④ AXML 组件  Manifest 注册 ContentProvider    ← inject-provider-load.py
+ *
+ * 本类的价值：dex 里搜不到 "nc"、搜不到 "loadLibrary"，只能看到
  * byte[] 初始化数据。删掉它需要先认出「这段循环是在解一个字符串」。
+ * （脚本名与类名里的 "reflect" 是 2026-12-10 的历史遗留 —— 当时确实用反射，
+ *   12-12 真机验证后改成直接调用，见下。名字不改是为了不动测试与 CI。）
  *
  * ═══════════════════════════════════════════════════════════════════════
- * ⚠️ 为什么用 System.load(绝对路径) 而不是 loadLibrary(soname)
+ * ⚠️ 为什么是 System.load(绝对路径) 而不是 loadLibrary(soname)
  * ═══════════════════════════════════════════════════════════════════════
  *
- * 2026-12-10 真机实测：反射调 System.loadLibrary("nc") **必然失败**：
+ * 2026-12-10 真机实测：loadLibrary("nc") 这条路**必然失败**：
  *
  *   nativeloader: Load libnc.so using APEX ns com_android_art
  *                 for caller /apex/com.android.art/javalib/core-oj.jar:
  *                 dlopen failed: library "libnc.so" not found
  *
- * 根因：System.loadLibrary 按【调用栈上的 ClassLoader】决定 namespace。
- * 反射调用时栈顶是 java.lang.reflect.Method（JDK 类，来自 core-oj.jar），
- * ART 据此选了 APEX namespace —— 那儿没有 App 的 libnc.so。
+ * 根因：loadLibrary 走 **soname 解析**，而 soname 解析的 namespace 由
+ * 【调用栈上的 ClassLoader】决定。本类被注入后调用方是 App 的类，但若
+ * 中间隔了一层反射，栈顶就是 java.lang.reflect.Method（JDK 类，来自
+ * core-oj.jar）→ ART 选 APEX namespace → 那儿没有 App 的 libnc.so。
  *
- * 这不是权限问题，是 bionic 的 namespace 隔离：soname 解析依赖 caller。
+ * 这不是权限问题，是 bionic 的 namespace 隔离。
  * 同型坑见 dpt-shell/dpt.cpp:1250（JNI_OnLoad 里 loadLibrary 踩过一模一样）。
  *
- * System.load(绝对路径) 不走 soname 解析，直接 open 那个文件 → namespace
- * 无关，能成功。绝对路径从 Context.getApplicationInfo().nativeLibraryDir
- * 取（系统解压 so 的真实位置，不用猜）。
+ * 绝对路径从 Context.getApplicationInfo().nativeLibraryDir 取
+ * （系统解压 so 的真实位置，不用猜）。
+ *
+ * ⚠️⚠️ 但「用 System.load 就 namespace 无关」是**错的**（2026-12-10 的错误
+ *    结论，12-12 推翻）：
+ *      · System.load 虽然不查 soname，但仍按【调用栈顶的 ClassLoader】选 ns
+ *      · 反射调用 → 栈顶 core-oj.jar → APEX ns → JNI_ERR → kill() → 崩
+ *      · 直接调用 → 栈顶本类 → App 的 clns-* ns → RegisterNatives 成功
+ *    详见下方 load() 方法里的「2026-12-12 真机实测：必须【直接调用】」。
  *
  * ═══════════════════════════════════════════════════════════════════════
- * 为什么字符串要加密（实测依据）
+ * 为什么字符串要加密（实测依据，2026-12-12 按直接调用形态重测）
  * ═══════════════════════════════════════════════════════════════════════
  *
- * javac → d8 后逐条比对 dex 字符串池：
- *   直调版：  "nc" ✓  "loadLibrary" ✓  "java.lang.System" ✓
- *   反射版：  "nc" ✗  "loadLibrary" ✗  "java.lang.System" ✗
- *             只剩 "forName" / "getMethod" / "invoke"
- *             （JDK 标准反射 API 名，全世界 App 都在用，零指向性）
+ * javac → d8 后逐条比对 dex 字符串池（真机产物实测）：
+ *
+ *   直调 loadLibrary 版：  "nc" ✓  "loadLibrary" ✓  "java.lang.System" ✓
+ *   本类（加密 + 直接调 System.load）：
+ *                          "nc" ✗  "loadLibrary" ✗  "java.lang.System" ✗
+ *                          只剩 "getMethod" 等 JDK 通用名（零指向性）
  *
  * 密文以 byte[] 的 .array-data 形式存在，strings 扫不到。
+ *
+ * ⚠️ 代价（诚实记录）：直接调用 System.load 会让 dex 里出现
+ *    `Ljava/lang/System;->load(...)` 的**方法引用**（不是字符串，所以
+ *    上面的字符串池比对看不到它）。静态扫描要反汇编才看得到 —— 比明文
+ *    字符串弱一点，但 12-12 已证明反射在功能上不可用（见上），功能优先。
+ *
+ * ⚠️ 别用 `grep forName` 判断本层在不在：本类已不用反射，forName 早就
+ *    不在产物里了。判断本层存在与否看类描述符
+ *    `Lcom/android/support/loader/LoaderInit;` 是否进了字符串池。
  *
  * ═══════════════════════════════════════════════════════════════════════
  * ⚠️ 为什么是 .java 而不是手写 .smali（纪律）
@@ -69,6 +92,10 @@ package com.android.support.loader;
  *     **必须传 Context**：要靠它取 nativeLibraryDir 拼绝对路径。
  *     注入方插 `invoke-static {p0}, LoaderInit;->load(Landroid/content/Context;)V`
  *     （onCreate 的 p0 是 MainActivity，本身是 Context，零额外寄存器）
+ *     这个单参重载只是转调 `load(ctx, "L3")`，日志里才分得清来源。
+ *   · 第二入口：public static void load(Context, String fromLayer)（2026-12-12）
+ *     第④层 ProviderInit 复用本方法时传 "L4"，否则日志会把 Provider 触发
+ *     也打成 L3，真机上看不出「到底谁加载的」。**新增调用方一律用这个重载。**
  *   · 幂等：重复调用无害（dlopen 有引用计数，第二次只 +1）
  *   · 不抛异常：插在 onCreate 里，失败不能把宿主搞崩
  */
@@ -124,20 +151,26 @@ public final class LoaderInit {
     private static final int K_SUFFIX = 0x5A;
 
     /**
-     * nc 是否已经可用（native 方法能调用 = 已注册好）。
+     * nc 是否已经映射进本进程（判据：/proc/self/maps 里有 libnc.so 的映射行）。
      *
      * 为什么需要它：见 load() 里 2026-12-11 的注释。简单说 —— 第④层 Provider
-     * 比 Application 更早执行，那时 nc 还没加载；如果无条件 System.load，
-     * 会在 APEX namespace 里做【首次加载】，JNI_OnLoad 找不到 App 的类 →
+     * 可能比 Application.onCreate 更早执行（AOSP: installContentProviders 在
+     * callApplicationOnCreate 之前），那时 nc 还没加载；如果无条件 System.load，
+     * 会做【首次加载】且可能落在错的 namespace，JNI_OnLoad 找不到 App 的类 →
      * JNI_ERR → soinfo 坏掉 → 后续 loadLibrary 抛 ULE → Guard kill → 闪退。
      *
-     * 判据选择：直接尝试调用 NcLink 的一个 native 方法（lastJudge，
-     * 只读、无副作用、返回 int）。调用成功 = native 表已注册 = nc 可用。
+     * ⚠️ 判据的演进（别退回去）：
+     *    ① NcLink.lastJudge()  —— weak 符号，没编入时返回 null 指针 → 抛异常
+     *                             → 误判「未就绪」，而 nc 其实好好的
+     *    ② System.loadLibrary 试一次 —— 一次失败就把 soinfo 弄脏
+     *    ③ 读 /proc/self/maps（现在这个）—— 内核真相，不会被 Java 层假象骗到
      *
-     * ⚠️ 用反射而非直接引用 NcLink：本类不能对 NcLink 产生编译期依赖 ——
-     *    NcLink 可能不在（没勾 sigcheck 的组合），直接引用会让类加载失败。
+     * ⚠️ 语义边界：本方法只回答「so 有没有被 mmap 进来」，**不保证**
+     *    JNI_OnLoad 成功、native 方法已注册。但作为「要不要再 load 一次」的
+     *    判据足够 —— 已映射就别重复 load（重复 load 才可能弄坏 soinfo）。
      *
-     * ⚠️ 任何异常都返回 false（= 当作未就绪，走正常加载路径）。
+     * ⚠️ 本方法已不用反射（旧注释说「用反射调 NcLink」已过时）。
+     *    任何异常都返回 false（= 当作未就绪，走正常加载路径）。
      */
     static boolean isNativeReady() {
         // ═══ 2026-12-11 第三次修：改用 /proc/self/maps 判断 ═══
@@ -183,10 +216,11 @@ public final class LoaderInit {
      * 因为 native 侧只能判断「被 so 依赖带起」还是「Java 主动加载」——
      * 而第①③④层全都算「Java 主动」，分不出来。
      *
-     * 所以每层自己在加载前写一行，带上层号：
-     *     [layer] L1 loadlib   (dex 插桩 System.loadLibrary)
-     *     [layer] L3 reflect   (反射 LoaderInit.load)
-     *     [layer] L4 provider  (AXML ContentProvider)
+     * 所以每层自己在加载前写一行，带上层号（2026-12-12 起全中文，每行自带结论）：
+     *     [layer] L1 ✅ 本层正在加载 nc          ← 这一层干的
+     *     [layer] L3 ⏭️ 跳过（nc 已加载，不是本层干的）
+     *     [layer] L4 本层已执行（ContentProvider.onCreate）
+     *     [layer] early L4 执行时 nc 还没加载
      *
      * 第②层没有 Java 代码，由 native 的 `src=needed` 体现。
      *
@@ -199,28 +233,30 @@ public final class LoaderInit {
      *    抛异常会让 App 起不来。加载 so 失败只是「少一层兜底」。
      *
      * @param layer 层标识（"L1"/"L3"/"L4"）
-     * @param what  该层在做什么（"loadlib"/"reflect"/"provider"）
+     * @param what  该层在做什么（中文描述，如「✅ 本层正在加载 nc」）
      * @param ctx   Context（用来定位 files 目录）
      */
     /**
-     * 判定第①②层谁加载的（2026-12-11）。
+     * 判定进本层之前 nc 是否已被加载（2026-12-11，2026-12-12 修）
      *
      * ═══ 为什么不能直接打日志 ═══
      *
      * L1（`<clinit>` 里的 System.loadLibrary）没有 Context，写不了文件。
      * L2（DT_NEEDED）根本没有 Java 代码 —— 是 linker 行为。
      *
-     * ═══ 用「时序 + 已否已加载」反推 ═══
+     * ═══ 只报事实，不反推是谁 ═══
      *
-     * 实测执行顺序（本包真机）：
-     *     L2 DT_NEEDED    ← linker，最先（nc0 在 sig_verify 之前）
-     *     L4 Provider     ← 系统实例化（最早能拿到 Context 的 Java 层）
-     *     L1 <clinit>     ← 类加载时，晚于 Provider
-     *     L3 反射         ← onCreate
+     * 进本层时查一次 isNativeReady()：
+     *     · 已加载 → 报「之前 nc 已被加载」
+     *     · 未加载 → 报「执行时 nc 还没加载」
      *
-     * 所以在 L4（最早有 Context 的层）里查一次 isNativeReady()：
-     *     · 已加载 → 一定是 L2（DT_NEEDED）先赢的
-     *     · 未加载 → 不是 L2，往下看 L1/L3/L4 谁真的加载
+     * ⚠️ 曾经在这里做「反推是哪层加载的」，2026-12-12 删掉了：那个推断假设
+     *    「L4 时未加载 + 之后已加载 = L1 干的」，但 L4 自己也加载、状态又不
+     *    更新 → 真机把 L4 加载的误报成 L1。现在每层都自己打 `✅ 本层正在
+     *    加载 nc`，反推只会制造假信息。
+     *
+     * ⚠️ 「L1 还是 L2 加载的」Java 层分不出来（L1 无 Context / L2 无 Java
+     *    代码），要看 native 的 src=：needed → L2，direct → Java 主动。
      *
      * @param ctx       Context
      * @param fromLayer 调用方层号（当前是 "L4"）
@@ -356,22 +392,21 @@ public final class LoaderInit {
             }
             logLayer(fromLayer, "✅ 本层正在加载 nc", ctx);
 
-            // ⚠️⚠️ 2026-12-11 回滚：我曾在这里加「优先 loadLibrary」，是错的。
+            // ⚠️ 为什么这里【不先试 loadLibrary】（2026-12-11 踩过，别再改回去）
             //
-            //    loadLibrary("nc") 走 soname 解析 —— **依赖 namespace**。
-            //    反射调用时 C/ART 认为 caller 是 core-oj.jar，于是去
-            //    com_android_art（APEX）里找 libnc.so → 必然 not found。
+            //    loadLibrary("nc") 走 soname 解析，namespace 由调用栈决定 ——
+            //    本方法被 Provider / onCreate 调时，栈顶可能是 JDK 类 →
+            //    去 com_android_art（APEX）里找 libnc.so → not found。
             //
-            //    System.load(绝对路径) 直接 dlopen 那个文件 —— **不走
-            //    soname 解析**，因此 ns 无关。这才是这条路能成功的原因
-            //    （2026-12-10 真机崩溃栈实证：
-            //       #10 boot.oat (java.lang.System.load+92)
-            //       #05 libnativeloader.so (OpenNativeLibrary+1588)  ← 不是 APEX ns
-            //       #00 libnc.so）
+            //    更糟的是它失败后会**污染 soinfo**：那份 so 变成"加载过但坏"，
+            //    后续 Guard 里的 loadLibrary 拿到同一份坏 soinfo 也失败 →
+            //    UnsatisfiedLinkError → kill()。所以不能为了「少一次失败」
+            //    就把 loadLibrary 放前面。
             //
-            //    教训：**loadLibrary 和 System.load 的 namespace 语义完全不同**，
-            //    不能为了「少一次失败」就把 loadLibrary 放前面 —— 它失败后
-            //    还会污染 soinfo，让后续 Guard 的 loadLibrary 也失败。
+            // ⚠️ 旧注释曾断言「System.load 直接 dlopen 文件 → ns 无关 → 必然成功」。
+            //    **这个结论是错的**（2026-12-12 推翻）：System.load 同样按调用栈
+            //    选 ns，只是不查 soname。真正决定成败的是【调用方式】——
+            //    见下面 2026-12-12 的实测。
             // ═══ 2026-12-12 真机实测：必须【直接调用】，不能反射 ═══
             //
             // 对比同一个包、同样只剩第③层时的两种写法：
@@ -391,12 +426,10 @@ public final class LoaderInit {
             // 代价：dex 里会出现 System.load 的符号引用（不是字符串，静态扫描
             // 要反汇编才看得到，比明文字符串弱一点，但功能优先）。
 
-            // ⚠️ 先试 loadLibrary（system.loadLibrary 也走 caller 的 ns，
-            //    但需要 so 在 nativeLibraryDir 里；我们的 so 在）
-            // 还是用 System.load(绝对路径) —— 它不走 soname 解析，更稳。
             String suffix = decode(C_SUFFIX, K_SUFFIX);
             try {
                 // 直接调用：栈顶是本类 → ART 用 App 的 ClassLoader → 正确 ns
+                // （千万别改成 forName+invoke，理由见上面 12-12 那段）
                 System.load(dir + suffix);
             } catch (Throwable t2) {
                 // 直接调用失败 —— 记录但不抛（兜底层失败不该把宿主搞崩）
@@ -410,13 +443,15 @@ public final class LoaderInit {
             // ⚠️ InvocationTargetException 的 getMessage() 恒为 null ——
             //    真正原因在 getCause() 里（2026-12-10 真机踩过：
             //    只打 getMessage() 等于什么都没说，又是一轮盲猜）。
+            //    现在本类已不用反射，正常路径不会再产生 InvocationTargetException，
+            //    但 keep 着：万一将来有人把 System.load 包进反射，这段能救场。
             Throwable root = t;
             if (t instanceof java.lang.reflect.InvocationTargetException
                     && t.getCause() != null) {
                 root = t.getCause();
             }
             android.util.Log.w("LoaderInit",
-                    "reflect load failed: " + root.getClass().getName()
+                    "load failed: " + root.getClass().getName()
                             + ": " + root.getMessage()
                             + (root.getCause() != null
                                ? " <- " + root.getCause().getClass().getName()
