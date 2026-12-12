@@ -44,10 +44,28 @@ smali 目录 → dex 文件的映射（以 apktool 字节码为准，勿凭猜�
   注意 `smali_classes2` 的 payload 是 "classes2"，故按"首个下划线"截取，
   不是丢掉整个 "classes" 前缀。
 """
+import importlib.util
 import os
 import re
 import struct
 import zipfile
+
+# ── 依赖加载：统一走 scripts/lib/lib-loader.py ──────────────────────────
+# ⚠️ 加载器无法自举，这几行是**唯一允许的重复**（详见 lib-loader.py 文末）。
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_ROOT = os.path.dirname(os.path.dirname(_HERE))
+
+
+def _load_by_path_bootstrap(path):
+    """把 lib-loader.py 自身加载进来（它不能用自己加载自己）。"""
+    spec = importlib.util.spec_from_file_location('lib_loader', path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_LL = _load_by_path_bootstrap(os.path.join(_ROOT, 'scripts/lib/lib-loader.py'))
+_LD = _LL.import_by_path('lib_dex', os.path.join(_ROOT, 'scripts/lib/lib-dex.py'))
 
 try:
     import json
@@ -63,10 +81,10 @@ SMALI_DIR_RE = re.compile(r'^smali(?:_classes\d+)?$')
 # 并在回编产物里能被 dex-versions.json 之外的地方识别出来。
 MARKER_FILE = 'dex-capacity.json'
 
-# dex header 关键偏移（dex format 035~040 布局一致）
-_OFF_STRING_IDS_SIZE = 56   # 0x38
-_OFF_METHOD_IDS_SIZE = 88   # 0x58
-_HEADER_PROBE = 112         # 读这么多就够拿到两个计数
+# dex header 关键偏移与读取逻辑走单一真相 scripts/lib/lib-dex.py（2026-12-12）。
+# 本文件不再自己写 struct.unpack_from 魔数 —— 那类代码读错偏移时**不报错，
+# 只是结论错**，是最难查的一类（同型事故见 lib-dex.py 头注的 ULEB128 bug）。
+_HEADER_PROBE = 112         # 读这么多就够拿到全部计数（lib-dex 里同名常量）
 
 # 方法与字段索引都是 16 位 → 硬上限 65536 条
 DEX_INDEX_LIMIT = 65536
@@ -82,12 +100,14 @@ def method_count_from_bytes(header: bytes):
 
     非 dex 或字节不足返回 None（调用方据此跳过，不 fail——解包目录里可能
     有非 dex 残留，不该因此中断构建）。
+
+    实现委托 lib-dex.py（单一真相）。**返回类型保持 tuple 不变** ——
+    这是对外契约，test_dex_capacity.py 与 read_apk_dex_counts 都依赖它。
     """
-    if len(header) < _HEADER_PROBE or header[:4] != b'dex\n':
+    c = _LD.header_counts(header)
+    if not c:
         return None
-    meth = struct.unpack_from('<I', header, _OFF_METHOD_IDS_SIZE)[0]
-    strs = struct.unpack_from('<I', header, _OFF_STRING_IDS_SIZE)[0]
-    return meth, strs
+    return c['method_ids_size'], c['string_ids_size']
 
 
 def read_apk_dex_counts(apk_path: str) -> dict:

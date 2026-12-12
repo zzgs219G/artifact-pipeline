@@ -70,12 +70,30 @@ dex 划分里 —— 用原包的最大比值作系数，比精确重算的误�
 protect.sh 的 repack_unpack（唯一解包入口）在解包后立刻调本脚本。
 """
 import argparse
+import importlib.util
 import os
 import re
 import shutil
 import struct
 import sys
 import zipfile
+
+# ── 依赖加载：统一走 scripts/lib/lib-loader.py ──────────────────────────
+# ⚠️ 加载器无法自举，这几行是**唯一允许的重复**（详见 lib-loader.py 文末）。
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_ROOT = os.path.dirname(os.path.dirname(_HERE))
+
+
+def _load_by_path_bootstrap(path):
+    """把 lib-loader.py 自身加载进来（它不能用自己加载自己）。"""
+    spec = importlib.util.spec_from_file_location('lib_loader', path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_LL = _load_by_path_bootstrap(os.path.join(_ROOT, 'scripts/lib/lib-loader.py'))
+_LD = _LL.import_by_path('lib_dex', os.path.join(_ROOT, 'scripts/lib/lib-dex.py'))
 
 # dalvik 硬限：dex header 的 method_ids_size 是 16 位
 MAX_METHOD_IDS = 65536
@@ -106,11 +124,10 @@ def read_apk_dex_stats(apk_path):
     """返回 {dex名: (method_ids_size, type_ids_size, field_ids_size)}。
 
     只读 dex header 的前 112 字节，不碰 dex 内容。
-    header 布局（小端）：
-        0x38  string_ids_size
-        0x40  type_ids_size
-        0x50  field_ids_size
-        0x58  method_ids_size
+    **偏移量与读取走 lib-dex.py 单一真相**（2026-12-12 去重）。
+
+    ⚠️ 返回元组的**顺序是对外契约**（method, type, field），
+       test_dex_rebalance.py 与下方阈值判断都按这个顺序取。
     """
     out = {}
     with zipfile.ZipFile(apk_path) as z:
@@ -119,11 +136,12 @@ def read_apk_dex_stats(apk_path):
                 continue
             with z.open(n) as f:
                 h = f.read(112)
-            if len(h) < 112 or h[:4] != b'dex\n':
+            c = _LD.header_counts(h)
+            if not c:
                 continue
-            out[n] = (struct.unpack_from('<I', h, 0x58)[0],   # method
-                      struct.unpack_from('<I', h, 0x40)[0],   # type
-                      struct.unpack_from('<I', h, 0x50)[0])   # field
+            out[n] = (c['method_ids_size'],
+                      c['type_ids_size'],
+                      c['field_ids_size'])
     return out
 
 
