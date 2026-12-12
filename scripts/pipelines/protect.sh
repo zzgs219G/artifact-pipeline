@@ -235,9 +235,12 @@ NC_HIDE_LOAD="${NC_HIDE_LOAD:-1}"
 #   ⚠️ 代价：只剩 System.load 的**方法引用**（不是字符串），要反汇编才看得到。
 #   ⚠️ 别用 grep forName 判断本层在不在 —— 已不用反射，forName 早没了。
 #   · **默认开启**（同上）。排查时 NC_DIRECT_LOAD=0 关掉。
-NC_DIRECT_LOAD="${NC_DIRECT_LOAD:-${NC_REFLECT_LOAD:-1}}"
-# 旧名保留为只读别名：下面若还有残留的 $NC_REFLECT_LOAD 引用，行为不变。
-NC_REFLECT_LOAD="$NC_DIRECT_LOAD"
+# ⚠️ 旧名兼容要写在【前面】：test_protect_sh_vars.py 是启发式静态扫描，
+#    它不认 `${VAR:-默认}` 的语义，会报「$NC_REFLECT_LOAD 用于第 N 行但
+#    第 N+2 行才赋值」。运行时其实是安全的（`:-` 有默认值），但把顺序理顺
+#    后工具和人都不会误读 —— 而且真出现 unbound 时排查成本很高（见该测试头注）。
+NC_REFLECT_LOAD="${NC_REFLECT_LOAD:-1}"      # 旧名先取默认
+NC_DIRECT_LOAD="${NC_DIRECT_LOAD:-$NC_REFLECT_LOAD}"   # 新名优先，退回旧名
 # NC_LOADLIB（2026-12-11）：第①层开关 —— dex 插桩 System.loadLibrary("nc")。
 #   · 默认开启。置 0 仅用于验证「第③层能否独立兜底」（四层冗余的核心问题：
 #     删光 dex 里的 loadLibrary 后，第③层能不能救场）。
