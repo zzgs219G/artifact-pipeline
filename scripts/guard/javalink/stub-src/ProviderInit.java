@@ -21,15 +21,23 @@ import android.net.Uri;
  *               android:authorities="<pkg>.ncinit"
  *               android:exported="false"/>
  *
- * Android 的组件执行顺序（系统先安装 Provider，再初始化 Application）：
+ * Android 的组件执行顺序（AOSP ActivityThread.handleBindApplication，
+ * android14 实测行号，不是推演）：
  *
- *     ContentProvider.onCreate   ← 本层，最早
- *     Application.attachBaseContext
- *     Application.onCreate       ← 第①③层在这里
- *     Activity.onCreate          ← 第①③层也在这里
+ *     6959  makeApplicationInner()      ← 触发 Application.<clinit>
+ *     ─── 到这里 Application 已 new 完、attachBaseContext 已跑完
+ *     6983  installContentProviders()   ← 本层：Provider.onCreate
+ *     6998  callApplicationOnCreate()   ← Application.onCreate
+ *     （之后才有 Activity.onCreate）
  *
- * 所以本层的执行时机**比现有三层都早**。这也是 MT / ApkSignatureKiller
- * 都挂 ContentProvider 的根本原因。
+ * ⚠️ 所以严格的先后是：
+ *     Application.<clinit> → attachBaseContext → 【本层】 → Application.onCreate
+ *   旧注释把 attachBaseContext / Application.onCreate 都画在本层之后，是错的
+ *   （2026-12-12 对照 AOSP 源码更正）。本层早于 Application.onCreate，
+ *   但**晚于** Application.<clinit> —— 第①层插在 <clinit> 时比本层更早。
+ *
+ * 本层仍然是「唯一能在 Application.onCreate 之前跑起来的、且有 Context 的
+ * Java 入口」——这也是 MT / ApkSignatureKiller 都挂 ContentProvider 的原因。
  *
  * 攻击者要删掉本层，必须同时：① 删 manifest 里的 <provider>；
  * ② 删本类。前者会让 manifest 与「正常 App 的组件表」不一致，
@@ -71,7 +79,7 @@ import android.net.Uri;
  *   · 必须有无参构造（ContentProvider 规范）
  *   · onCreate() 返回 true（返回 false 会被系统当成初始化失败）
  *   · 直接复用 LoaderInit.load(Context) —— 不重复实现加载逻辑
- *     （so 路径拼接 / 反射 / 幂等 全在那边，单一真相）
+ *     （so 路径拼接 / 幂等 / 日志 全在那边，单一真相）
  */
 public final class ProviderInit extends ContentProvider {
 
@@ -84,8 +92,10 @@ public final class ProviderInit extends ContentProvider {
         // 之前只有 nc0 src=needed，看不出 Provider 到底跑没跑 ——
         // 如果它没跑，第④层就是摆设，必须立刻发现。
         LoaderInit.logLayer("L4", "本层已执行（ContentProvider.onCreate）", getContext());
-        // 判定 L2：Provider 是最早能拿到 Context 的 Java 层，
-        // 如果这时 nc 已加载，说明是 L2（DT_NEEDED）先赢的。
+        // 记录「进本层之前 nc 是否已加载」。已加载 = 被更早的层抢了
+        // （② DT_NEEDED，或 ① Application.<clinit> —— Java 层分不出是哪个，
+        //  看 native 的 src=：needed → ②，direct → Java）。
+        // ⚠️ 本方法只报事实，不反推来源（2026-12-12 删掉了反推逻辑）。
         LoaderInit.logEarlyLayers(getContext(), "L4");
         try {
             // ⚠️ 复用第③层的加载器，不重复实现。

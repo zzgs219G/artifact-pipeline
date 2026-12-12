@@ -262,9 +262,11 @@ def main():
     # T9~T14：add-provider（第④层 so 加载入口，2026-12-11 新增）
     # ═══════════════════════════════════════════════════════════════
     #
-    # 为什么挂 Provider：ContentProvider.onCreate 是 Android 上最早的组件
-    # 执行点（系统先装 Provider，再初始化 Application），比现有第①③层的
-    # Application/Activity.onCreate 都早。MT / ApkSignatureKiller 同款手法。
+    # 为什么挂 Provider：ContentProvider.onCreate 早于 Application.onCreate
+    # （installContentProviders 在 callApplicationOnCreate 之前），
+    # 是「有 Context 且早于 Application.onCreate」的唯一组件执行点。
+    # MT / ApkSignatureKiller 同款手法。
+    # ⚠️ 它不是最早 —— Application.<clinit> 更早，但那里没有 Context。
     #
     # 这一组钉住两个「写错就静默失效」的结构点：
     #   · START/END_ELEMENT 有 8 字节 node 头（lineNumber + comment），

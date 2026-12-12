@@ -39,49 +39,69 @@ zygote fork 出新进程
   │
   └─ handleBindApplication()
        │
-       ├─ ① LoadedApk.makeApplication()
+       ├─ ① LoadedApk.makeApplicationInner()      （AOSP android14: 行 6959）
        │     │
        │     ├─ appComponentFactory.instantiateApplication()   ← AXML 属性
        │     │     （Android 9+；默认是 androidx 的 CoreComponentFactory）
        │     │
-       │     ├─ new Application()                    ← 可改构造器
+       │     ├─ cl.loadClass(appClass).newInstance()
+       │     │     └─ ★ Application.<clinit>   ← 最早的可改点（第①层在这）
        │     │
-       │     ├─ attachBaseContext(base)              ← ★ 最早的可改点
-       │     │     现在 SigFix / Guard 就挂在这里
+       │     ├─ new Application()
+       │     │     └─ Application.<init>       ← 可改构造器
        │     │
-       │     └─ Application.onCreate()               ← 可改
+       │     └─ attachBaseContext(base)        ← 可改（现在 SigFix / Guard 挂这）
        │
-       ├─ ② installContentProviders()
-       │     └─ 每个 Provider 的 onCreate()          ← 可改（比 ★ 晚）
+       ├─ ② installContentProviders()            （行 6983）
+       │     └─ 每个 Provider 的 onCreate()      ← 可改（第④层在这）
        │
-       └─ ③ Instrumentation.callApplicationOnCreate() 之后
-             └─ Activity.onCreate()                  ← 最晚
+       ├─ ③ Instrumentation.callApplicationOnCreate()  （行 6998）
+       │     └─ Application.onCreate()          ← 可改（第③层注入点）
+       │
+       └─ 之后 ActivityThread 才进入消息循环
+             └─ Activity.onCreate()             ← 最晚
 ```
 
-**关键：③ 里的 Activity.onCreate 之前，② Provider 已经在跑；
-② 之前，① 里的 attachBaseContext 已经跑完。**
+**关键（AOSP 源码顺序，不是观察值）：**
+
+```
+Application.<clinit>  →  attachBaseContext  →  Provider.onCreate  →  Application.onCreate  →  Activity.onCreate
+```
+
+即：**Provider 早于 `Application.onCreate`，但晚于 `Application.<clinit>`
+和 `attachBaseContext`。**
+
+> ⚠️ 2026-12-12 更正：本节旧版本把 `Application.onCreate()` 画在
+> `makeApplication()` 内部，于是推出「Provider 在 onCreate 之后」—— **错的**。
+> AOSP `handleBindApplication` 里 `callApplicationOnCreate` 在
+> `installContentProviders` **之后**。已按源码行号更正。
 
 ---
 
-### ⚠️ 2026-12-12 真机实测：Provider 可能早于 Application.onCreate 末尾
+### 2026-12-12 真机日志：Provider 确实早于 Application.onCreate
 
-上面是 AOSP 的**标准顺序**，但真机日志出现了不同结果：
+真机日志与上面的 AOSP 结论一致：
 
 ```
 [layer] L4 本层已执行（ContentProvider.onCreate）   ← Provider 先跑
 [layer] L4 ✅ 本层正在加载 nc
 [NCG-TRACE] new launch (sig_verify)                ← nc 构造函数
-[layer] L3 ⏭️ 跳过                                  ← Application.onCreate 末尾的 L3 后跑
+[layer] L3 ⏭️ 跳过                                  ← Application.onCreate 里的 L3 后跑
 ```
 
-**原因**：第③层的注入点在 `Application.onCreate` 的**每一个 `return-void` 之前**
-（Compose 有多条返回路径），所以是 `onCreate` **末尾**才执行；而 Provider 由
-`installContentProviders()` 拉起 —— 若 App 的 `onCreate` 中途有条路径先返回，
-或系统把 Provider 提前装（`initOrder` 影响同一批 Provider 的先后，但不改
-「Provider vs onCreate」的大顺序），实测就可能看到 Provider 先。
+**原因就是框架顺序**：`installContentProviders()`（行 6983）在
+`callApplicationOnCreate()`（行 6998）之前。不是「Compose 多返回路径」
+也不是「initOrder 意外」—— 那是我 2026-12-12 早期写在此处的错误解释，已删。
+
+⚠️ 早先还有一份真机顺序写的是「L4 早于 L1（Application.<clinit>）」——
+   那条**存疑未复核**：按 AOSP，`<clinit>` 在 `makeApplicationInner`（6959）
+   就跑了，应在 L4 之前。若真机确实观察到相反，说明该机型 `Application`
+   类被提前加载（如壳的 `attachBaseContext` 直接引用）—— 需要重新抓日志确认，
+   不要凭它下结论。
 
 **结论（对四层冗余的意义）**：
-- 不要假设「L4 一定晚于 L3」。**谁先加载是不确定的**，四层各自独立才是对的。
+- AOSP 顺序是 `② → ①(Application.<clinit>) → ④ → ③`，但**别依赖顺序**：
+  某层被关掉、或 nc 已被更早的层抢走时，实际日志完全不同。
 - 验证某层能否独立兜底，唯一可靠办法是**关掉其它层**（四个开关都支持）。
 - 日志里看 `[layer] X ✅ 本层正在加载 nc` 就知道实际是谁加载的。
 
@@ -91,21 +111,28 @@ zygote fork 出新进程
 
 | # | 挂载点 | 时机 | 怎么改 | 隐蔽性 | 删除难度 |
 |---|---|---|---|---|---|
-| 1 | `appComponentFactory` | **最早**（比 attachBaseContext 还早） | AXML 改一个属性 | **高**（属性名很常见，AndroidX 本来就用它） | 中 |
-| 2 | `new Application()` 构造器 | 早 | 改 dex 字节码 | 低 | 中 |
-| 3 | **`attachBaseContext`** | **★ 现用** | 改 Application 类（换成我们的代理类） | **低**（类名 `com.nc.uncheck.SigFixApp` 一眼可见） | 中（双保险） |
-| 4 | `Application.onCreate` | 中 | 改 dex | 低 | 中 |
-| 5 | `ContentProvider.onCreate` | **最晚** | AXML 加子元素 | **高**（可混在系统 Provider 里） | **易**（删掉即可绕过） |
+| 1 | `Application.<clinit>` | **最早**（类加载时，makeApplicationInner 内） | 改 dex（加 `<clinit>`） | 低 | 中 |
+| 2 | `appComponentFactory` | 早（实例化 Application 的那一步） | AXML 改一个属性 | **高**（属性名很常见，AndroidX 本来就用它） | 中 |
+| 3 | `new Application()` 构造器 | 早 | 改 dex 字节码 | 低 | 中 |
+| 4 | **`attachBaseContext`** | **★ 现用** | 改 Application 类（换成我们的代理类） | **低**（类名 `com.nc.uncheck.SigFixApp` 一眼可见） | 中（双保险） |
+| 5 | `ContentProvider.onCreate` | **中**（早于 Application.onCreate，晚于 attachBaseContext） | AXML 加子元素 | **高**（可混在系统 Provider 里） | **易**（删掉即可绕过） |
+| 6 | `Application.onCreate` | 晚 | 改 dex | 低 | 中 |
 
-### 为什么 Provider 看起来最隐蔽却最不推荐
+### 为什么 Provider 适合做「补位」而不是主挂载点
 
-| 劣势 | 说明 |
+| 项 | 说明 |
 |---|---|
-| 时机最晚 | 目标 App 若在 `Application.onCreate` 里读 APK，Provider 来不及 |
-| 最易被删 | 删掉 `<provider>` 元素 = 完全绕过，没有任何兜底 |
+| 时机 | **早于 `Application.onCreate`**（`installContentProviders` 在 `callApplicationOnCreate` 之前），但晚于 `<clinit>` / `attachBaseContext` |
+| 优势 | 目标 App 若在 `Application.onCreate` 里读 APK，Provider **来得及**拦住 |
+| 最易被删 | 删掉 `<provider>` 元素 = 完全绕过。所以它适合当**冗余层**，不能当唯一防线 |
 | 插入成本最高 | 要扩字符串池 + 插 START/END 元素 + 补 resource map（`axml-add-profileable.py` 在这上面失败过 6 轮） |
 
-**隐蔽性换来的代价是「更晚 + 更脆」，不划算。**
+**结论**：Provider 的价值不在「隐蔽」，而在「**换了一个删除面**」——
+前三层删 dex 里的 invoke，它要删 manifest 元素。所以本仓库把它用作第④层冗余
+（`libnc.so` 的四层加载路径之一，见 流程文档 §3.12.12），而不是主挂载点。
+
+> ⚠️ 2026-12-12 更正：本节旧版本写「Provider 时机**最晚**」「比
+> `Application.onCreate` 晚」——**与 AOSP 相反**，已修正。
 
 ---
 
@@ -115,8 +142,8 @@ zygote fork 出新进程
 
 | 目标的校验代码在哪 | 需要的最晚时机 |
 |---|---|
-| `Application.onCreate` | `attachBaseContext` 或更早 |
-| `ContentProvider.onCreate` | `attachBaseContext`（因为 Provider 更晚） |
+| `Application.onCreate` | `attachBaseContext` 或更早（**Provider 也来得及**，它更早） |
+| `ContentProvider.onCreate` | `attachBaseContext`（Provider 本身更早，但要比它早只能靠 `<clinit>`/`attachBaseContext`） |
 | `Activity.onCreate` | `attachBaseContext` |
 | **`Application` 的 `static {}`（`<clinit>`）** | **比 `new Application()` 还早 —— 只能靠双保险的另一处（`<clinit>` 自己）** |
 

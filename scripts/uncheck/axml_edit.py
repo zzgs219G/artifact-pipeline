@@ -5,9 +5,10 @@
 
 我们的去签名校验载荷需要**最早**的执行时机。三个可选挂载点，按时间排序：
 
-    ContentProvider.onCreate  ← 最早（系统先安装 Provider，再初始化 Application）
+    Application.<clinit>      ← 最早（makeApplicationInner 里 loadClass 触发）
     Application.attachBaseContext
-    Application.onCreate
+    ContentProvider.onCreate  ← installContentProviders（行 6983）
+    Application.onCreate      ← callApplicationOnCreate（行 6998）
     Activity.onCreate         ← 最晚（我们目前用的，会漏掉更早的校验）
 
 要挂到「Application」这一级，只有一条路：**改 AndroidManifest 的
@@ -646,15 +647,20 @@ def add_provider(path, class_name, authorities):
 
     ═══ 为什么用它（第④层 so 加载入口）═══
 
-    Android 组件执行顺序（系统先装 Provider，再初始化 Application）：
+    Android 组件执行顺序（AOSP handleBindApplication，android14 行 6959/6983/6998）：
 
-        ContentProvider.onCreate  ← 最早
+        Application.<clinit>      ← 最早（makeApplicationInner 触发）
         Application.attachBaseContext
-        Application.onCreate
+        ContentProvider.onCreate  ← 本层（installContentProviders）
+        Application.onCreate      ← callApplicationOnCreate
         Activity.onCreate         ← 最晚
 
-    所以这一层比现有第①③层（Application/Activity 的 onCreate）都早。
-    MT / ApkSignatureKiller 都挂 Provider，也是这个原因。
+    ⚠️ 2026-12-12 更正：旧注释把 Provider 画在 attachBaseContext /
+       Application.onCreate 之前，写「最早」——**与 AOSP 相反**。
+       真实顺序见上（AOSP android14 handleBindApplication 行 6959/6983/6998）。
+    所以这一层早于 Application.onCreate，但晚于 <clinit> 与 attachBaseContext。
+    MT / ApkSignatureKiller 都挂 Provider，看中的是它能早于
+    Application.onCreate 拿到 Context，且删除面（manifest）与前几层不同。
 
     ⚠️ 与 set_app_name **纯叠加**：只新增一个 <provider> 子元素，
        不碰 <application android:name>，与其它三层零冲突。
