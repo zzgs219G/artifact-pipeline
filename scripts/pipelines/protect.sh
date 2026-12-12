@@ -3845,9 +3845,18 @@ try:
     else:
         print(f"  ✅ 直接调用 System;->load（{direct} 处，invoke-static）")
 except ImportError as e:
-    # androguard 不可用时不阻断构建 —— 这条是加强检查，不是必需依赖。
-    # （注入阶段的 45 条断言仍在把关，见 inject-reflect-load.py）
-    print(f"  ⚠️ 跳过字节码检查（androguard 不可用: {e}）；注入阶段断言仍在")
+    # androguard 不可用时降级为警告，不阻断构建 —— 这条是加强检查，
+    # 不是必需依赖（注入阶段的 45 条断言仍在把关，见 inject-reflect-load.py）。
+    #
+    # ⚠️ 但要区分两种 ImportError：
+    #   · 找不到 androguard 本身 → 环境没装，属预期，跳过
+    #   · androguard 装了但它内部依赖（lxml 等）缺 → **是环境坏了**，
+    #     必须亮红。否则这道关会永久静默失效而没人发现 —— 那比没有更糟。
+    if 'androguard' in str(e).lower() and 'No module named' in str(e):
+        print(f"  ⚠️ 跳过字节码检查（{e}）；注入阶段断言仍在把关")
+    else:
+        print(f"  ❌ androguard 导入失败（不是「没装」，是环境有问题）: {e}")
+        rr = 6
 
 # ⚠️ 必须显式退出：rr 不是 0 时让 shell 侧的红灯真的亮起来。
 #    （漏了这行的话，前面所有 ❌ 都只是打印，构建照样全绿 —— 正是本仓库
