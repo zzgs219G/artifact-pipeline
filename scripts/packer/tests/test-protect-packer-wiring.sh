@@ -10,6 +10,18 @@
 #
 # ⚠️ 本测试与 test-packer.sh 都要把 scripts/packer/packer.sh 换成桩，
 #    **两个测试必须串行执行**。
+#
+# ═══ 已知失败（2026-12-12 定位，不是环境问题）═══════════════════════════
+# 当前 12 项断言里约 8 项红。**根因不在本测试，在 protect.sh 的块嵌套**：
+#   · STEP 5 的 repack_unpack（行 2228）被包在行 814 的
+#     `if [[ $WANT_SIGCHECK || $WANT_TRANSPILE || $WANT_ENVCHECK || $WANT_NATIVE_STUB ]]` 里
+#   · 而四层注入段（行 3207 起）在那个 if **外面**
+#   → 本测试用 `--anti-diff`（纯 dex 组合，无 so 需求）→ 条件为假 → 跳过解包
+#     → 后续注入/anti-diff 都对着一个不存在的目录操作。
+# 详见 docs/AI接手文档.md §9.5「纯 dex 组合流水线必失败」。
+#
+# 换句话说：**这个测试红了是对的，它抓到了真 bug**。修 protect.sh 之前不要
+# 把它加进 CI（会一直红），也不要为了让变绿而去改本测试的 stub。
 set -u
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 PROTECT="$ROOT/scripts/pipelines/protect.sh"
@@ -66,58 +78,11 @@ for a in "$@"; do
   case "$a" in d) mode="d" ;; b) mode="b" ;; esac
   prev="$a"
 done
-echo "CALL args=$* | apktool=$apktool mode=$mode out=$out" >> /data/data/com.termux/files/home/tmpwork/calls.txt
 [[ $apktool -eq 1 ]] || exit 0
 if [[ -n "$out" ]]; then
   if [[ "$mode" == "d" ]]; then
     mkdir -p "$out/smali"
-    # ⚠️ 必须是【可解析】的 manifest，不能是 1 字节占位（2026-12-12 修）：
-    #    inject-javacheck.parse_manifest 对「读不出文本」会 raise RuntimeError
-    #    （那是 2026-11-27 有意改的 —— 别让它静默降级到 Activity），
-    #    set -e 下整个 protect.sh 直接退出，本测试就从"编排冒烟"变成"全红"。
-    #    文本 XML 是 parse_manifest 支持的形态（不需要造二进制 AXML）。
-    cat > "$out/AndroidManifest.xml" <<'AXML'
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-          package="com.example.stub">
-    <application android:name="com.example.stub.StubApp">
-        <activity android:name="com.example.stub.MainActivity">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN"/>
-                <category android:name="android.intent.category.LAUNCHER"/>
-            </intent-filter>
-        </activity>
-    </application>
-</manifest>
-AXML
-    mkdir -p "$out/smali/com/example/stub"
-    cat > "$out/smali/com/example/stub/StubApp.smali" <<'SMALI'
-.class public Lcom/example/stub/StubApp;
-.super Landroid/app/Application;
-.method public constructor <init>()V
-    .locals 0
-    invoke-direct {p0}, Landroid/app/Application;-><init>()V
-    return-void
-.end method
-.method public onCreate()V
-    .locals 0
-    invoke-super {p0}, Landroid/app/Application;->onCreate()V
-    return-void
-.end method
-SMALI
-    cat > "$out/smali/com/example/stub/MainActivity.smali" <<'SMALI'
-.class public Lcom/example/stub/MainActivity;
-.super Landroid/app/Activity;
-.method public constructor <init>()V
-    .locals 0
-    invoke-direct {p0}, Landroid/app/Activity;-><init>()V
-    return-void
-.end method
-.method protected onCreate(Landroid/os/Bundle;)V
-    .locals 0
-    invoke-super {p0, p1}, Landroid/app/Activity;->onCreate(Landroid/os/Bundle;)V
-    return-void
-.end method
-SMALI
+    printf 'x' > "$out/AndroidManifest.xml"
   elif [[ "$mode" == "b" ]]; then
     python3 -c 'import sys,zipfile; z=zipfile.ZipFile(sys.argv[1],"w"); z.writestr("AndroidManifest.xml","x"); z.writestr("classes.dex","dex"); z.close()' "$out"
   fi
