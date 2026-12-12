@@ -208,7 +208,8 @@ WANT_SIGCHECK=0; WANT_DEX2C=0; WANT_PACKER=0; WANT_ENVCHECK=0; DEX2C_RULES=""
 #   · 排查/对比时用 NC_HIDE_LOAD=0 关掉
 #   · 只在真有 so 的场景生效（无 so 组合自然跳过）
 NC_HIDE_LOAD="${NC_HIDE_LOAD:-1}"
-# NC_REFLECT_LOAD（2026-12-10）：第三层兜底 —— 直接调用 System.load + 字符串加密。
+# NC_DIRECT_LOAD（2026-12-12 改名，原名 NC_REFLECT_LOAD）：第三层兜底 ——
+# 直接调用 System.load + 字符串加密。
 #
 # 四层互相独立，删任一层仍有另外三层：
 #   ① dex 直调   System.loadLibrary("nc")        ← NC_LOADLIB / inject-loadlib.py
@@ -216,21 +217,27 @@ NC_HIDE_LOAD="${NC_HIDE_LOAD:-1}"
 #   ③ 直调加密   System.load(绝对路径)，字符串加密 ← 本开关
 #   ④ AXML 组件  Manifest 注册 ContentProvider    ← NC_PROVIDER_LOAD
 #
-# ⚠️⚠️ 开关名里的 "REFLECT" 是历史遗留（2026-12-10 确实用反射）。
-#    2026-12-12 真机逐层验证证明**反射不可用**，已改成直接调用：
-#      反射：栈顶是 java.lang.reflect.Method（core-oj.jar 的类）→ APEX ns
-#            → JNI_OnLoad 的 RegisterNatives 找不到 NcLink → JNI_ERR → kill
-#      直接：栈顶是本类 → App 的 clns-* ns → 成功
-#    名字不改是为了不动 workflow input 与 CI（改名要同步一堆地方）。
-#    脚本名 inject-reflect-load.py 同理。
+# ⚠️ 为什么改名（2026-12-12）：原名 NC_REFLECT_LOAD 里的 REFLECT 是 2026-12-10
+#    的实现（当时确实用 Class.forName + Method.invoke）。12-12 真机逐层验证
+#    证明**反射不可用**，已改成直接调用 —— 名字和实现对不上，把用户绕懵过一次
+#    （"这个类不是反射调用的吗？"）。名实一致比省事重要。
+#
+#    反射：栈顶是 java.lang.reflect.Method（core-oj.jar 的类）→ APEX ns
+#          → JNI_OnLoad 的 RegisterNatives 找不到 NcLink → JNI_ERR → kill
+#    直接：栈顶是本类 → App 的 clns-* ns → 成功
+#
+# ⚠️ 旧名 NC_REFLECT_LOAD 仍然可用（兼容：老脚本/老 workflow/老文档照旧能跑），
+#    但已废弃。新名优先；两个都给时以 NC_DIRECT_LOAD 为准。
 #
 # 第三层的隐蔽性（2026-12-12 真机产物实测）：
 #   "nc" / "loadLibrary" / "java.lang.System" 在 dex 字符串池里全部 0 命中，
 #   密文以 byte[] 的 .array-data 形式存在，strings 扫不到。
 #   ⚠️ 代价：只剩 System.load 的**方法引用**（不是字符串），要反汇编才看得到。
 #   ⚠️ 别用 grep forName 判断本层在不在 —— 已不用反射，forName 早没了。
-#   · **默认开启**（同上）。排查时 NC_REFLECT_LOAD=0 关掉。
-NC_REFLECT_LOAD="${NC_REFLECT_LOAD:-1}"
+#   · **默认开启**（同上）。排查时 NC_DIRECT_LOAD=0 关掉。
+NC_DIRECT_LOAD="${NC_DIRECT_LOAD:-${NC_REFLECT_LOAD:-1}}"
+# 旧名保留为只读别名：下面若还有残留的 $NC_REFLECT_LOAD 引用，行为不变。
+NC_REFLECT_LOAD="$NC_DIRECT_LOAD"
 # NC_LOADLIB（2026-12-11）：第①层开关 —— dex 插桩 System.loadLibrary("nc")。
 #   · 默认开启。置 0 仅用于验证「第③层能否独立兜底」（四层冗余的核心问题：
 #     删光 dex 里的 loadLibrary 后，第③层能不能救场）。
@@ -3323,9 +3330,9 @@ fi
 # ⚠️ 注入的类名是 com.android.support.loader.LoaderInit（中性名）。
 # 曾用 com.nc.loader.ReflectLoad，实测 Lcom/nc/loader/ReflectLoad; 里的
 # "nc" 会留在 dex 字符串池里，grep 直接命中 —— 白做。
-if [[ "$NC_REFLECT_LOAD" == "1" ]]; then
+if [[ "$NC_DIRECT_LOAD" == "1" ]]; then
   echo ""
-  echo "🕵️ NC_REFLECT_LOAD=1：注入第三层兜底（直调 System.load + 字符串加密）"
+  echo "🕵️ NC_DIRECT_LOAD=1：注入第三层兜底（直调 System.load + 字符串加密）"
   # ⚠️ 失败是否致命：取决于"本来该不该有注入点"。
   #   本次跑的是有 so 的组合（sigcheck/envcheck/dex2c 任一）→ 必然有
   #   LAUNCHER Activity，注入失败是真缺口 → 必须红。
@@ -3335,15 +3342,15 @@ if [[ "$NC_REFLECT_LOAD" == "1" ]]; then
   # （内容只有 "x"）跑 --packer，解析不出 LAUNCHER 是**预期行为**，
   # 一刀切会让那个测试红（实测踩过）。
   _rl_rc=0
-  python3 "$ROOT/scripts/inject/inject-reflect-load.py" "$WORK/decompiled" || _rl_rc=$?
+  python3 "$ROOT/scripts/inject/inject-direct-load.py" "$WORK/decompiled" || _rl_rc=$?
   if [[ $_rl_rc -ne 0 ]]; then
     if [[ $WANT_SIGCHECK -eq 1 || $WANT_TRANSPILE -eq 1 || $WANT_ENVCHECK -eq 1 \
           || $WANT_NATIVE_STUB -eq 1 ]]; then
-      log_err "NC_REFLECT_LOAD=1 但注入失败（rc=$_rl_rc，找不到 LAUNCHER 或注入点）"
+      log_err "NC_DIRECT_LOAD=1 但注入失败（rc=$_rl_rc，找不到 LAUNCHER 或注入点）"
       log_err "  本组合有 so，必然存在 LAUNCHER —— 注入失败是真缺口，构建终止"
       exit 1
     fi
-    log_warn "NC_REFLECT_LOAD=1 但本组合无 so / 无 LAUNCHER，跳过第三层（符合预期）"
+    log_warn "NC_DIRECT_LOAD=1 但本组合无 so / 无 LAUNCHER，跳过第三层（符合预期）"
   fi
 fi
 
@@ -3729,7 +3736,7 @@ repack_build "$WORK/decompiled" "$WORK/unsigned.apk"
 # 判据（两条都要）：
 #   ① 产物里至少有一个业务 so 的 DT_NEEDED 含 libnc.so
 #   ② 该 ABI 的 libnc.so 确实在包里（否则 ① 挂了个不存在的依赖 → 装不上）
-# ── NC_REFLECT_LOAD 的产物断言（2026-12-10）──────────────────────────
+# ── NC_DIRECT_LOAD 的产物断言（2026-12-10）──────────────────────────
 #
 # 判据：dex 字符串池里不能有指向我们插桩的 "nc" / "loadLibrary"。
 #   · 允许 "loadLibrary" 存在 —— xCrash 自带一条报错文案
@@ -3742,11 +3749,11 @@ repack_build "$WORK/decompiled" "$WORK/unsigned.apk"
 #   而「类在不在 + 有没有被调用」是可判定的。
 # 只在「本组合应该有这一层」时才断言（同注入步骤的判据）。
 # 纯 dex / 桩环境没有真实 LAUNCHER 与 dex，断言必然失败 —— 那是预期。
-if [[ "$NC_REFLECT_LOAD" == "1" && -f "$WORK/unsigned.apk" ]] \
+if [[ "$NC_DIRECT_LOAD" == "1" && -f "$WORK/unsigned.apk" ]] \
    && [[ $WANT_SIGCHECK -eq 1 || $WANT_TRANSPILE -eq 1 || $WANT_ENVCHECK -eq 1 \
          || $WANT_NATIVE_STUB -eq 1 ]]; then
   echo ""
-  echo "🔍 NC_REFLECT_LOAD 产物断言"
+  echo "🔍 NC_DIRECT_LOAD 产物断言"
   ROOT="$ROOT" python3 - "$WORK/unsigned.apk" <<'PYRASSERT'
 import sys, zipfile, struct, os, re
 
@@ -3846,7 +3853,7 @@ try:
         print(f"  ✅ 直接调用 System;->load（{direct} 处，invoke-static）")
 except ImportError as e:
     # androguard 不可用时降级为警告，不阻断构建 —— 这条是加强检查，
-    # 不是必需依赖（注入阶段的 45 条断言仍在把关，见 inject-reflect-load.py）。
+    # 不是必需依赖（注入阶段的 45 条断言仍在把关，见 inject-direct-load.py）。
     #
     # ⚠️ 但要区分两种 ImportError：
     #   · 找不到 androguard 本身 → 环境没装，属预期，跳过
@@ -3865,7 +3872,7 @@ sys.exit(rr)
 PYRASSERT
   _rassert_rc=$?
   if [[ "$_rassert_rc" != "0" ]]; then
-    log_err "NC_REFLECT_LOAD 产物断言失败（rc=$_rassert_rc）"
+    log_err "NC_DIRECT_LOAD 产物断言失败（rc=$_rassert_rc）"
     exit 1
   fi
 fi

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""test_inject_reflect_load.py — inject-reflect-load.py 的回归测试（纯 stdlib）
+"""test_inject_direct_load.py — inject-direct-load.py 的回归测试（纯 stdlib）
 
 为什么要有：这个注入器踩过的坑全是**静默失败**，真机上只表现为"删掉第①层
 后不崩"，而那个现象有多种解释（nc 没加载 / 第③层没执行 / 异常被吞）。
@@ -19,7 +19,7 @@
   · 注入语句必须传 Context（p0）—— LoaderInit.load(Context) 靠它取
     nativeLibraryDir，传空寄存器列表会 VerifyError
 
-用法：python3 scripts/inject/tests/test_inject_reflect_load.py
+用法：python3 scripts/inject/tests/test_inject_direct_load.py
 退出码 0 = 全过
 """
 import importlib.util
@@ -31,9 +31,9 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))  # 仓库根
-TARGET = os.path.join(ROOT, 'scripts', 'inject', 'inject-reflect-load.py')
+TARGET = os.path.join(ROOT, 'scripts', 'inject', 'inject-direct-load.py')
 
-_spec = importlib.util.spec_from_file_location('inject_reflect_load', TARGET)
+_spec = importlib.util.spec_from_file_location('inject_direct_load', TARGET)
 M = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(M)
 

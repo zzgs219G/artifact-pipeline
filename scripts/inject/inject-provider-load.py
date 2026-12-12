@@ -7,7 +7,7 @@
 ═══════════════════════════════════════════════════════════════════════
   ① dex 直调    System.loadLibrary("nc")      ← inject-loadlib.py
   ② ELF 依赖    DT_NEEDED libnc.so            ← inject-needed.py
-  ③ 直调加密    System.load(绝对路径)，密文    ← inject-reflect-load.py
+  ③ 直调加密    System.load(绝对路径)，密文    ← inject-direct-load.py
   ④ AXML 组件   Manifest 注册 ContentProvider ← 本脚本
 
 ═══════════════════════════════════════════════════════════════════════
@@ -39,7 +39,7 @@ android14 实测行号）：
   ② 在 AndroidManifest.xml 里注册 <provider>（复用 uncheck/axml_edit.py）
   ③ 确保 LoaderInit.smali 也在（ProviderInit 调它的 load(Context)）
 
-⚠️ 依赖顺序：本脚本必须在 inject-reflect-load.py **之后**跑，
+⚠️ 依赖顺序：本脚本必须在 inject-direct-load.py **之后**跑，
    因为它复用 LoaderInit（第③层的加载器），不重复实现加载逻辑。
 
 ═══════════════════════════════════════════════════════════════════════
