@@ -278,13 +278,20 @@ public final class LoaderInit {
                 //    "L12" 是我自造的名字，看不懂）。
                 //    含义就是「进 " + fromLayer + " 之前 nc 已经在进程里了」——
                 //    是谁加载的看 native 的 src=（needed=L2 / direct=L1）。
-                logLayer("early", fromLayer + " 之前 nc 已被加载（可能是 ①或②，看 src=）", ctx);
+                logLayer("early", fromLayer + " 进来时 nc 已经在进程里了 → 不是本层干的，"
+                         + "是更早的层（①或②）。Java 层分不出这两者，看 ncguard_log.md 的 "
+                         + "src=：needed=②（so 依赖带起）, direct=①（Java 主动加载）", ctx);
             } else {
-                logLayer("early", fromLayer + " 执行时 nc 还没加载", ctx);
+                logLayer("early", fromLayer + " 进来时 nc 还没加载 → 若本层也没加载，说明前面全失效", ctx);
             }
         } catch (Throwable ignored) {
         }
     }
+
+    /** 进程内日志序号（2026-12-12）。用于在**没有时钟同步**的情况下判断先后。 */
+    private static int s_seq = 0;
+    /** 本进程第一次写日志的时刻（elapsedRealtime 毫秒）。0 = 还没写过。 */
+    private static long s_t0 = 0L;
 
     static void logLayer(String layer, String what, android.content.Context ctx) {
         java.io.FileWriter fw = null;
@@ -294,9 +301,35 @@ public final class LoaderInit {
             if (dir == null) dir = ctx.getFilesDir();
             if (dir == null) return;
             if (!dir.exists()) dir.mkdirs();
+
+            // ⚠️ 2026-12-12 加时间戳 + 序号（用户反馈「根本看不出来谁先执行」）。
+            //
+            //   原来只写 `[layer] L4 ⏭️ 跳过…`，没有时间、没有序号。
+            //   而 nc0 的 src= 行写在**另一个文件**（ncguard_log.md），
+            //   两份日志无法对齐时间 → 只能靠「排他法」推断谁先跑的。
+            //
+            //   现在每行带：
+            //     +1234ms  = 相对**本进程第一次写日志**的毫秒数
+            //     #3       = 本进程第几条 [layer] 日志
+            //   序号的作用：即使两次调用落在同一毫秒（毫秒分辨率不够），
+            //   序号仍然严格递增 → 先后永远可判。
+            int seq;
+            synchronized (LoaderInit.class) {
+                s_seq += 1;
+                seq = s_seq;
+            }
+            long now = android.os.SystemClock.elapsedRealtime();
+            if (s_t0 == 0L) {
+                synchronized (LoaderInit.class) {
+                    if (s_t0 == 0L) s_t0 = now;
+                }
+            }
+            long rel = now - s_t0;
+
             fw = new java.io.FileWriter(
                     new java.io.File(dir, "sigcheck_log.txt"), true);
-            fw.write("[layer] " + layer + " " + what + "\n");
+            fw.write("[layer] +" + rel + "ms #" + seq + " "
+                    + layer + " " + what + "\n");
             fw.flush();
         } catch (Throwable ignored) {
             // 静默：见上方注释
@@ -387,10 +420,10 @@ public final class LoaderInit {
                  *    Provider 也复用本方法、它自己会加载，而那个状态标记是 L4
                  *    进入时记的、不会更新 → 真机把「L4 加载的」误报成 L1。
                  *    现在每层都自己打 `[layer] X LOADING`，反推只会制造假信息。 */
-                logLayer(fromLayer, "⏭️ 跳过（nc 已加载，不是本层干的）", ctx);
+                logLayer(fromLayer, "⏭️ 本层没干活（进来时 nc 已经有了，不需要本层加载）", ctx);
                 return;
             }
-            logLayer(fromLayer, "✅ 本层正在加载 nc", ctx);
+            logLayer(fromLayer, "✅ 是【本层】加载的 nc —— 本进程的四层冗余里，这一层是实际生效的", ctx);
 
             // ⚠️ 为什么这里【不先试 loadLibrary】（2026-12-11 踩过，别再改回去）
             //

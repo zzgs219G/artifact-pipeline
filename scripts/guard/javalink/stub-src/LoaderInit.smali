@@ -23,6 +23,10 @@
 
 .field private static final K_SYSTEM:I = 0x5a
 
+.field private static s_seq:I
+
+.field private static s_t0:J
+
 
 # direct methods
 .method static constructor <clinit>()V
@@ -82,7 +86,17 @@
 
     sput-object v0, Lcom/android/support/loader/LoaderInit;->C_MAPS:[B
 
+    const/4 v0, 0x0
+
+    sput v0, Lcom/android/support/loader/LoaderInit;->s_seq:I
+
+    const-wide/16 v0, 0x0
+
+    sput-wide v0, Lcom/android/support/loader/LoaderInit;->s_t0:J
+
     return-void
+
+    nop
 
     :array_0
     .array-data 1
@@ -365,14 +379,14 @@
 
     if-eqz v3, :cond_2
 
-    const-string v1, "\u23ed\ufe0f \u8df3\u8fc7\uff08nc \u5df2\u52a0\u8f7d\uff0c\u4e0d\u662f\u672c\u5c42\u5e72\u7684\uff09"
+    const-string v1, "\u23ed\ufe0f \u672c\u5c42\u6ca1\u5e72\u6d3b\uff08\u8fdb\u6765\u65f6 nc \u5df2\u7ecf\u6709\u4e86\uff0c\u4e0d\u9700\u8981\u672c\u5c42\u52a0\u8f7d\uff09"
 
     invoke-static {p1, v1, p0}, Lcom/android/support/loader/LoaderInit;->logLayer(Ljava/lang/String;Ljava/lang/String;Landroid/content/Context;)V
 
     return-void
 
     :cond_2
-    const-string v3, "\u2705 \u672c\u5c42\u6b63\u5728\u52a0\u8f7d nc"
+    const-string v3, "\u2705 \u662f\u3010\u672c\u5c42\u3011\u52a0\u8f7d\u7684 nc \u2014\u2014 \u672c\u8fdb\u7a0b\u7684\u56db\u5c42\u5197\u4f59\u91cc\uff0c\u8fd9\u4e00\u5c42\u662f\u5b9e\u9645\u751f\u6548\u7684"
 
     invoke-static {p1, v3, p0}, Lcom/android/support/loader/LoaderInit;->logLayer(Ljava/lang/String;Ljava/lang/String;Landroid/content/Context;)V
 
@@ -573,7 +587,7 @@
 
     invoke-virtual {v0, p1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
 
-    const-string p1, " \u4e4b\u524d nc \u5df2\u88ab\u52a0\u8f7d\uff08\u53ef\u80fd\u662f \u2460\u6216\u2461\uff0c\u770b src=\uff09"
+    const-string p1, " \u8fdb\u6765\u65f6 nc \u5df2\u7ecf\u5728\u8fdb\u7a0b\u91cc\u4e86 \u2192 \u4e0d\u662f\u672c\u5c42\u5e72\u7684\uff0c\u662f\u66f4\u65e9\u7684\u5c42\uff08\u2460\u6216\u2461\uff09\u3002Java \u5c42\u5206\u4e0d\u51fa\u8fd9\u4e24\u8005\uff0c\u770b ncguard_log.md \u7684 src=\uff1aneeded=\u2461\uff08so \u4f9d\u8d56\u5e26\u8d77\uff09, direct=\u2460\uff08Java \u4e3b\u52a8\u52a0\u8f7d\uff09"
 
     invoke-virtual {v0, p1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
 
@@ -592,7 +606,7 @@
 
     invoke-virtual {v0, p1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
 
-    const-string p1, " \u6267\u884c\u65f6 nc \u8fd8\u6ca1\u52a0\u8f7d"
+    const-string p1, " \u8fdb\u6765\u65f6 nc \u8fd8\u6ca1\u52a0\u8f7d \u2192 \u82e5\u672c\u5c42\u4e5f\u6ca1\u52a0\u8f7d\uff0c\u8bf4\u660e\u524d\u9762\u5168\u5931\u6548"
 
     invoke-virtual {v0, p1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
 
@@ -609,13 +623,13 @@
 .end method
 
 .method static logLayer(Ljava/lang/String;Ljava/lang/String;Landroid/content/Context;)V
-    .locals 5
+    .locals 12
 
-    const-string v0, "[layer] "
+    const-string v0, "[layer] +"
 
     if-nez p2, :cond_0
 
-    goto :goto_0
+    goto/16 :goto_2
 
     :cond_0
     const/4 v1, 0x0
@@ -634,7 +648,7 @@
     :cond_1
     if-nez v2, :cond_2
 
-    goto :goto_0
+    goto/16 :goto_2
 
     :cond_2
     invoke-virtual {v2}, Ljava/io/File;->exists()Z
@@ -646,24 +660,100 @@
     invoke-virtual {v2}, Ljava/io/File;->mkdirs()Z
 
     :cond_3
-    new-instance p2, Ljava/io/FileWriter;
+    const-class p2, Lcom/android/support/loader/LoaderInit;
 
-    new-instance v3, Ljava/io/File;
-
-    const-string v4, "sigcheck_log.txt"
-
-    invoke-direct {v3, v2, v4}, Ljava/io/File;-><init>(Ljava/io/File;Ljava/lang/String;)V
-
-    const/4 v2, 0x1
-
-    invoke-direct {p2, v3, v2}, Ljava/io/FileWriter;-><init>(Ljava/io/File;Z)V
+    monitor-enter p2
     :try_end_0
-    .catchall {:try_start_0 .. :try_end_0} :catchall_1
+    .catchall {:try_start_0 .. :try_end_0} :catchall_3
 
     :try_start_1
+    sget v3, Lcom/android/support/loader/LoaderInit;->s_seq:I
+
+    const/4 v4, 0x1
+
+    add-int/2addr v3, v4
+
+    sput v3, Lcom/android/support/loader/LoaderInit;->s_seq:I
+
+    monitor-exit p2
+    :try_end_1
+    .catchall {:try_start_1 .. :try_end_1} :catchall_2
+
+    :try_start_2
+    invoke-static {}, Landroid/os/SystemClock;->elapsedRealtime()J
+
+    move-result-wide v5
+
+    sget-wide v7, Lcom/android/support/loader/LoaderInit;->s_t0:J
+
+    const-wide/16 v9, 0x0
+
+    cmp-long v11, v7, v9
+
+    if-nez v11, :cond_5
+
+    monitor-enter p2
+    :try_end_2
+    .catchall {:try_start_2 .. :try_end_2} :catchall_3
+
+    :try_start_3
+    sget-wide v7, Lcom/android/support/loader/LoaderInit;->s_t0:J
+
+    cmp-long v9, v7, v9
+
+    if-nez v9, :cond_4
+
+    sput-wide v5, Lcom/android/support/loader/LoaderInit;->s_t0:J
+
+    move-wide v7, v5
+
+    :cond_4
+    monitor-exit p2
+
+    goto :goto_0
+
+    :catchall_0
+    move-exception p0
+
+    monitor-exit p2
+    :try_end_3
+    .catchall {:try_start_3 .. :try_end_3} :catchall_0
+
+    :try_start_4
+    throw p0
+
+    :cond_5
+    :goto_0
+    sub-long/2addr v5, v7
+
+    new-instance p2, Ljava/io/FileWriter;
+
+    new-instance v7, Ljava/io/File;
+
+    const-string v8, "sigcheck_log.txt"
+
+    invoke-direct {v7, v2, v8}, Ljava/io/File;-><init>(Ljava/io/File;Ljava/lang/String;)V
+
+    invoke-direct {p2, v7, v4}, Ljava/io/FileWriter;-><init>(Ljava/io/File;Z)V
+    :try_end_4
+    .catchall {:try_start_4 .. :try_end_4} :catchall_3
+
+    :try_start_5
     new-instance v1, Ljava/lang/StringBuilder;
 
     invoke-direct {v1, v0}, Ljava/lang/StringBuilder;-><init>(Ljava/lang/String;)V
+
+    invoke-virtual {v1, v5, v6}, Ljava/lang/StringBuilder;->append(J)Ljava/lang/StringBuilder;
+
+    const-string v0, "ms #"
+
+    invoke-virtual {v1, v0}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+
+    invoke-virtual {v1, v3}, Ljava/lang/StringBuilder;->append(I)Ljava/lang/StringBuilder;
+
+    const-string v0, " "
+
+    invoke-virtual {v1, v0}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
 
     invoke-virtual {v1, p0}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
 
@@ -684,26 +774,45 @@
     invoke-virtual {p2, p0}, Ljava/io/FileWriter;->write(Ljava/lang/String;)V
 
     invoke-virtual {p2}, Ljava/io/FileWriter;->flush()V
-    :try_end_1
-    .catchall {:try_start_1 .. :try_end_1} :catchall_0
+    :try_end_5
+    .catchall {:try_start_5 .. :try_end_5} :catchall_1
 
-    :try_start_2
+    :try_start_6
     invoke-virtual {p2}, Ljava/io/FileWriter;->close()V
+    :try_end_6
+    .catchall {:try_start_6 .. :try_end_6} :catchall_4
 
     return-void
 
-    :catchall_0
+    :catchall_1
     move-object v1, p2
 
-    :catchall_1
-    if-eqz v1, :cond_4
-
-    invoke-virtual {v1}, Ljava/io/FileWriter;->close()V
-    :try_end_2
-    .catchall {:try_start_2 .. :try_end_2} :catchall_2
+    goto :goto_1
 
     :catchall_2
-    :cond_4
-    :goto_0
+    move-exception p0
+
+    :try_start_7
+    monitor-exit p2
+    :try_end_7
+    .catchall {:try_start_7 .. :try_end_7} :catchall_2
+
+    :try_start_8
+    throw p0
+    :try_end_8
+    .catchall {:try_start_8 .. :try_end_8} :catchall_3
+
+    :catchall_3
+    :goto_1
+    if-eqz v1, :cond_6
+
+    :try_start_9
+    invoke-virtual {v1}, Ljava/io/FileWriter;->close()V
+    :try_end_9
+    .catchall {:try_start_9 .. :try_end_9} :catchall_4
+
+    :catchall_4
+    :cond_6
+    :goto_2
     return-void
 .end method
