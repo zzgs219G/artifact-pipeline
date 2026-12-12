@@ -161,9 +161,30 @@ _unzip_nox() {
 #    调用方用 nox_guard_has_src 判断，源码形态就拷 .c 编。
 ensure_nox() {
   local dest="${1:-$ROOT/tools}"
+  local want="" have=""
+
+  # ⚠️ 2026-12-12 加版本比对：只判「目录存不存在」是不够的。
+  #
+  #   旧实现只查 nc_guard_layout.h 在不在 —— 在就直接复用，**永不看 zip 版本**。
+  #   于是换了 tools/nox.zip 后，只要 tools/nox/ 还有旧解压产物，构建就
+  #   **静默用旧包**，改动完全体现不出来（实测踩过：换 v0.9.90 后真机日志
+  #   里仍然没有新加的 U20 行，查了两轮才发现用的是 v0.9.89 的 .a）。
+  #
+  #   登记表 tools/工具包版本.md 里那句「换版必须删 tools/nox/」正是为这个，
+  #   但「靠人记得」的纪律必然失效 —— 现在改成机器自己判。
+  #
+  #   判据：zip 内 nox/VERSION vs 已解压 nox/VERSION。
+  #   注意 unzip -p 在旧包无 VERSION 时输出空串，两边都空 → 视为一致
+  #   （老包没有版本文件，行为保持不变）。
   if [[ -f "$dest/nox/so-guard/nc_guard_layout.h" ]]; then
-    echo "$dest/nox/so-guard"
-    return 0
+    want="$(unzip -p "$NOX_ZIP" nox/VERSION 2>/dev/null | tr -d '\r\n')"
+    have="$(cat "$dest/nox/VERSION" 2>/dev/null | tr -d '\r\n')"
+    if [[ "$want" == "$have" ]]; then
+      echo "$dest/nox/so-guard"
+      return 0
+    fi
+    log_warn "nox 解压产物版本($have)与 zip($want)不一致 → 重新解压" >&2
+    rm -rf "$dest/nox"
   fi
   _unzip_nox "$NOX_ZIP" "$dest"
 }
