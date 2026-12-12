@@ -3755,44 +3755,33 @@ if [[ "$NC_DIRECT_LOAD" == "1" && -f "$WORK/unsigned.apk" ]] \
   echo ""
   echo "🔍 NC_DIRECT_LOAD 产物断言"
   ROOT="$ROOT" python3 - "$WORK/unsigned.apk" <<'PYRASSERT'
-import sys, zipfile, struct, os, re
+import sys, zipfile, os, re, importlib.util
 
 apk = sys.argv[1]
 DESC = 'Lcom/android/support/loader/LoaderInit;'
 z = zipfile.ZipFile(apk)
 dexes = [n for n in z.namelist() if re.match(r'classes\d*\.dex$', n)]
 
-def strings_of(data):
-    n, off = struct.unpack_from('<II', data, 0x38)
-    out = []
-    for i in range(n):
-        so = struct.unpack_from('<I', data, off + i * 4)[0]
-        p, sh, ln = so, 0, 0
-        while True:
-            b = data[p]; p += 1
-            ln |= (b & 0x7f) << sh
-            if not (b & 0x80):
-                break
-            sh += 7
-        out.append(data[p:p + ln].decode('utf-8', 'replace'))
-    return out
+# dex 二进制读取走单一真相（2026-12-12）。此前这里手写了一份 strings_of，
+# 且带一个真实 bug：把 ULEB128 读出的「UTF-16 字符数」当「字节长度」用，
+# 中文串被截断 → 误判「中文日志没进产物」，白查半天。
+# 详见 scripts/lib/lib-dex.py 头注。
+_LD_PATH = os.path.join(os.environ['ROOT'], 'scripts', 'lib', 'lib-dex.py')
+_spec = importlib.util.spec_from_file_location('lib_dex', _LD_PATH)
+_ld = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_ld)
 
 found_class = None
-refs = 0
 for n in dexes:
-    S = strings_of(z.read(n))
-    if DESC in S:
+    # 只需知道「类描述符在不在池里」，用 has_string 比解全池快得多
+    if _ld.has_string(z.read(n), DESC):
         found_class = n
-    # 引用了 load() 方法名 + 类描述符 = 被调用（简单判据：类描述符出现即可）
-    if DESC in S:
-        pass
+        break
 
 if not found_class:
     print(f"  ❌ 找不到注入类 {DESC}")
     sys.exit(2)
 
-# 类描述符在字符串池里出现，说明至少有一处引用（方法引用/字段引用）
-S = strings_of(z.read(found_class))
 print(f"  ✅ 注入类在 {found_class}")
 print(f"  ✅ 类描述符已进字符串池（说明有引用）")
 
