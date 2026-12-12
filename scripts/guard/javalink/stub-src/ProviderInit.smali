@@ -40,7 +40,7 @@
 .method public onCreate()Z
     .locals 3
 
-    const-string v0, "\u672c\u5c42\u5df2\u6267\u884c\uff08ContentProvider.onCreate\uff09"
+    const-string v0, "\u8fdb\u5165\u672c\u5c42\uff08ContentProvider.onCreate \u521a\u5f00\u59cb\uff09"
 
     invoke-virtual {p0}, Lcom/android/support/loader/ProviderInit;->getContext()Landroid/content/Context;
 

@@ -88,10 +88,15 @@ public final class ProviderInit extends ContentProvider {
 
     @Override
     public boolean onCreate() {
-        // 诊断（2026-12-11）：确认本层真的被系统调用了。
+        // 诊断（2026-12-11）：确认本层真的被系统调起来了。
         // 之前只有 nc0 src=needed，看不出 Provider 到底跑没跑 ——
         // 如果它没跑，第④层就是摆设，必须立刻发现。
-        LoaderInit.logLayer("L4", "本层已执行（ContentProvider.onCreate）", getContext());
+        //
+        // ⚠️ 文案（2026-12-12 修）：原来写「本层已执行」，用户读不懂 ——
+        //    「已执行」是"跑完了"还是"刚开始跑"？歧义。
+        //    实际时机：这一行在 onCreate() **刚进入时**就写，此时还没做任何
+        //    加载动作。所以写「进入」而不是「已执行」。
+        LoaderInit.logLayer("L4", "进入本层（ContentProvider.onCreate 刚开始）", getContext());
         // 记录「进本层之前 nc 是否已加载」。已加载 = 被更早的层抢了
         // （② DT_NEEDED，或 ① Application.<clinit> —— Java 层分不出是哪个，
         //  看 native 的 src=：needed → ②，direct → Java）。
