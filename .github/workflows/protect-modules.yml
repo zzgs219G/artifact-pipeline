@@ -283,6 +283,14 @@ jobs:
         if: steps.scope.outputs.code == 'true'
         run: python3 scripts/lib/tests/test_lib_dex.py
 
+      # ensure_nox 的换版幂等（2026-12-12 事故）：旧实现只判
+      # 「nc_guard_layout.h 在不在」，换 zip 后旧解压产物还在就**静默用旧包**
+      # —— 换 v0.9.90 后真机日志始终缺 U20，查两轮才发现包没换。
+      # 现在 ensure_nox 比对 zip 内 VERSION 与已解压 VERSION，不一致就重解。
+      - name: nox 换版幂等（ensure_nox 版本比对）
+        if: steps.scope.outputs.code == 'true'
+        run: bash scripts/lib/tests/test-ensure-nox-version.sh
+
       # mark-native 同为冻结模块，历史 11 次事故（报错十/十三/三十九），
       # 此前只有 test-javacheck 的 [5b] 间接覆盖"native 壳跳过注入"一个点。
       - name: mark-native 壳替换（42 断言，纯 stdlib）
