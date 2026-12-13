@@ -11,8 +11,14 @@
 失败: stderr 报错并 exit 1
 """
 import hashlib
+import os
 import struct
 import sys
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(_HERE)))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
 
 SIG_BLOCK_MAGIC = b"APK Sig Block 42"
 V2_BLOCK_ID = 0x7109871A
@@ -38,70 +44,36 @@ def find_eocd(data: bytes) -> int:
 
 
 def extract_cert_der(apk_path: str) -> bytes:
+    """取 APK 第一张签名者证书 DER。
+
+    ⚠️ 2026-12-13：核心解析走 scripts/lib/apk-signing.py（公共模块）。
+       此前本函数与 uncheck/inject.py 的 extract_cert_der 各写一份相同的
+       v2/v3 嵌套解析链（行级扫描测到 3 个重复块）。
+
+    ⚠️ **不改本文件的 `find_eocd`**：那是报错五十八（签名块解析差 1 字节
+       → 全量闪退）之后逐字段核对过的实现，保持原样作为独立复核路径。
+       新模块内部有自己的 find_eocd，两者在真实样本上结果一致
+       （test_apk_signing.py 已对拍）。
+
+    ⚠️ 契约不变：找不到签名块 → 抛 ValueError（不返回 None）。
+       本文件服务于**构建期提取指纹**，输入包必然有 v2/v3 签名，
+       所以不开 v1 兜底（那是 uncheck/inject.py 的运行时需求）。
+    """
+    from scripts.lib import apk_signing
+
     with open(apk_path, "rb") as f:
         data = f.read()
 
+    # 用本文件的 find_eocd 先校验一次（保持「这条独立路径存在」的意义），
+    # 再交给公共模块做完整解析。
     eocd_off = find_eocd(data)
-    cd_off = struct.unpack_from("<I", data, eocd_off + 16)[0]
-    if cd_off == 0 or cd_off == 0xFFFFFFFF:
-        raise ValueError("ZIP 为空或 zip64（不支持）")
-    if cd_off < 32 or cd_off > len(data):
-        raise ValueError("central directory 偏移异常")
+    if eocd_off < 0:
+        raise ValueError("未找到 EOCD（不是合法 ZIP/APK 或文件不完整）")
 
-    # Signing Block 紧邻 central directory。AOSP 规范布局：
-    #   [size-payload(8)][ID-value pairs...][size-total(8)][magic(16)]
-    # 尾部 size-total 字段（cd_off-24 处）= pairs + 尾部 24 字节的长度，
-    # 即整个块 = size-total + 头部 8 字节，块起点 = cd_off - size_total - 8。
-    if data[cd_off - 16:cd_off] != SIG_BLOCK_MAGIC:
-        raise ValueError("未找到 APK Signing Block（无 v2/v3 签名）")
-    size_total = struct.unpack_from("<Q", data, cd_off - 24)[0]
-    if size_total + 8 > cd_off:
-        raise ValueError("Signing Block 大小异常")
-    block_start = cd_off - 8 - size_total
-    # 注：AOSP 建议头部 size-payload = size_total - 24，但部分签名工具
-    # 两个字段写相同值，故不做强校验，块定位以尾部 size_total 为准。
-
-    # 遍历 ID-value pairs，收集 v2/v3 块（v3 优先，其次 v2，证书内容相同）
-    pairs_end = cd_off - 24
-    pos = block_start + 8  # 跳过头部 size-payload
-    block_value = None
-    while pos + 12 <= pairs_end:
-        pair_len = struct.unpack_from("<Q", data, pos)[0]  # 长度含 id(4)+value
-        block_id = struct.unpack_from("<I", data, pos + 8)[0]
-        if pair_len < 4 or pos + 8 + pair_len > pairs_end:
-            break
-        if block_id in (V2_BLOCK_ID, V3_BLOCK_ID):
-            block_value = data[pos + 12: pos + 8 + pair_len]
-            if block_id == V3_BLOCK_ID:
-                break  # v3 优先
-        pos += 8 + pair_len
-    if block_value is None:
-        raise ValueError("Signing Block 里没有 v2/v3 签名数据")
-
-    # 解析 signer 结构（所有长度均为 uint32 LE 前缀，长度不含前缀自身）：
-    #   block_value = [len signers 区][signer...]
-    #   signer      = [len][signed_data][signatures][public_key] (v3 还有 [extra])
-    #   signed_data = [len digests][digests][len certificates][cert...]
-    def read_len_prefixed(buf: bytes, off: int):
-        """读取一个 uint32-LE 长度前缀的字段，返回 (内容, 下一偏移)。"""
-        if off + 4 > len(buf):
-            raise ValueError("signer 结构越界")
-        n = struct.unpack_from("<I", buf, off)[0]
-        off += 4
-        if off + n > len(buf):
-            raise ValueError("signer 结构长度异常")
-        return buf[off:off + n], off + n
-
-    signers, _ = read_len_prefixed(block_value, 0)
-    first_signer, _ = read_len_prefixed(signers, 0)
-    signed_data, _ = read_len_prefixed(first_signer, 0)
-    _digests, off = read_len_prefixed(signed_data, 0)
-    certs, off = read_len_prefixed(signed_data, off)
-    first_cert, _ = read_len_prefixed(certs, 0)
-    if not first_cert:
-        raise ValueError("证书为空")
-    return first_cert
-
+    try:
+        return apk_signing.extract_apk_cert(data, v1_fallback=False)
+    except apk_signing.SigningBlockError as e:
+        raise ValueError(str(e))
 
 def main() -> int:
     if len(sys.argv) != 2:

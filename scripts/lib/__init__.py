@@ -78,6 +78,7 @@ _ALIASES = {
     'axml_read': 'axml-read.py',
     'zip_format': 'zip-format.py',
     'manifest': 'manifest.py',
+    'apk_signing': 'apk-signing.py',
 }
 
 

@@ -38,7 +38,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.dirname(os.path.dirname(_HERE))       # uncheck → scripts → 仓库根
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
-from scripts.lib import loader, manifest as _manifest   # noqa: E402
+from scripts.lib import loader, manifest as _manifest, apk_signing as _signing   # noqa: E402
 
 MARKER = '# nc-uncheck-applied v1'
 CALL_MARKER = '# nc-uncheck-call'
@@ -88,207 +88,31 @@ APPLICATION_POINTS = [
 
 # ───────────────────────── 证书提取（纯 stdlib）─────────────────────────
 
-SIG_BLOCK_MAGIC = b'APK Sig Block 42'
-V2_BLOCK_ID = 0x7109871A
-V3_BLOCK_ID = 0xF05368C0
+# ⚠️ 2026-12-13：这三个常量与 _find_eocd 已移入 scripts/lib/apk-signing.py。
+#    本文件不再自己解析签名块（extract_cert_der 委托给模块）。
+#    ⚠️ probe-app/src/.../SigBlockReader.java 里有同名常量 —— 那是**故意
+#       保留的独立 Java 实现**，用于跨语言交叉验证，不要与本文件历史混淆。
 
-
-def _find_eocd(data):
-    """从尾部 64KB+22 范围找最后一个合法 EOCD。"""
-    search_start = max(0, len(data) - 65557)
-    pos = len(data) - 22
-    while pos >= search_start:
-        idx = data.rfind(b'PK\x05\x06', search_start, pos + 4)
-        if idx < 0:
-            break
-        comment_len = struct.unpack_from('<H', data, idx + 20)[0]
-        if idx + 22 + comment_len == len(data):
-            return idx
-        pos = idx - 1
-    raise ValueError('未找到 EOCD（不是合法 ZIP/APK，或文件不完整）')
-
-
-
-def _extract_cert_from_v1(apk_path):
-    """从 META-INF/*.RSA|DSA|EC（PKCS#7 SignedData）里取第一张证书 DER。
-
-    纯 stdlib 手工解析 DER，不依赖 openssl（Termux 上未必有）。
-
-    PKCS#7 结构（RFC 2315）：
-      ContentInfo ::= SEQUENCE {
-        contentType OID,                      -- 1.2.840.113549.1.7.2 (signedData)
-        content [0] EXPLICIT {
-          SignedData ::= SEQUENCE {
-            version INTEGER,
-            digestAlgorithms SET,
-            contentInfo SEQUENCE,
-            certificates [0] IMPLICIT {       -- ← 证书在这里（一串 SEQUENCE）
-              Certificate ::= SEQUENCE { ... }
-              ...
-            },
-            ...
-          }
-        }
-      }
-
-    ⚠️ 两个容易搞错的点（都实际踩过）：
-      ① `read_tlv` 返回的第二个值必须是 **header 长度**，
-         内容起点 = `off + hdr`（不是直接拿 hdr 当偏移）
-      ② `[0] EXPLICIT` 里面还有一层 SignedData SEQUENCE，不能漏
-
-    找不到返回 None。
-    """
-    import zipfile as _zf
-    try:
-        with _zf.ZipFile(apk_path) as z:
-            cands = [n for n in z.namelist()
-                     if n.startswith('META-INF/')
-                     and n.upper().endswith(('.RSA', '.DSA', '.EC'))]
-            if not cands:
-                return None
-            blob = z.read(sorted(cands)[0])
-    except Exception:
-        return None
-
-    def tlv(buf, off):
-        """读一个 DER TLV → (tag, content_start, content_len, total_len)"""
-        if off + 2 > len(buf):
-            return None
-        tag = buf[off]
-        l = buf[off + 1]
-        if l < 0x80:
-            hdr_len, clen = 2, l
-        elif l == 0x81:
-            if off + 3 > len(buf):
-                return None
-            hdr_len, clen = 3, buf[off + 2]
-        elif l == 0x82:
-            if off + 4 > len(buf):
-                return None
-            hdr_len, clen = 4, (buf[off + 2] << 8) | buf[off + 3]
-        elif l == 0x83:
-            if off + 5 > len(buf):
-                return None
-            hdr_len, clen = 5, (buf[off + 2] << 16) | (buf[off + 3] << 8) | buf[off + 4]
-        else:
-            return None
-        cstart = off + hdr_len
-        if cstart + clen > len(buf):
-            return None
-        return tag, cstart, clen, hdr_len + clen
-
-    # 外层 ContentInfo SEQUENCE
-    t = tlv(blob, 0)
-    if not t or t[0] != 0x30:
-        return None
-    pos = t[1]                      # 内容起点
-    # contentType OID
-    t2 = tlv(blob, pos)
-    if not t2 or t2[0] != 0x06:
-        return None
-    pos += t2[3]
-    # content [0]
-    t3 = tlv(blob, pos)
-    if not t3 or t3[0] != 0xA0:
-        return None
-    pos = t3[1]
-    # SignedData SEQUENCE
-    t4 = tlv(blob, pos)
-    if not t4 or t4[0] != 0x30:
-        return None
-    pos = t4[1]
-    # 跳过 version(INTEGER) / digestAlgorithms(SET) / contentInfo(SEQUENCE)
-    for _ in range(3):
-        tt = tlv(blob, pos)
-        if not tt:
-            return None
-        pos += tt[3]
-    # certificates [0] IMPLICIT
-    tc = tlv(blob, pos)
-    if not tc or tc[0] != 0xA0:
-        return None
-    # 里面第一项就是第一张 Certificate SEQUENCE
-    first = tlv(blob, tc[1])
-    if not first or first[0] != 0x30:
-        return None
-    # 返回第一张证书的完整 DER（TLV 起点 = 内容起点 - header 长度）
-    cert_start = first[1] - (first[3] - first[2])
-    return blob[cert_start:cert_start + first[3]]
 
 
 def extract_cert_der(apk_path):
     """取第一张签名者证书 DER。
 
-    与 scripts/guard/hash/extract-cert-fp.py 同算法（那边只输出指纹，这里要 DER），
-    刻意只实现必要部分，不复制那个文件 —— 两者用途不同：
-      extract-cert-fp.py → 指纹（给 so 侧硬编码标准答案）
-      本函数            → DER（要原样塞给 App 让它算出同一个指纹）
+    ⚠️ 2026-12-13：实现走 scripts/lib/apk-signing.py（公共模块）。
+       此前本函数与 guard/hash/extract-cert-fp.py 各写一份 v2/v3 解析链
+       （行级扫描测到 3 个重复块）。v1 兜底的严格 TLV 实现也一并搬进模块
+       （那段本来就在本文件，写得更严谨 —— 模块里用的就是它）。
+
+    ⚠️ 与 extract-cert-fp.py 的**契约差异（必须保留）**：
+       本函数 **开启 v1_fallback** —— 运行时处理用户送来的包，
+       可能是 v1-only（旧工具重签过，把 Signing Block 弄丢了）。
+       extract-cert-fp.py 服务于构建期提取指纹，输入包必然有 v2/v3，
+       所以不开兜底。这个差异由 `v1_fallback` 参数表达。
     """
-    with open(apk_path, 'rb') as f:
-        data = f.read()
-
-    eocd_off = _find_eocd(data)
-    cd_off = struct.unpack_from('<I', data, eocd_off + 16)[0]
-    if cd_off in (0, 0xFFFFFFFF):
-        raise ValueError('ZIP 为空或是 zip64（不支持）')
-    if cd_off < 32 or cd_off > len(data):
-        raise ValueError('central directory 偏移异常')
-
-    if data[cd_off - 16:cd_off] != SIG_BLOCK_MAGIC:
-        # ── v1 兜底：从 META-INF/*.RSA|DSA|EC 里解析 PKCS#7 取证书
-        #
-        # 为什么需要（2026-11-23 踩坑）：
-        #   重打包工具若用 zipfile 逐条复制，
-        #   可能把 APK Signing Block 丢掉 → 产物是 v1-only 包 →
-        #   这里直接抛错，整个去校验流程失败。
-        #   （此处加兜底，因为用户送来的包也可能是 v1-only —— 比如用旧工具重签过）
-        v1_cert = _extract_cert_from_v1(apk_path)
-        if v1_cert is not None:
-            return v1_cert
-        raise ValueError(
-            '未找到 APK Signing Block（无 v2/v3 签名），'
-            '且 META-INF 里也没有可解析的 v1 证书。\n'
-            '  请检查输入包是否被工具破坏过签名结构。')
-    size_total = struct.unpack_from('<Q', data, cd_off - 24)[0]
-    if size_total + 8 > cd_off:
-        raise ValueError('Signing Block 大小异常')
-    block_start = cd_off - 8 - size_total
-
-    pairs_end = cd_off - 24
-    pos = block_start + 8
-    block_value = None
-    while pos + 12 <= pairs_end:
-        pair_len = struct.unpack_from('<Q', data, pos)[0]
-        block_id = struct.unpack_from('<I', data, pos + 8)[0]
-        if pair_len < 4 or pos + 8 + pair_len > pairs_end:
-            break
-        if block_id in (V2_BLOCK_ID, V3_BLOCK_ID):
-            block_value = data[pos + 12: pos + 8 + pair_len]
-            if block_id == V3_BLOCK_ID:
-                break
-        pos += 8 + pair_len
-    if block_value is None:
-        raise ValueError('Signing Block 里没有 v2/v3 签名数据')
-
-    def read_len_prefixed(buf, off):
-        if off + 4 > len(buf):
-            raise ValueError('signer 结构越界')
-        n = struct.unpack_from('<I', buf, off)[0]
-        off += 4
-        if off + n > len(buf):
-            raise ValueError('signer 结构长度异常')
-        return buf[off:off + n], off + n
-
-    signers, _ = read_len_prefixed(block_value, 0)
-    first_signer, _ = read_len_prefixed(signers, 0)
-    signed_data, _ = read_len_prefixed(first_signer, 0)
-    _digests, off = read_len_prefixed(signed_data, 0)
-    certs, off = read_len_prefixed(signed_data, off)
-    first_cert, _ = read_len_prefixed(certs, 0)
-    if not first_cert:
-        raise ValueError('证书为空')
-    return first_cert
-
+    try:
+        return _signing.extract_apk_cert(apk_path, v1_fallback=True)
+    except _signing.SigningBlockError as e:
+        raise ValueError(str(e))
 
 # ───────────────────────── Manifest 解析 ─────────────────────────
 
