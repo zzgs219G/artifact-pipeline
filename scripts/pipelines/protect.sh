@@ -196,6 +196,495 @@ PY
 # 从 protect.sh 顶层抽出（2026-12-13）。抽出判据：块内不产生任何跨阶段变量
 # （自闭合），只读 $ROOT/$WORK/$STEP5_APK/$WANT_TRANSPILE。
 # 抽出的目的是让它【可单独测试】—— 此前这段逻辑只能靠整条流水线验证。
+# _stage_dex2c_transpile — dex2c 转译：filter 来源决策 + dcc.py 调用
+#
+# 从 protect.sh 顶层抽出（2026-12-13）。判据：块内变量全部块内自用。
+# ⚠️ 函数体保持原缩进、不 dedent（heredoc 位置不能动）。
+_stage_dex2c_transpile() {
+  log_step 2 6 "核心方法转 C（dex2c）"
+  # 类名来源决策(规则优先,修复:联合勾选 sigcheck 时无视用户规则的 bug):
+  #   0) 只勾 dex2c_stub（无 dex2c 模块）→ 不抽用户类，filter 只有桩（下方追加）
+  #   1) 提供了用户规则 → 一律走用户规则(无论是否联合勾选)
+  #   2) 未提供规则 + 联合勾选 sigcheck → Manifest 动态解析 LAUNCHER 自动生成 filter
+  if [[ $WANT_TRANSPILE -eq 0 ]]; then
+    # 只抽桩模式：先放一个空 filter，稍后由 stub_filter 追加。
+    # 这是「stringenc 调 dex2c 接口」的内部通道 —— 目标固定为解密桩的
+    # 4 个方法，不接受用户类名（用户类名是 dex2c 模块的职责）。
+    : > "$WORK/dcc_filter.txt"
+    DCC_FILTER="$WORK/dcc_filter.txt"
+    log_info "filter 来源: 仅 dex2c_stub（不抽用户类，只转译解密桩）"
+  elif [[ -n "$TRANSPILE_RULES" ]]; then
+    log_info "filter 来源: 用户规则 $TRANSPILE_RULES"
+    python3 "$ROOT/scripts/filter/rules-to-filter.py" "$TRANSPILE_RULES" \
+      "$WORK/dcc_filter.txt" --classes "$WORK/activity_classes.txt"
+    # activity* 需要 Activity 类列表 → 从 Manifest 动态提取
+    if grep -q '^[[:space:]]*activity\*[[:space:]]*$' "$TRANSPILE_RULES"; then
+      log_info "检测到 activity* 规则,从 Manifest 提取 Activity 列表"
+      python3 "$ROOT/scripts/filter/make-filter-from-apk.py" "$LINK_APK" \
+        "$WORK/.placeholder_filter.txt" --classes "$WORK/activity_classes.txt" \
+        --on-fail skip || true
+    fi
+    # 全量规则防呆(2026-10-15 排查教训): ** 会被 rules-to-filter.py 转成
+    # L.*;.*(全 App 转译)。上游引擎对全量转译明确不支持——混淆过的大方法会
+    # 生成引用未声明变量的坏 C,报错形态是 NDK 编译期 undeclared identifier,
+    # 极难归因。在源头拦下,报人话(上游 dcc.py 内置护栏只拦字面 .*,拦不住
+    # L.*;.*,必须在流水线层补)。
+    if grep -qE '^L\.\*;\.\*$|^\.\*$' "$WORK/dcc_filter.txt"; then
+      log_err "检测到全量转译规则(**): 会把整个 App 的所有方法抽进 so,上游明确不支持"
+      log_err "     (混淆过的大方法会生成坏 C 代码,报错是难排查的 undeclared identifier)"
+      log_err "     正确姿势: ①规则留空 → 自动抽主类; ②定向规则,如 com.xixin.box.**"
+      exit 1
+    fi
+    DCC_FILTER="$WORK/dcc_filter.txt"
+  else
+    log_info "filter 来源: 未提供规则,自动抽取主类(make-filter-from-apk)"
+    # 动态解析 Manifest 里的 LAUNCHER activity → 自动生成 filter（一行一个类）
+    python3 "$ROOT/scripts/filter/make-filter-from-apk.py" "$LINK_APK" \
+      "$WORK/auto_filter.txt" --classes "$WORK/activity_classes.txt" --on-fail error
+    # auto_filter.txt 已是 dcc filter 正则格式(见 make-filter-from-apk.py),
+    # 直接使用,不要二次转换 —— 曾经二次转换产生畸形正则导致 no compiled methods
+    DCC_FILTER="$WORK/auto_filter.txt"
+  fi
+
+  # 只联 --dex2c(唯一引擎):桩名每包随机,规则由 stringenc 前置轮的 --emit-stub-filter 反向产出。
+  if [[ $LINK_STUB -eq 1 ]]; then
+    cp "$DCC_FILTER" "$WORK/dcc_filter_linked.txt"
+    cat "$WORK/stub_filter.txt" >> "$WORK/dcc_filter_linked.txt"
+    DCC_FILTER="$WORK/dcc_filter_linked.txt"
+    log_info "联动:桩内核已追加进 dex2c filter（$(grep -c . "$WORK/stub_filter.txt") 条: dn/mix64/keyByte）"
+  fi
+
+  # 引擎要跑，filter 就不能为空 —— dcc.py 对空 filter 只打
+  # `No methods compiled!` 然后不产出工程包，下游 require_file 才报错，
+  # 那时错误信息已指向"工程包缺失"而非"filter 为空"，难归因。
+  if [[ ! -s "$DCC_FILTER" ]] || ! grep -qv '^[[:space:]]*$' "$DCC_FILTER"; then
+    log_err "dex2c filter 为空：无任何类/方法可转译"
+    log_err "     勾了 dex2c 请提供类名规则或配合签名校验自动抽主类；"
+    log_err "     只勾 dex2c_stub 时应由 stringenc 前置轮产出桩 filter（检查规则是否命中业务类）"
+    exit 1
+  fi
+
+  # dex2c 的 dcc.py 要在自身目录运行 → 子 shell 隔离，主进程 cwd 不漂移。
+  # CLI: -i/-o 旗标式且 -o 必填(no-build 下 -o 不落地产物,传哑值),
+  # 另传 --allow-global 对齐规则语义、--disable-signing 防御性关签名(no-build 下本就不执行)。
+  #
+  # ── --string-table：抽取名单密文化（2026-12-09 补，此前一直漏传）─────
+  # 不加这个，生成的 C++ 里 D2C_RESOLVE_* / FindClass / RegisterNatives 的
+  # 类名/方法名/签名全是明文字面量，`strings libxixin.so` 直接拿到完整抽取
+  # 名单 —— 等于把 compiled_methods.txt 原样交付，削掉"代码进 so 就看不见"
+  # 这个卖点。实测本仓产物（未开时）壳 so 里有 10 条类描述符 + 16 条签名，
+  # 反汇编 onCreate 能直接读出三元组：
+  #     android/app/Activity + getIntent + ()Landroid/content/Intent;
+  #
+  # 引擎 v1.0.6 已实现（提交 1ac9cb6，dex2c/strings.py），但 --string-table
+  # 默认 False，本脚本一直没传 → 等于没生效。实测样本 5 类 33 方法：
+  # so 53,632 → 61,192 B（+14.1%），明文类名/签名归零。
+  #
+  # ⚠️ 它和 --obfuscate 是两回事，别混：
+  #    --string-table → 集中密文表 + 单个 noinline 解密函数（基础设施字符串，
+  #                     数量大，几千个调用点）
+  #    --obfuscate    → AY_OBFUSCATE（每个调用点各带一份 thread_local 解密代码，
+  #                     只适合数量少的业务字符串常量）
+  # 引擎侧实测过：用 AY_OBFUSCATE 处理基础设施字符串，4674 个调用点会让
+  # so 从 696 KB 涨到 6.2 MB（8.93 倍），所以那边没用它。
+  #
+  # ── --dynamic-register：业务方法名不进 .dynsym（2026-11-02）────────────
+  # 不开这个开关时 writer.py:111 生成 `extern "C" JNIEXPORT ... Java_xxx`，
+  # 而 JNIEXPORT 自带 visibility("default") → 对 -fvisibility=hidden 免疫 →
+  # 业务方法名 + 精确字节数全部躺在 .dynsym 里（实测 7 个导出，含
+  # MainActivity.k = 21700 B —— 这个数字本身就是情报，等于告诉逆向者
+  # 哪个方法最值得啃）。
+  #
+  # 开启后 writer.py:106 走另一分支，生成 `void Java_xxx(...)`，【不带
+  # JNIEXPORT】→ 恢复受 -fvisibility=hidden 支配 → 变 hidden → 不导出；
+  # 改由 DynamicRegister.cpp 的 FindClass + RegisterNatives 表在
+  # JNI_OnLoad 里注册（Dex2C.cpp:283 无条件调用）。
+  #
+  # ⚠️ 曾有前车之鉴（a7d9cbc，2026-10-19 回退动态注册）：那次崩的原因是
+  #    【constructor(200) 里调 FindClass】—— dlopen 内部执行，classloader
+  #    上下文未建立。本次走 JNI_OnLoad（ART 主动回调，会切到发起 load 的
+  #    loader），位置不同。真机实证（Redmi 2602BRT18C / Android 17 /
+  #    arm64，loadLibrary 在 <clinit> 里、FindClass 目标就是该 <clinit>
+  #    所属类）：EARLY FindClass OK / RegisterNatives -> 0。
+  #    不要把 constructor 的失败经验平移到 JNI_OnLoad 上。
+  #
+  # ── --dex2c-static-register（2026-11-10）：关掉动态注册以解锁 VMP ────
+  # 动态注册的 JNINativeMethod 表存 `(void *)Java_xxx` = 取函数地址 →
+  # Amice VMP 判为 non-call address use → 静默跳过（见变量定义处的长注释）。
+  # 关掉后走静态短名，IR 里只有 define 没有地址引用 → 可虚拟化。
+  _D2C_REG_ARG="--dynamic-register"
+  if [[ $WANT_DEX2C_STATIC_REG -eq 1 ]]; then
+    _D2C_REG_ARG=""
+    echo "[dex2c] 注册方式: 静态短名（为 VMP 让路；业务方法名将进 .dynsym）"
+  else
+    echo "[dex2c] 注册方式: 动态注册（业务方法名不进 .dynsym，但业务函数无法 VMP）"
+  fi
+  module_cd_run "$DEX2C_DIR" python3 dcc.py -i "$LINK_APK" -o "$WORK/dex2c-no-build.apk" \
+    --project-archive "$WORK/dcc-project.zip" \
+    --no-build \
+    --disable-signing \
+    --allow-global \
+    --string-table \
+    ${_D2C_REG_ARG:+"$_D2C_REG_ARG"} \
+    --filter "$DCC_FILTER"
+
+  require_file "$WORK/dcc-project.zip" "dex2c 工程包（filter 可能未命中任何方法）"
+}
+
+# _stage_sigcheck_srccopy — sigcheck 的 C 源拷贝 + NcLink 注册归属
+#
+# 从 protect.sh 顶层抽出（2026-12-13）。判据：块内变量全部块内自用。
+# ⚠️ 函数体保持原缩进、不 dedent（heredoc 位置不能动）。
+_stage_sigcheck_srccopy() {
+  _jni_c="$SIG_DST/nc_link_jni.c"
+  if [[ $WANT_TRANSPILE -eq 1 ]]; then
+    # 勾了 dex2c：Dex2C.cpp 会提供唯一 JNI_OnLoad → 关掉本文件自带的那份，
+    # 否则同 so 里两个 JNI_OnLoad = 重复符号 = 链接失败。
+    # 用源码默认开启 + 这里显式关闭（比"默认关、靠 -D 打开"少一条 mk 注入通道）。
+    #
+    # ⚠️⚠️ 2026-11-05 修（CI run 42030806689）：
+    #   幂等判据原为 `grep -q 'NC_LINK_JNI_NO_ONLOAD'`，而源码自身第 46 行就有
+    #   `#if !defined(NC_LINK_JNI_NO_ONLOAD)` —— 恒真 → 永远跳过注入 →
+    #   两个 JNI_OnLoad 同时存在 → `ld.lld: error: duplicate symbol: JNI_OnLoad`。
+    #   判据必须匹配【我们注入的那行】的完整形态（#define + 值），不能只匹配宏名。
+    if ! grep -qE '^#define[[:space:]]+NC_LINK_JNI_NO_ONLOAD[[:space:]]+1' "$_jni_c"; then
+      python3 - "$_jni_c" <<'PYEOF2'
+import sys
+p = sys.argv[1]
+s = open(p, encoding='utf-8').read()
+anchor = '#include "nc_link_jni.h"\n'
+if anchor not in s:
+    sys.exit('❌ nc_link_jni.c 里找不到 include 锚点')
+s = s.replace(anchor,
+              anchor + '\n/* 由 protect.sh 注入（勾了 dex2c）：JNI_OnLoad 由 Dex2C.cpp 提供 */\n'
+              '#define NC_LINK_JNI_NO_ONLOAD 1\n', 1)
+open(p, 'w', encoding='utf-8').write(s)
+print('[jni] nc_link_jni.c 已关闭自带 JNI_OnLoad（改由 Dex2C.cpp 调用注册）')
+PYEOF2
+    fi
+    _dex2c_cpp="$WORK/project/jni/nc/Dex2C.cpp"
+    if [[ -f "$_dex2c_cpp" ]] \
+       && ! grep -q 'nc_link_register_natives' "$_dex2c_cpp"; then
+      # 用 python 而不是 sed：要精确锚定"JNI_OnLoad 函数体内"那一处，
+      # 而文件里别处也可能有 return JNI_VERSION_1_6（sed 会全改）。
+      #
+      # ⚠️⚠️ 2026-11-05 修（CI run 42031354532）：
+      #   第一版插入的是
+      #     extern int nc_link_register_natives(JNIEnv *env);
+      #   而 Dex2C.cpp 是【C++ 文件】—— 函数声明会按 C++ 规则做名称修饰
+      #   （mangled），而 nc_link_jni.c 导出的 `nc_link_register_natives` 是
+      #   C 符号（未修饰）→ 链接期报
+      #     ld.lld: error: undefined symbol: nc_link_register_natives(_JNIEnv*)
+      #   （错误信息里带参数类型 = 典型的 mangled name 找不到对应）。
+      #   修法：include 头文件（头里有 extern "C" 守卫），不要本地重声明。
+      python3 - "$_dex2c_cpp" <<'PYEOF'
+import re, sys
+p = sys.argv[1]
+s = open(p, encoding='utf-8').read()
+i = s.find('JNI_OnLoad')
+if i < 0:
+    sys.exit('❌ Dex2C.cpp 里找不到 JNI_OnLoad')
+tail = s[i:]
+m = re.search(r'\n(\s*)return\s+JNI_VERSION_1_6\s*;', tail)
+if not m:
+    sys.exit('❌ Dex2C.cpp 的 JNI_OnLoad 里找不到 return JNI_VERSION_1_6;')
+ind = m.group(1)
+# ① 文件级 include（供 extern "C" 生效），插在第一个 #include 之后
+inc_anchor = re.search(r'^#include[^\n]*\n', s, re.M)
+if inc_anchor is None:
+    sys.exit('❌ Dex2C.cpp 里找不到 #include 锚点')
+if 'nc_link_jni.h' not in s:
+    s = (s[:inc_anchor.end()]
+         + '/* 2026-11-05: NcLink 动态注册（避免短名进 .dynsym）。\n'
+           ' * 必须 include 头文件而不是本地声明 —— 本文件是 C++，本地声明的\n'
+           ' * 函数会按 C++ 规则 mangled，而 nc_link_jni.c 导出的是 C 符号。 */\n'
+           '#include "nc_link_jni.h"\n'
+         + s[inc_anchor.end():])
+    # include 插入改变了偏移，重新定位 JNI_OnLoad
+    i = s.find('JNI_OnLoad')
+    tail = s[i:]
+    m = re.search(r'\n(\s*)return\s+JNI_VERSION_1_6\s*;', tail)
+    ind = m.group(1)
+ins = ('\n' + ind + '/* 返回值忽略：注册失败不应影响 dex2c 自己的注册结果，\n'
+       + ind + ' * NcLink 侧拿不到实现会由 Guard 的 ULE 分支 fail-closed。 */\n'
+       + ind + '(void)nc_link_register_natives(env);\n')
+pos = i + m.start()
+s = s[:pos] + ins + s[pos:]
+open(p, 'w', encoding='utf-8').write(s)
+print('[jni] Dex2C.cpp 已插入 NcLink 注册调用（include 头文件，非本地声明）')
+PYEOF
+      if ! grep -q 'nc_link_register_natives' "$_dex2c_cpp"; then
+        echo "❌ Dex2C.cpp 注入 NcLink 注册失败——产物会用短名导出，与用户要求不符" >&2
+        exit 1
+      fi
+    else
+      echo "[jni] Dex2C.cpp 已含 NcLink 注册调用，跳过（幂等）"
+    fi
+  else
+    # 没勾 dex2c：由 nc_link_jni.c 自己提供 JNI_OnLoad（宏在源码里以
+    # 默认开启的方式给出，见下）。这里只做提示。
+    echo "[jni] 未勾 dex2c → nc_link_jni.c 提供 JNI_OnLoad"
+  fi
+}
+
+# _stage_mark_cstub — 纯 C 解密桩段标记（算法层 + JNI 服务层免混淆）
+#
+# 从 protect.sh 顶层抽出（2026-12-13）。判据：块内变量全部块内自用。
+# ⚠️ 函数体保持原缩进、不 dedent（heredoc 位置不能动）。
+_stage_mark_cstub() {
+  # ── 解密桩免混淆标记（2026-11-26 定案，单一真相源见文件头 NC_OBF_HOT_FUNCS）──
+  #
+  # 为什么要免混淆（真机实测，同输入对照）：
+  #   全开混淆压解密 → pool-10 线程 6.48s CPU
+  #   跳过混淆       → 0.06s CPU
+  #   主页解密 3000+ 条字符串，每条完整走一遍服务层，单函数被 mba +
+  #   vm_flatten 撑大 3~5 倍 → 累积出 8 秒卡顿（网络请求晚发）。
+  #
+  # 安全代价如实：这些函数不含秘密。
+  #   · 秘密是密钥（壳 so 的 ncg_strkey 运行期派生 + .ncxr 常量），不是算法
+  #   · 算法是公开的 splitmix64 / ChaCha20，混淆它不增加攻击成本
+  #   · 密钥查找链（set_key_with_cert/find_shell_symbol/phdr_cb/find_apk_path）
+  #     【不】在白名单里，保留混淆 —— 那是攻击者最想读的部分，且每进程只跑一次
+  #   · sigcheck 等其它模块的 .ncx/VMP 保护不变
+  # 已知边界：objdump 可读解密算法与密钥流结构（README 已记录）。
+  echo "[mark] 解密桩 → .text 明文 + annotate(\"+no_obf\")（2026-11-26 性能定案）"
+
+  # ① 算法层（nc_strdec.c）：解密主流程 + 它调用链上的全部实现。
+  #    ⚠️ 闭包必须显式列全：nc_chacha20_keystream64 → chacha20_core/block_head
+  #       会在 -Oz 下被内联（实测符号表无它们），但一旦编译器改主意留成独立
+  #       函数，就得靠这里覆盖。见 tests/test-cstrdec.sh 的闭包断言。
+  python3 "$GUARD_SRC/so_section_mark.py" "$_cstub_jni_dst/nc_strdec.c" \
+    --pattern '^[ \t]*((?:static[ \t]+)?(?:inline[ \t]+)?(?:uint64_t|int)[ \t]+(nc_strdec_decrypt|nc_strdec_b64_decode|nc_strdec_utf8_to_utf16|nc_block_ks|nc_mix64|nc_chacha20_keystream64)[ \t]*\()' \
+    --section .text \
+    --annotate '+no_obf' \
+    -v 2>&1 | sed 's/^/  [mark] /' || {
+    echo "❌ 解密桩明文+免混淆标记失败" >&2
+    exit 1
+  }
+  _cstub_marked=$(grep -cF 'annotate("+no_obf")' "$_cstub_jni_dst/nc_strdec.c" 2>/dev/null || true)
+  if [[ "${_cstub_marked:-0}" -lt 6 ]]; then
+    echo "❌ 解密桩 no_obf 只命中 ${_cstub_marked:-0} 处（应为 6）" >&2
+    echo "   → nc_strdec.c 函数头形态变了，正则已脱节" >&2
+    exit 1
+  fi
+  echo "[mark] 算法层：$_cstub_marked 处"
+
+  # ② JNI 服务层（nc_strdec_jni.c）：函数集来自 NC_OBF_HOT_FUNCS（单一真相源）。
+  #    ⚠️ 正则纪律：尾部 [ \t]*\( 必须紧跟函数名，否则命中 nc_jni_fail 的
+  #       【调用行】（`return nc_jni_fail(...)`），把 attribute 插进函数体
+  #       语句之间 → 编译错误。
+  python3 "$GUARD_SRC/so_section_mark.py" "$_cstub_jni_dst/nc_strdec_jni.c" \
+    --pattern "^[ \t]*((?:static[ \t]+)?[A-Za-z_][A-Za-z0-9_ \\*]*[ \t]+\\**($NC_OBF_HOT_FUNCS))[ \t]*\\(" \
+    --section ".text" \
+    --annotate "+no_obf" \
+    -v 2>&1 | sed 's/^/  [mark] /' || {
+    echo "❌ JNI 服务层 no_obf 标记失败（不阻断构建，只影响性能）" >&2
+  }
+  # 命中数必须精确等于白名单成员数 —— 少于 = 正则脱节（静默变成 8 秒卡顿）
+  _jni_marked=$(grep -cF 'annotate("+no_obf")' "$_cstub_jni_dst/nc_strdec_jni.c" 2>/dev/null || true)
+  _jni_want=$(printf '%s' "$NC_OBF_HOT_FUNCS" | tr '|' '\n' | grep -c .)
+  if [[ "${_jni_marked:-0}" -ne "$_jni_want" ]]; then
+    echo "❌ JNI 服务层 no_obf 命中 ${_jni_marked:-0} 处，白名单有 $_jni_want 个成员" >&2
+    echo "   → 函数头形态变了或白名单里有不存在的函数名，正则已脱节" >&2
+    echo "   → 不修就会静默退化为主页 8 秒卡顿（2026-11-26 事故形态）" >&2
+    exit 1
+  fi
+  echo "[mark] JNI 服务层：$_jni_marked 处（= 白名单 $_jni_want 个成员）"
+  # ⚠️ 密钥常量 nc_strdec_key_cipher 仍在 .ncxr（源码硬编码 section 属性），
+  #    密钥保护不变。
+}
+
+# _stage_packer_unstub — packer 联动：摘除解密桩 + 剔除 compiled_methods 条目
+#
+# 从 protect.sh 顶层抽出（2026-12-13）。判据：块内变量全部块内自用。
+# ⚠️ 函数体保持原缩进、不 dedent（heredoc 位置不能动）。
+_stage_packer_unstub() {
+  python3 "$ROOT/scripts/string-enc/encrypt-strings.py" remove-stub "$WORK/decompiled"
+  # ⚠️ 必须同步剔除 compiled_methods.txt 里的【桩类】条目（2026-10-26 CI 实测）：
+  #    dex2c 已把桩的 d/dn/mix64/keyByte 转译进 libnc.so 并登记在
+  #    compiled_methods.txt；桩文件被摘除后 mark-native.py 找不到这些方法
+  #    会按设计 exit 3（"有方法没在 smali 里找到"）→ 整条流水线红。
+  #    但桩的 native 化本来就【不需要】：它在壳 dex 里、由 libnc.so 提供实现，
+  #    业务 dex 里没有它的调用点定义。
+  #
+  # 精确性要求：只剔除【类描述符 == stub.dex 里的那个类】的行，
+  # 绝不用"找不到就删"的启发式 —— 那会把真实的漏保护静默吞掉。
+  if [[ $WANT_TRANSPILE -eq 1 && -f "$WORK/project/jni/nc/compiled_methods.txt" && -f "$WORK/stub.dex" ]]; then
+    python3 - "$WORK/project/jni/nc/compiled_methods.txt" "$WORK/stub.dex" <<'PY'
+import struct, sys
+cm_path, stub_dex = sys.argv[1], sys.argv[2]
+
+def class_descs(path):
+    """读 dex 的 class_defs，返回类描述符集合。
+
+    ⚠️ string_data_item 的结构是【ULEB128 长度前缀 + MUTF-8 字节 + 0x00】，
+    不是裸字符串。直接从 string_data_off 读会把长度前缀（如 '\\r' = 13）
+    当成内容，导致 'Lp8/vg/nb/zi;' 变成 '\\rLp8/vg/nb/zi;' 而匹配不上。
+    """
+    d = open(path, 'rb').read()
+    if d[:4] != b'dex\n':
+        raise SystemExit(f'❌ 不是合法 dex: {path}')
+    n = struct.unpack_from('<I', d, 96)[0]
+    cdo = struct.unpack_from('<I', d, 100)[0]
+    toff = struct.unpack_from('<I', d, 68)[0]
+    soff = struct.unpack_from('<I', d, 60)[0]
+    out = set()
+    for i in range(n):
+        t = struct.unpack_from('<I', d, cdo + i * 32)[0]
+        sidx = struct.unpack_from('<I', d, toff + t * 4)[0]
+        p = struct.unpack_from('<I', d, soff + sidx * 4)[0]
+        # 跳过 ULEB128 长度前缀
+        while d[p] & 0x80:
+            p += 1
+        p += 1
+        end = p
+        while d[end] != 0:
+            end += 1
+        out.add(d[p:end].decode('utf-8', 'replace'))
+    return out
+
+stub_classes = class_descs(stub_dex)
+kept, dropped = [], []
+for line in open(cm_path, encoding='utf-8'):
+    s = line.rstrip('\n')
+    if not s.strip():
+        continue
+    if any(s.startswith(c) for c in stub_classes):
+        dropped.append(s)
+    else:
+        kept.append(s)
+with open(cm_path, 'w', encoding='utf-8') as fp:
+    for l in kept:
+        fp.write(l + '\n')
+print(f'  🧹 compiled_methods 剔除桩条目 {len(dropped)} 条（桩已进壳 dex，无需 native 化）')
+for x in dropped:
+    print(f'       {x}')
+PY
+  fi
+}
+
+# _stage_vmp_report — 函数级防护报告（VMP 标记/跳过/体积）
+#
+# 从 protect.sh 顶层抽出（2026-12-13）。判据：块内变量全部块内自用。
+# ⚠️ 函数体保持原缩进、不 dedent（heredoc 位置不能动）。
+_stage_vmp_report() {
+  _fr_so="$WORK/project/libs/arm64-v8a/libnc.so"
+  [[ -f "$_fr_so" ]] || _fr_so=$(ls "$WORK"/project/libs/*/libnc.so 2>/dev/null | head -1)
+  _fr_src="$WORK/project/jni"
+  [[ -d "$WORK/project/jni/nc" ]] && _fr_src="$WORK/project/jni/nc"
+  if [[ -f "$_fr_so" ]]; then
+    FUNC_REPORT="${FUNC_REPORT_OUT:-./protect-report.md}"
+    _fr_json="${FUNC_REPORT%.md}.json"
+    # ⚠️ 本仓库可能是【公开】的 —— 报告内容是「防护清单 + 弱点清单」，
+    #    函数名/寄存器数值等于给攻击者发"该攻哪里"的路线图。
+    #    所以默认脱敏（func-report.py 的 --no-redact 才出细节，仅供本地排查）。
+    #    salt 用 commit SHA：同一次构建内哈希稳定（可跨函数/跨 ABI 对比），
+    #    但不同 commit 之间不可关联 —— 不给攻击者做版本差分的机会。
+    _fr_salt="${GITHUB_SHA:-$(git rev-parse --short HEAD 2>/dev/null || echo local)}"
+    python3 "$ROOT/scripts/pipelines/func-report.py" \
+      --build-log "$WORK/ndk-build.log" \
+      --so "$_fr_so" \
+      --src-dir "$_fr_src" \
+      --out "$FUNC_REPORT" \
+      --json-out "$_fr_json" \
+      --redact-salt "$_fr_salt" \
+      --cfg-hint "vm=$WANT_VMP_VM mba=$OBF_MBA flatten=$OBF_FLATTEN vm_flatten=$OBF_VM_FLATTEN" \
+      2>&1 | sed 's/^/  [report] /' || true
+    if [[ -f "$FUNC_REPORT" ]]; then
+      # 把「几个函数成功 VMP / 几个被跳过」提炼成一行进构建日志 ——
+      # 读日志的人不必翻 200 行 Markdown 才知道 VMP 有没有生效。
+      _fr_sum=$(python3 - "$_fr_json" <<'PYEOF' 2>/dev/null || true
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding='utf-8'))
+except Exception:
+    raise SystemExit
+# ⚠️ 字段在 d['summary'] 里，不是顶层 —— 我上一版把 json.load 的 ['summary']
+#    去掉时忘了同步改取值，导致日志永远打 0（run 44163612408 实测：
+#    JSON 里 vmp_targets=7 而日志显示 0）。这类"取错层级"是最难发现的
+#    静默错误：不报异常、格式正确、数字全错。
+_s = d.get('summary') or {}
+line = ('标记 %d / VMP目标 %d / 成功 %d / 跳过 %d / .nct=%s'
+        % (_s.get('marked', 0), _s.get('vmp_targets', 0), _s.get('vmp_ok', 0),
+           _s.get('vmp_skipped', 0), '有' if _s.get('has_nct') else '无'))
+# 体积摘要：用户口径"600 多 KB 有多少被压缩、多少没被压缩"
+_v = d.get('volume') or {}
+if _v:
+    line += (' | so %.1fKB→压缩后 %.1fKB(%d%%) / 密文不可压 %.1fKB'
+             % (_v.get('so_kb', 0), _v.get('comp_kb', 0),
+                _v.get('ratio_pct', 0), _v.get('cipher_kb', 0)))
+print(line)
+PYEOF
+)
+      log_info "函数级报告: ${_fr_sum:-已生成 $FUNC_REPORT}"
+      _fr_bad=$(python3 -c "
+import json
+d=json.load(open('$_fr_json',encoding='utf-8'))['summary']
+print(d.get('vmp_targets',0)-d.get('vmp_ok',0))
+" 2>/dev/null || echo 0)
+      if [[ "${_fr_bad:-0}" -gt 0 ]]; then
+        log_warn "VMP: ${_fr_bad} 个标注函数未生效 —— 详见 $FUNC_REPORT"
+      fi
+    fi
+  fi
+}
+
+# _stage_assert_hide_load — NC_HIDE_LOAD 产物断言（DT_NEEDED 真挂上了）
+#
+# 从 protect.sh 顶层抽出（2026-12-13）。判据：块内变量全部块内自用。
+# ⚠️ 函数体保持原缩进、不 dedent（heredoc 位置不能动）。
+_stage_assert_hide_load() {
+  echo ""
+  echo "🔍 NC_HIDE_LOAD 产物断言"
+  _assert_out="$(ROOT="$ROOT" python3 - "$WORK/unsigned.apk" <<'PYASSERT'
+import sys, zipfile
+import importlib.util, os
+_spec = importlib.util.spec_from_file_location(
+    'inj', os.path.join(os.environ['ROOT'], 'scripts/repack/inject-needed.py'))
+_m = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_m)
+
+apk = sys.argv[1]
+z = zipfile.ZipFile(apk)
+names = [n for n in z.namelist() if n.startswith('lib/') and n.endswith('.so')]
+hit = []
+nc_present = set()
+for n in names:
+    abi = n.split('/')[1]
+    if n.endswith('/libnc.so'):
+        nc_present.add(abi)
+for n in names:
+    abi = n.split('/')[1]
+    if n.endswith('/libnc.so'):
+        continue
+    try:
+        e = _m.Elf(z.read(n))
+    except Exception:
+        continue
+    if 'libnc.so' in e.needed():
+        hit.append((abi, n))
+print(f"  含 DT_NEEDED libnc.so 的业务 so: {len(hit)} 个")
+for abi, n in hit:
+    print(f"    {n}")
+abis_hit = {a for a, _ in hit}
+missing_nc = sorted(abis_hit - nc_present)
+if not hit:
+    print("  ❌ 没有任何业务 so 挂上 DT_NEEDED")
+    sys.exit(2)
+if missing_nc:
+    print(f"  ❌ 这些 ABI 挂了依赖但包里没有 libnc.so: {missing_nc}")
+    sys.exit(3)
+print(f"  ✅ 覆盖 ABI: {sorted(abis_hit)}")
+PYASSERT
+)" || _assert_rc=$?
+  echo "$_assert_out"
+  if [[ "${_assert_rc:-0}" != "0" ]]; then
+    log_err "NC_HIDE_LOAD 产物断言失败（rc=${_assert_rc:-0}）—— 产物不可用"
+    log_err "  继续下去会产出「看起来加固了但 nc 永远不会被加载」的包"
+    exit 1
+  fi
+}
+
 _stage_lock_so() {
   for so in "$WORK"/project/libs/*/libnc.so; do
     [[ -f "$so" ]] || continue
@@ -1130,134 +1619,7 @@ else
 fi
 
 if [[ $WANT_ENGINE -eq 1 ]]; then
-  log_step 2 6 "核心方法转 C（dex2c）"
-  # 类名来源决策(规则优先,修复:联合勾选 sigcheck 时无视用户规则的 bug):
-  #   0) 只勾 dex2c_stub（无 dex2c 模块）→ 不抽用户类，filter 只有桩（下方追加）
-  #   1) 提供了用户规则 → 一律走用户规则(无论是否联合勾选)
-  #   2) 未提供规则 + 联合勾选 sigcheck → Manifest 动态解析 LAUNCHER 自动生成 filter
-  if [[ $WANT_TRANSPILE -eq 0 ]]; then
-    # 只抽桩模式：先放一个空 filter，稍后由 stub_filter 追加。
-    # 这是「stringenc 调 dex2c 接口」的内部通道 —— 目标固定为解密桩的
-    # 4 个方法，不接受用户类名（用户类名是 dex2c 模块的职责）。
-    : > "$WORK/dcc_filter.txt"
-    DCC_FILTER="$WORK/dcc_filter.txt"
-    log_info "filter 来源: 仅 dex2c_stub（不抽用户类，只转译解密桩）"
-  elif [[ -n "$TRANSPILE_RULES" ]]; then
-    log_info "filter 来源: 用户规则 $TRANSPILE_RULES"
-    python3 "$ROOT/scripts/filter/rules-to-filter.py" "$TRANSPILE_RULES" \
-      "$WORK/dcc_filter.txt" --classes "$WORK/activity_classes.txt"
-    # activity* 需要 Activity 类列表 → 从 Manifest 动态提取
-    if grep -q '^[[:space:]]*activity\*[[:space:]]*$' "$TRANSPILE_RULES"; then
-      log_info "检测到 activity* 规则,从 Manifest 提取 Activity 列表"
-      python3 "$ROOT/scripts/filter/make-filter-from-apk.py" "$LINK_APK" \
-        "$WORK/.placeholder_filter.txt" --classes "$WORK/activity_classes.txt" \
-        --on-fail skip || true
-    fi
-    # 全量规则防呆(2026-10-15 排查教训): ** 会被 rules-to-filter.py 转成
-    # L.*;.*(全 App 转译)。上游引擎对全量转译明确不支持——混淆过的大方法会
-    # 生成引用未声明变量的坏 C,报错形态是 NDK 编译期 undeclared identifier,
-    # 极难归因。在源头拦下,报人话(上游 dcc.py 内置护栏只拦字面 .*,拦不住
-    # L.*;.*,必须在流水线层补)。
-    if grep -qE '^L\.\*;\.\*$|^\.\*$' "$WORK/dcc_filter.txt"; then
-      log_err "检测到全量转译规则(**): 会把整个 App 的所有方法抽进 so,上游明确不支持"
-      log_err "     (混淆过的大方法会生成坏 C 代码,报错是难排查的 undeclared identifier)"
-      log_err "     正确姿势: ①规则留空 → 自动抽主类; ②定向规则,如 com.xixin.box.**"
-      exit 1
-    fi
-    DCC_FILTER="$WORK/dcc_filter.txt"
-  else
-    log_info "filter 来源: 未提供规则,自动抽取主类(make-filter-from-apk)"
-    # 动态解析 Manifest 里的 LAUNCHER activity → 自动生成 filter（一行一个类）
-    python3 "$ROOT/scripts/filter/make-filter-from-apk.py" "$LINK_APK" \
-      "$WORK/auto_filter.txt" --classes "$WORK/activity_classes.txt" --on-fail error
-    # auto_filter.txt 已是 dcc filter 正则格式(见 make-filter-from-apk.py),
-    # 直接使用,不要二次转换 —— 曾经二次转换产生畸形正则导致 no compiled methods
-    DCC_FILTER="$WORK/auto_filter.txt"
-  fi
-
-  # 只联 --dex2c(唯一引擎):桩名每包随机,规则由 stringenc 前置轮的 --emit-stub-filter 反向产出。
-  if [[ $LINK_STUB -eq 1 ]]; then
-    cp "$DCC_FILTER" "$WORK/dcc_filter_linked.txt"
-    cat "$WORK/stub_filter.txt" >> "$WORK/dcc_filter_linked.txt"
-    DCC_FILTER="$WORK/dcc_filter_linked.txt"
-    log_info "联动:桩内核已追加进 dex2c filter（$(grep -c . "$WORK/stub_filter.txt") 条: dn/mix64/keyByte）"
-  fi
-
-  # 引擎要跑，filter 就不能为空 —— dcc.py 对空 filter 只打
-  # `No methods compiled!` 然后不产出工程包，下游 require_file 才报错，
-  # 那时错误信息已指向"工程包缺失"而非"filter 为空"，难归因。
-  if [[ ! -s "$DCC_FILTER" ]] || ! grep -qv '^[[:space:]]*$' "$DCC_FILTER"; then
-    log_err "dex2c filter 为空：无任何类/方法可转译"
-    log_err "     勾了 dex2c 请提供类名规则或配合签名校验自动抽主类；"
-    log_err "     只勾 dex2c_stub 时应由 stringenc 前置轮产出桩 filter（检查规则是否命中业务类）"
-    exit 1
-  fi
-
-  # dex2c 的 dcc.py 要在自身目录运行 → 子 shell 隔离，主进程 cwd 不漂移。
-  # CLI: -i/-o 旗标式且 -o 必填(no-build 下 -o 不落地产物,传哑值),
-  # 另传 --allow-global 对齐规则语义、--disable-signing 防御性关签名(no-build 下本就不执行)。
-  #
-  # ── --string-table：抽取名单密文化（2026-12-09 补，此前一直漏传）─────
-  # 不加这个，生成的 C++ 里 D2C_RESOLVE_* / FindClass / RegisterNatives 的
-  # 类名/方法名/签名全是明文字面量，`strings libxixin.so` 直接拿到完整抽取
-  # 名单 —— 等于把 compiled_methods.txt 原样交付，削掉"代码进 so 就看不见"
-  # 这个卖点。实测本仓产物（未开时）壳 so 里有 10 条类描述符 + 16 条签名，
-  # 反汇编 onCreate 能直接读出三元组：
-  #     android/app/Activity + getIntent + ()Landroid/content/Intent;
-  #
-  # 引擎 v1.0.6 已实现（提交 1ac9cb6，dex2c/strings.py），但 --string-table
-  # 默认 False，本脚本一直没传 → 等于没生效。实测样本 5 类 33 方法：
-  # so 53,632 → 61,192 B（+14.1%），明文类名/签名归零。
-  #
-  # ⚠️ 它和 --obfuscate 是两回事，别混：
-  #    --string-table → 集中密文表 + 单个 noinline 解密函数（基础设施字符串，
-  #                     数量大，几千个调用点）
-  #    --obfuscate    → AY_OBFUSCATE（每个调用点各带一份 thread_local 解密代码，
-  #                     只适合数量少的业务字符串常量）
-  # 引擎侧实测过：用 AY_OBFUSCATE 处理基础设施字符串，4674 个调用点会让
-  # so 从 696 KB 涨到 6.2 MB（8.93 倍），所以那边没用它。
-  #
-  # ── --dynamic-register：业务方法名不进 .dynsym（2026-11-02）────────────
-  # 不开这个开关时 writer.py:111 生成 `extern "C" JNIEXPORT ... Java_xxx`，
-  # 而 JNIEXPORT 自带 visibility("default") → 对 -fvisibility=hidden 免疫 →
-  # 业务方法名 + 精确字节数全部躺在 .dynsym 里（实测 7 个导出，含
-  # MainActivity.k = 21700 B —— 这个数字本身就是情报，等于告诉逆向者
-  # 哪个方法最值得啃）。
-  #
-  # 开启后 writer.py:106 走另一分支，生成 `void Java_xxx(...)`，【不带
-  # JNIEXPORT】→ 恢复受 -fvisibility=hidden 支配 → 变 hidden → 不导出；
-  # 改由 DynamicRegister.cpp 的 FindClass + RegisterNatives 表在
-  # JNI_OnLoad 里注册（Dex2C.cpp:283 无条件调用）。
-  #
-  # ⚠️ 曾有前车之鉴（a7d9cbc，2026-10-19 回退动态注册）：那次崩的原因是
-  #    【constructor(200) 里调 FindClass】—— dlopen 内部执行，classloader
-  #    上下文未建立。本次走 JNI_OnLoad（ART 主动回调，会切到发起 load 的
-  #    loader），位置不同。真机实证（Redmi 2602BRT18C / Android 17 /
-  #    arm64，loadLibrary 在 <clinit> 里、FindClass 目标就是该 <clinit>
-  #    所属类）：EARLY FindClass OK / RegisterNatives -> 0。
-  #    不要把 constructor 的失败经验平移到 JNI_OnLoad 上。
-  #
-  # ── --dex2c-static-register（2026-11-10）：关掉动态注册以解锁 VMP ────
-  # 动态注册的 JNINativeMethod 表存 `(void *)Java_xxx` = 取函数地址 →
-  # Amice VMP 判为 non-call address use → 静默跳过（见变量定义处的长注释）。
-  # 关掉后走静态短名，IR 里只有 define 没有地址引用 → 可虚拟化。
-  _D2C_REG_ARG="--dynamic-register"
-  if [[ $WANT_DEX2C_STATIC_REG -eq 1 ]]; then
-    _D2C_REG_ARG=""
-    echo "[dex2c] 注册方式: 静态短名（为 VMP 让路；业务方法名将进 .dynsym）"
-  else
-    echo "[dex2c] 注册方式: 动态注册（业务方法名不进 .dynsym，但业务函数无法 VMP）"
-  fi
-  module_cd_run "$DEX2C_DIR" python3 dcc.py -i "$LINK_APK" -o "$WORK/dex2c-no-build.apk" \
-    --project-archive "$WORK/dcc-project.zip" \
-    --no-build \
-    --disable-signing \
-    --allow-global \
-    --string-table \
-    ${_D2C_REG_ARG:+"$_D2C_REG_ARG"} \
-    --filter "$DCC_FILTER"
-
-  require_file "$WORK/dcc-project.zip" "dex2c 工程包（filter 可能未命中任何方法）"
+  _stage_dex2c_transpile
 fi
 
 # ── STEP 3: 组装 NDK 工程 → 编译 libnc.so ───────────────────────────
@@ -1552,95 +1914,7 @@ fi
 #   · 没勾 dex2c → 没人提供 → 由 nc_link_jni.c 提供（宏 NC_LINK_JNI_OWN_ONLOAD）。
 # 两种情况都在编译期定死，无运行期分支。
 if [[ $WANT_SIGCHECK -eq 1 ]]; then
-  _jni_c="$SIG_DST/nc_link_jni.c"
-  if [[ $WANT_TRANSPILE -eq 1 ]]; then
-    # 勾了 dex2c：Dex2C.cpp 会提供唯一 JNI_OnLoad → 关掉本文件自带的那份，
-    # 否则同 so 里两个 JNI_OnLoad = 重复符号 = 链接失败。
-    # 用源码默认开启 + 这里显式关闭（比"默认关、靠 -D 打开"少一条 mk 注入通道）。
-    #
-    # ⚠️⚠️ 2026-11-05 修（CI run 42030806689）：
-    #   幂等判据原为 `grep -q 'NC_LINK_JNI_NO_ONLOAD'`，而源码自身第 46 行就有
-    #   `#if !defined(NC_LINK_JNI_NO_ONLOAD)` —— 恒真 → 永远跳过注入 →
-    #   两个 JNI_OnLoad 同时存在 → `ld.lld: error: duplicate symbol: JNI_OnLoad`。
-    #   判据必须匹配【我们注入的那行】的完整形态（#define + 值），不能只匹配宏名。
-    if ! grep -qE '^#define[[:space:]]+NC_LINK_JNI_NO_ONLOAD[[:space:]]+1' "$_jni_c"; then
-      python3 - "$_jni_c" <<'PYEOF2'
-import sys
-p = sys.argv[1]
-s = open(p, encoding='utf-8').read()
-anchor = '#include "nc_link_jni.h"\n'
-if anchor not in s:
-    sys.exit('❌ nc_link_jni.c 里找不到 include 锚点')
-s = s.replace(anchor,
-              anchor + '\n/* 由 protect.sh 注入（勾了 dex2c）：JNI_OnLoad 由 Dex2C.cpp 提供 */\n'
-              '#define NC_LINK_JNI_NO_ONLOAD 1\n', 1)
-open(p, 'w', encoding='utf-8').write(s)
-print('[jni] nc_link_jni.c 已关闭自带 JNI_OnLoad（改由 Dex2C.cpp 调用注册）')
-PYEOF2
-    fi
-    _dex2c_cpp="$WORK/project/jni/nc/Dex2C.cpp"
-    if [[ -f "$_dex2c_cpp" ]] \
-       && ! grep -q 'nc_link_register_natives' "$_dex2c_cpp"; then
-      # 用 python 而不是 sed：要精确锚定"JNI_OnLoad 函数体内"那一处，
-      # 而文件里别处也可能有 return JNI_VERSION_1_6（sed 会全改）。
-      #
-      # ⚠️⚠️ 2026-11-05 修（CI run 42031354532）：
-      #   第一版插入的是
-      #     extern int nc_link_register_natives(JNIEnv *env);
-      #   而 Dex2C.cpp 是【C++ 文件】—— 函数声明会按 C++ 规则做名称修饰
-      #   （mangled），而 nc_link_jni.c 导出的 `nc_link_register_natives` 是
-      #   C 符号（未修饰）→ 链接期报
-      #     ld.lld: error: undefined symbol: nc_link_register_natives(_JNIEnv*)
-      #   （错误信息里带参数类型 = 典型的 mangled name 找不到对应）。
-      #   修法：include 头文件（头里有 extern "C" 守卫），不要本地重声明。
-      python3 - "$_dex2c_cpp" <<'PYEOF'
-import re, sys
-p = sys.argv[1]
-s = open(p, encoding='utf-8').read()
-i = s.find('JNI_OnLoad')
-if i < 0:
-    sys.exit('❌ Dex2C.cpp 里找不到 JNI_OnLoad')
-tail = s[i:]
-m = re.search(r'\n(\s*)return\s+JNI_VERSION_1_6\s*;', tail)
-if not m:
-    sys.exit('❌ Dex2C.cpp 的 JNI_OnLoad 里找不到 return JNI_VERSION_1_6;')
-ind = m.group(1)
-# ① 文件级 include（供 extern "C" 生效），插在第一个 #include 之后
-inc_anchor = re.search(r'^#include[^\n]*\n', s, re.M)
-if inc_anchor is None:
-    sys.exit('❌ Dex2C.cpp 里找不到 #include 锚点')
-if 'nc_link_jni.h' not in s:
-    s = (s[:inc_anchor.end()]
-         + '/* 2026-11-05: NcLink 动态注册（避免短名进 .dynsym）。\n'
-           ' * 必须 include 头文件而不是本地声明 —— 本文件是 C++，本地声明的\n'
-           ' * 函数会按 C++ 规则 mangled，而 nc_link_jni.c 导出的是 C 符号。 */\n'
-           '#include "nc_link_jni.h"\n'
-         + s[inc_anchor.end():])
-    # include 插入改变了偏移，重新定位 JNI_OnLoad
-    i = s.find('JNI_OnLoad')
-    tail = s[i:]
-    m = re.search(r'\n(\s*)return\s+JNI_VERSION_1_6\s*;', tail)
-    ind = m.group(1)
-ins = ('\n' + ind + '/* 返回值忽略：注册失败不应影响 dex2c 自己的注册结果，\n'
-       + ind + ' * NcLink 侧拿不到实现会由 Guard 的 ULE 分支 fail-closed。 */\n'
-       + ind + '(void)nc_link_register_natives(env);\n')
-pos = i + m.start()
-s = s[:pos] + ins + s[pos:]
-open(p, 'w', encoding='utf-8').write(s)
-print('[jni] Dex2C.cpp 已插入 NcLink 注册调用（include 头文件，非本地声明）')
-PYEOF
-      if ! grep -q 'nc_link_register_natives' "$_dex2c_cpp"; then
-        echo "❌ Dex2C.cpp 注入 NcLink 注册失败——产物会用短名导出，与用户要求不符" >&2
-        exit 1
-      fi
-    else
-      echo "[jni] Dex2C.cpp 已含 NcLink 注册调用，跳过（幂等）"
-    fi
-  else
-    # 没勾 dex2c：由 nc_link_jni.c 自己提供 JNI_OnLoad（宏在源码里以
-    # 默认开启的方式给出，见下）。这里只做提示。
-    echo "[jni] 未勾 dex2c → nc_link_jni.c 提供 JNI_OnLoad"
-  fi
+  _stage_sigcheck_srccopy
 fi
 
 # ── 纯 C 解密桩的 JNI 绑定方式（2026-11-09 最终形态）────────────────
@@ -2434,66 +2708,7 @@ fi
 #   nc_strdec_has_key      只是读一个 flag
 #   nc_strdec_set_key      只在 <clinit> 调一次
 if [[ $WANT_NATIVE_STUB -eq 1 && "${TMP_NOMARK:-0}" != "1" ]]; then
-  # ── 解密桩免混淆标记（2026-11-26 定案，单一真相源见文件头 NC_OBF_HOT_FUNCS）──
-  #
-  # 为什么要免混淆（真机实测，同输入对照）：
-  #   全开混淆压解密 → pool-10 线程 6.48s CPU
-  #   跳过混淆       → 0.06s CPU
-  #   主页解密 3000+ 条字符串，每条完整走一遍服务层，单函数被 mba +
-  #   vm_flatten 撑大 3~5 倍 → 累积出 8 秒卡顿（网络请求晚发）。
-  #
-  # 安全代价如实：这些函数不含秘密。
-  #   · 秘密是密钥（壳 so 的 ncg_strkey 运行期派生 + .ncxr 常量），不是算法
-  #   · 算法是公开的 splitmix64 / ChaCha20，混淆它不增加攻击成本
-  #   · 密钥查找链（set_key_with_cert/find_shell_symbol/phdr_cb/find_apk_path）
-  #     【不】在白名单里，保留混淆 —— 那是攻击者最想读的部分，且每进程只跑一次
-  #   · sigcheck 等其它模块的 .ncx/VMP 保护不变
-  # 已知边界：objdump 可读解密算法与密钥流结构（README 已记录）。
-  echo "[mark] 解密桩 → .text 明文 + annotate(\"+no_obf\")（2026-11-26 性能定案）"
-
-  # ① 算法层（nc_strdec.c）：解密主流程 + 它调用链上的全部实现。
-  #    ⚠️ 闭包必须显式列全：nc_chacha20_keystream64 → chacha20_core/block_head
-  #       会在 -Oz 下被内联（实测符号表无它们），但一旦编译器改主意留成独立
-  #       函数，就得靠这里覆盖。见 tests/test-cstrdec.sh 的闭包断言。
-  python3 "$GUARD_SRC/so_section_mark.py" "$_cstub_jni_dst/nc_strdec.c" \
-    --pattern '^[ \t]*((?:static[ \t]+)?(?:inline[ \t]+)?(?:uint64_t|int)[ \t]+(nc_strdec_decrypt|nc_strdec_b64_decode|nc_strdec_utf8_to_utf16|nc_block_ks|nc_mix64|nc_chacha20_keystream64)[ \t]*\()' \
-    --section .text \
-    --annotate '+no_obf' \
-    -v 2>&1 | sed 's/^/  [mark] /' || {
-    echo "❌ 解密桩明文+免混淆标记失败" >&2
-    exit 1
-  }
-  _cstub_marked=$(grep -cF 'annotate("+no_obf")' "$_cstub_jni_dst/nc_strdec.c" 2>/dev/null || true)
-  if [[ "${_cstub_marked:-0}" -lt 6 ]]; then
-    echo "❌ 解密桩 no_obf 只命中 ${_cstub_marked:-0} 处（应为 6）" >&2
-    echo "   → nc_strdec.c 函数头形态变了，正则已脱节" >&2
-    exit 1
-  fi
-  echo "[mark] 算法层：$_cstub_marked 处"
-
-  # ② JNI 服务层（nc_strdec_jni.c）：函数集来自 NC_OBF_HOT_FUNCS（单一真相源）。
-  #    ⚠️ 正则纪律：尾部 [ \t]*\( 必须紧跟函数名，否则命中 nc_jni_fail 的
-  #       【调用行】（`return nc_jni_fail(...)`），把 attribute 插进函数体
-  #       语句之间 → 编译错误。
-  python3 "$GUARD_SRC/so_section_mark.py" "$_cstub_jni_dst/nc_strdec_jni.c" \
-    --pattern "^[ \t]*((?:static[ \t]+)?[A-Za-z_][A-Za-z0-9_ \\*]*[ \t]+\\**($NC_OBF_HOT_FUNCS))[ \t]*\\(" \
-    --section ".text" \
-    --annotate "+no_obf" \
-    -v 2>&1 | sed 's/^/  [mark] /' || {
-    echo "❌ JNI 服务层 no_obf 标记失败（不阻断构建，只影响性能）" >&2
-  }
-  # 命中数必须精确等于白名单成员数 —— 少于 = 正则脱节（静默变成 8 秒卡顿）
-  _jni_marked=$(grep -cF 'annotate("+no_obf")' "$_cstub_jni_dst/nc_strdec_jni.c" 2>/dev/null || true)
-  _jni_want=$(printf '%s' "$NC_OBF_HOT_FUNCS" | tr '|' '\n' | grep -c .)
-  if [[ "${_jni_marked:-0}" -ne "$_jni_want" ]]; then
-    echo "❌ JNI 服务层 no_obf 命中 ${_jni_marked:-0} 处，白名单有 $_jni_want 个成员" >&2
-    echo "   → 函数头形态变了或白名单里有不存在的函数名，正则已脱节" >&2
-    echo "   → 不修就会静默退化为主页 8 秒卡顿（2026-11-26 事故形态）" >&2
-    exit 1
-  fi
-  echo "[mark] JNI 服务层：$_jni_marked 处（= 白名单 $_jni_want 个成员）"
-  # ⚠️ 密钥常量 nc_strdec_key_cipher 仍在 .ncxr（源码硬编码 section 属性），
-  #    密钥保护不变。
+  _stage_mark_cstub
 fi
 
 log_step 4 6 "NDK 编译"
@@ -2530,68 +2745,7 @@ repack_unpack "$WORK/decompiled" "$STEP5_APK"
 #     （否则先删后注，顺序反了）。
 #   · 不勾 packer：没有壳 dex 承载桩，摘除 = 运行期 ClassNotFound。
 if [[ $LINK_STUB -eq 1 && $WANT_PACKER -eq 1 ]]; then
-  python3 "$ROOT/scripts/string-enc/encrypt-strings.py" remove-stub "$WORK/decompiled"
-  # ⚠️ 必须同步剔除 compiled_methods.txt 里的【桩类】条目（2026-10-26 CI 实测）：
-  #    dex2c 已把桩的 d/dn/mix64/keyByte 转译进 libnc.so 并登记在
-  #    compiled_methods.txt；桩文件被摘除后 mark-native.py 找不到这些方法
-  #    会按设计 exit 3（"有方法没在 smali 里找到"）→ 整条流水线红。
-  #    但桩的 native 化本来就【不需要】：它在壳 dex 里、由 libnc.so 提供实现，
-  #    业务 dex 里没有它的调用点定义。
-  #
-  # 精确性要求：只剔除【类描述符 == stub.dex 里的那个类】的行，
-  # 绝不用"找不到就删"的启发式 —— 那会把真实的漏保护静默吞掉。
-  if [[ $WANT_TRANSPILE -eq 1 && -f "$WORK/project/jni/nc/compiled_methods.txt" && -f "$WORK/stub.dex" ]]; then
-    python3 - "$WORK/project/jni/nc/compiled_methods.txt" "$WORK/stub.dex" <<'PY'
-import struct, sys
-cm_path, stub_dex = sys.argv[1], sys.argv[2]
-
-def class_descs(path):
-    """读 dex 的 class_defs，返回类描述符集合。
-
-    ⚠️ string_data_item 的结构是【ULEB128 长度前缀 + MUTF-8 字节 + 0x00】，
-    不是裸字符串。直接从 string_data_off 读会把长度前缀（如 '\\r' = 13）
-    当成内容，导致 'Lp8/vg/nb/zi;' 变成 '\\rLp8/vg/nb/zi;' 而匹配不上。
-    """
-    d = open(path, 'rb').read()
-    if d[:4] != b'dex\n':
-        raise SystemExit(f'❌ 不是合法 dex: {path}')
-    n = struct.unpack_from('<I', d, 96)[0]
-    cdo = struct.unpack_from('<I', d, 100)[0]
-    toff = struct.unpack_from('<I', d, 68)[0]
-    soff = struct.unpack_from('<I', d, 60)[0]
-    out = set()
-    for i in range(n):
-        t = struct.unpack_from('<I', d, cdo + i * 32)[0]
-        sidx = struct.unpack_from('<I', d, toff + t * 4)[0]
-        p = struct.unpack_from('<I', d, soff + sidx * 4)[0]
-        # 跳过 ULEB128 长度前缀
-        while d[p] & 0x80:
-            p += 1
-        p += 1
-        end = p
-        while d[end] != 0:
-            end += 1
-        out.add(d[p:end].decode('utf-8', 'replace'))
-    return out
-
-stub_classes = class_descs(stub_dex)
-kept, dropped = [], []
-for line in open(cm_path, encoding='utf-8'):
-    s = line.rstrip('\n')
-    if not s.strip():
-        continue
-    if any(s.startswith(c) for c in stub_classes):
-        dropped.append(s)
-    else:
-        kept.append(s)
-with open(cm_path, 'w', encoding='utf-8') as fp:
-    for l in kept:
-        fp.write(l + '\n')
-print(f'  🧹 compiled_methods 剔除桩条目 {len(dropped)} 条（桩已进壳 dex，无需 native 化）')
-for x in dropped:
-    print(f'       {x}')
-PY
-  fi
+  _stage_packer_unstub
 fi
 
 # ── so 静态加固(2026-12):把 .ncx 段锁成密文（构建期"锁箱"）────────
@@ -2642,65 +2796,7 @@ fi
 #    $WORK 是临时目录，CI 的 upload-artifact / Step Summary 都读不到。
 #    用 ${FUNC_REPORT_OUT:-./protect-report.md} 让调用方可覆盖（测试用）。
 if [[ $WANT_VMP -eq 1 && -d "$WORK/project/libs" ]]; then
-  _fr_so="$WORK/project/libs/arm64-v8a/libnc.so"
-  [[ -f "$_fr_so" ]] || _fr_so=$(ls "$WORK"/project/libs/*/libnc.so 2>/dev/null | head -1)
-  _fr_src="$WORK/project/jni"
-  [[ -d "$WORK/project/jni/nc" ]] && _fr_src="$WORK/project/jni/nc"
-  if [[ -f "$_fr_so" ]]; then
-    FUNC_REPORT="${FUNC_REPORT_OUT:-./protect-report.md}"
-    _fr_json="${FUNC_REPORT%.md}.json"
-    # ⚠️ 本仓库可能是【公开】的 —— 报告内容是「防护清单 + 弱点清单」，
-    #    函数名/寄存器数值等于给攻击者发"该攻哪里"的路线图。
-    #    所以默认脱敏（func-report.py 的 --no-redact 才出细节，仅供本地排查）。
-    #    salt 用 commit SHA：同一次构建内哈希稳定（可跨函数/跨 ABI 对比），
-    #    但不同 commit 之间不可关联 —— 不给攻击者做版本差分的机会。
-    _fr_salt="${GITHUB_SHA:-$(git rev-parse --short HEAD 2>/dev/null || echo local)}"
-    python3 "$ROOT/scripts/pipelines/func-report.py" \
-      --build-log "$WORK/ndk-build.log" \
-      --so "$_fr_so" \
-      --src-dir "$_fr_src" \
-      --out "$FUNC_REPORT" \
-      --json-out "$_fr_json" \
-      --redact-salt "$_fr_salt" \
-      --cfg-hint "vm=$WANT_VMP_VM mba=$OBF_MBA flatten=$OBF_FLATTEN vm_flatten=$OBF_VM_FLATTEN" \
-      2>&1 | sed 's/^/  [report] /' || true
-    if [[ -f "$FUNC_REPORT" ]]; then
-      # 把「几个函数成功 VMP / 几个被跳过」提炼成一行进构建日志 ——
-      # 读日志的人不必翻 200 行 Markdown 才知道 VMP 有没有生效。
-      _fr_sum=$(python3 - "$_fr_json" <<'PYEOF' 2>/dev/null || true
-import json, sys
-try:
-    d = json.load(open(sys.argv[1], encoding='utf-8'))
-except Exception:
-    raise SystemExit
-# ⚠️ 字段在 d['summary'] 里，不是顶层 —— 我上一版把 json.load 的 ['summary']
-#    去掉时忘了同步改取值，导致日志永远打 0（run 44163612408 实测：
-#    JSON 里 vmp_targets=7 而日志显示 0）。这类"取错层级"是最难发现的
-#    静默错误：不报异常、格式正确、数字全错。
-_s = d.get('summary') or {}
-line = ('标记 %d / VMP目标 %d / 成功 %d / 跳过 %d / .nct=%s'
-        % (_s.get('marked', 0), _s.get('vmp_targets', 0), _s.get('vmp_ok', 0),
-           _s.get('vmp_skipped', 0), '有' if _s.get('has_nct') else '无'))
-# 体积摘要：用户口径"600 多 KB 有多少被压缩、多少没被压缩"
-_v = d.get('volume') or {}
-if _v:
-    line += (' | so %.1fKB→压缩后 %.1fKB(%d%%) / 密文不可压 %.1fKB'
-             % (_v.get('so_kb', 0), _v.get('comp_kb', 0),
-                _v.get('ratio_pct', 0), _v.get('cipher_kb', 0)))
-print(line)
-PYEOF
-)
-      log_info "函数级报告: ${_fr_sum:-已生成 $FUNC_REPORT}"
-      _fr_bad=$(python3 -c "
-import json
-d=json.load(open('$_fr_json',encoding='utf-8'))['summary']
-print(d.get('vmp_targets',0)-d.get('vmp_ok',0))
-" 2>/dev/null || echo 0)
-      if [[ "${_fr_bad:-0}" -gt 0 ]]; then
-        log_warn "VMP: ${_fr_bad} 个标注函数未生效 —— 详见 $FUNC_REPORT"
-      fi
-    fi
-  fi
+  _stage_vmp_report
 fi
 
 # ⚠️ TMP_NONOX 也跳过锁箱：没有 nox 就没有解锁器，锁了必然运行期 SIGILL。
@@ -3929,55 +4025,7 @@ fi
 if [[ "$NC_HIDE_LOAD" == "1" && -f "$WORK/unsigned.apk" ]] \
    && [[ $WANT_SIGCHECK -eq 1 || $WANT_TRANSPILE -eq 1 || $WANT_ENVCHECK -eq 1 \
          || $WANT_NATIVE_STUB -eq 1 ]]; then
-  echo ""
-  echo "🔍 NC_HIDE_LOAD 产物断言"
-  _assert_out="$(ROOT="$ROOT" python3 - "$WORK/unsigned.apk" <<'PYASSERT'
-import sys, zipfile
-import importlib.util, os
-_spec = importlib.util.spec_from_file_location(
-    'inj', os.path.join(os.environ['ROOT'], 'scripts/repack/inject-needed.py'))
-_m = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(_m)
-
-apk = sys.argv[1]
-z = zipfile.ZipFile(apk)
-names = [n for n in z.namelist() if n.startswith('lib/') and n.endswith('.so')]
-hit = []
-nc_present = set()
-for n in names:
-    abi = n.split('/')[1]
-    if n.endswith('/libnc.so'):
-        nc_present.add(abi)
-for n in names:
-    abi = n.split('/')[1]
-    if n.endswith('/libnc.so'):
-        continue
-    try:
-        e = _m.Elf(z.read(n))
-    except Exception:
-        continue
-    if 'libnc.so' in e.needed():
-        hit.append((abi, n))
-print(f"  含 DT_NEEDED libnc.so 的业务 so: {len(hit)} 个")
-for abi, n in hit:
-    print(f"    {n}")
-abis_hit = {a for a, _ in hit}
-missing_nc = sorted(abis_hit - nc_present)
-if not hit:
-    print("  ❌ 没有任何业务 so 挂上 DT_NEEDED")
-    sys.exit(2)
-if missing_nc:
-    print(f"  ❌ 这些 ABI 挂了依赖但包里没有 libnc.so: {missing_nc}")
-    sys.exit(3)
-print(f"  ✅ 覆盖 ABI: {sorted(abis_hit)}")
-PYASSERT
-)" || _assert_rc=$?
-  echo "$_assert_out"
-  if [[ "${_assert_rc:-0}" != "0" ]]; then
-    log_err "NC_HIDE_LOAD 产物断言失败（rc=${_assert_rc:-0}）—— 产物不可用"
-    log_err "  继续下去会产出「看起来加固了但 nc 永远不会被加载」的包"
-    exit 1
-  fi
+  _stage_assert_hide_load
 fi
 
 # ── 输出 ────────────────────────────────────────────────────────────
