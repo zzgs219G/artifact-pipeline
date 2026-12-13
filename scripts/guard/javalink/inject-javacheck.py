@@ -39,7 +39,7 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.dirname(_HERE)))   # javalink �
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-from scripts.lib import loader as _LL, apk as _apk_common   # noqa: E402
+from scripts.lib import loader as _LL, apk as _apk_common, manifest as _manifest   # noqa: E402
 
 
 def _load_dex_capacity():
@@ -117,36 +117,25 @@ def _complete_class(name, package):
 
 
 def parse_manifest(decompiled_dir):
-    """返回 dict(package, app_class, launchers);类名均为 smali 描述符 L...;。"""
+    """返回 dict(package, app_class, launchers)；类名均为 smali 描述符 L...;。
+
+    ⚠️ 2026-12-13：实现走 scripts/lib/manifest.py（公共模块）。
+       此前本函数与 uncheck/inject.py 的 parse_manifest_text **逐字重复**
+       （行级扫描测到 4 个重复块），且都在各自文件里写 LAUNCHER 判定逻辑。
+
+    ⚠️ 语义契约（调用方依赖）：
+       · manifest 不存在或解析失败 → **抛 RuntimeError**（不返回 None）
+         这是 2026-11-27 有意改的：静默降级会让 Application 注入点
+         永远找不到而日志零信息。
+       · class 名统一为 smali 描述符（`Lcom/a/B;`）
+    """
     text = _read_manifest_text(decompiled_dir)
     if text is None:
         raise RuntimeError('AndroidManifest.xml 不存在或解析失败(解包目录不完整?)')
-    m = re.search(r'\bpackage="([^"]+)"', text)
-    package = m.group(1) if m else ''
-
-    def to_desc(java_name):
-        return 'L' + java_name.replace('.', '/') + ';'
-
-    app_class = None
-    am = re.search(r'<application\b[^>]*>', text, re.S)
-    if am:
-        nm = re.search(r'android:name="([^"]+)"', am.group(0))
-        if nm and nm.group(1):
-            app_class = to_desc(_complete_class(nm.group(1), package))
-
-    launchers = []
-    for act in re.finditer(r'<activity\b[^>]*>(.*?)</activity>|<activity\b[^>]*/>', text, re.S):
-        tag = act.group(0)
-        nm = re.search(r'android:name="([^"]+)"', tag)
-        if not nm:
-            continue
-        if re.search(r'android:enabled="false"', tag):
-            continue
-        body = act.group(1) or ''
-        if ('android.intent.action.MAIN' in body
-                and 'android.intent.category.LAUNCHER' in body):
-            launchers.append(to_desc(_complete_class(nm.group(1), package)))
-    return {'package': package, 'app_class': app_class, 'launchers': launchers}
+    info = _manifest.parse_text(text)
+    return {'package': info.package,
+            'app_class': info.app_class,
+            'launchers': info.launchers}
 
 
 # ───────────────────────── smali 扫描/类名策略 ─────────────────────────

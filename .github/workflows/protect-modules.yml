@@ -319,6 +319,13 @@ jobs:
         if: steps.scope.outputs.code == 'true'
         run: python3 scripts/repack/tests/test_patch_axml_attr.py
 
+      # manifest 解析（2026-12-13）：inject-javacheck 与 uncheck/inject 各写一份
+      # （4 个重复块）。★ 核心验证是「纯 stdlib 兜底解码」与「androguard 路径」
+      # 在真实二进制 AXML 上必须给出**完全相同**的结果 —— 这是「可复用」的硬指标。
+      - name: manifest 解析（零依赖兜底 vs androguard 对拍）
+        if: steps.scope.outputs.code == 'true'
+        run: python3 scripts/lib/tests/test_manifest.py
+
       # ensure_nox 的换版幂等（2026-12-12 事故）：旧实现只判
       # 「nc_guard_layout.h 在不在」，换 zip 后旧解压产物还在就**静默用旧包**
       # —— 换 v0.9.90 后真机日志始终缺 U20，查两轮才发现包没换。

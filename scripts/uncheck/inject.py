@@ -38,7 +38,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.dirname(os.path.dirname(_HERE))       # uncheck → scripts → 仓库根
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
-from scripts.lib import loader   # noqa: E402
+from scripts.lib import loader, manifest as _manifest   # noqa: E402
 
 MARKER = '# nc-uncheck-applied v1'
 CALL_MARKER = '# nc-uncheck-call'
@@ -316,8 +316,17 @@ def _read_manifest_text(decompiled_dir):
 def parse_manifest_text(text):
     """从文本 Manifest 取 package / application name / launcher。
 
-    与 inject-javacheck.py 的 parse_manifest 同一语义，但独立实现：
-    本模块不 import 其他模块的内部函数（AGENTS.md §4 模块化契约）。
+    ⚠️ 2026-12-13：实现走 scripts/lib/manifest.py（公共模块）。
+       此前本函数与 inject-javacheck.py 的 parse_manifest **逐字重复**
+       （行级扫描测到 4 个重复块）。当时的注释写「本模块不 import 其他模块的
+       内部函数（AGENTS.md §4 模块化契约）」—— 那是因为**没有公共模块可用**，
+       现在有了（manifest.py 是 lib 下的公共模块，不是某文件的内部函数）。
+
+    ⚠️ 本函数比 inject-javacheck 的版本**更严格**（契约差异，必须保留）：
+       · text 为 None → 抛 RuntimeError（提示要文本 manifest，不要 -r）
+       · 找不到 package → 抛 RuntimeError
+       这两个都是本注入器的必要前置 —— 没有 package 就没法补全相对类名，
+       继续往下走会生成一堆错误的类描述符。
     """
     if text is None:
         raise RuntimeError(
@@ -325,43 +334,13 @@ def parse_manifest_text(text):
             '  本注入器需要文本 Manifest：解包时不要带 -r，'
             '或先 `apktool d -f -o <dir> <apk>`（默认会解成文本）。')
 
-    m = re.search(r'\bpackage="([^"]+)"', text)
-    package = m.group(1) if m else ''
-    if not package:
+    info = _manifest.parse_text(text)
+    if not info.package:
         raise RuntimeError('Manifest 里找不到 package 属性')
 
-    def to_desc(java_name):
-        if not java_name:
-            return None
-        if java_name.startswith('L') and java_name.endswith(';'):
-            return java_name
-        if java_name.startswith('.'):
-            java_name = package + java_name
-        elif '.' not in java_name:
-            java_name = package + '.' + java_name
-        return 'L' + java_name.replace('.', '/') + ';'
-
-    app_desc = None
-    am = re.search(r'<application\b[^>]*>', text, re.S)
-    if am:
-        nm = re.search(r'android:name="([^"]+)"', am.group(0))
-        if nm:
-            app_desc = to_desc(nm.group(1))
-
-    launchers = []
-    for act in re.finditer(r'<activity\b[^>]*?(?:/>|>(.*?)</activity>)', text, re.S):
-        tag = act.group(0)
-        nm = re.search(r'android:name="([^"]+)"', tag)
-        if not nm:
-            continue
-        if re.search(r'android:enabled="false"', tag):
-            continue
-        body = act.group(1) or ''
-        if ('android.intent.action.MAIN' in body
-                and 'android.intent.category.LAUNCHER' in body):
-            launchers.append(to_desc(nm.group(1)))
-
-    return {'package': package, 'app_class': app_desc, 'launchers': launchers}
+    return {'package': info.package,
+            'app_class': info.app_class,
+            'launchers': info.launchers}
 
 
 # ───────────────────────── smali 定位与插桩 ─────────────────────────
@@ -375,7 +354,7 @@ def parse_manifest_text(text):
 #     两处调用都是 `for d in iter_smali_dirs(...)`，两者都支持，故安全。
 #   · find_smali_file 旧实现用 `desc[1:-1]` 剥分号，对无分号输入会多去
 #     一个字符；apk-common 的版本先补分号再剥，更稳。
-_apk_common = _LL.import_by_path(
+_apk_common = loader.import_by_path(
     'apk_common', os.path.join(_ROOT, 'scripts/lib/apk-common.py'))
 SMALI_DIR_RE = _apk_common.SMALI_DIR_RE
 
@@ -803,10 +782,10 @@ def _super_desc_of(path):
 
 
 def do_inject(decompiled_dir, apk_path, dry_run=False):
-    dex_capacity = _LL.import_by_relpath('dex_capacity',
+    dex_capacity = loader.import_by_relpath('dex_capacity',
                                          ('scripts', 'repack', 'dex-capacity.py'),
                                          repo_root=_ROOT)
-    axml_edit = _LL.import_by_relpath('axml_edit',
+    axml_edit = loader.import_by_relpath('axml_edit',
                                       ('scripts', 'uncheck', 'axml_edit.py'),
                                       repo_root=_ROOT)
 
