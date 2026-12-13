@@ -64,6 +64,11 @@ L4（Provider）查 `isNativeReady()` 判定是否 L2；L3 用「L4时未加载+
 | `scripts/guard/hash/extract-cert-fp.py` | 证书指纹提取(纯 stdlib 解析 APK Signing Block,v3 优先退 v2)。**2026-12-13 起核心解析委托 `scripts/lib/apk-signing.py`**，但保留自己的 `find_eocd` 作为独立复核路径（报错五十八就是差 1 字节） | `scripts/guard/tests/test-extract-cert-fp.py`（**23 断言**，含报错五十八回归 E5/E8）✅CI。⚠️ **此前本条记「无独立测试」是过时的** —— 测试 2026-11 就补了，文档没同步（2026-12-13 更正） |
 | `scripts/lib/lib-smali.py` | **smali 文本操作的底部原语**（2026-12-10）。`REGS_RE` / `METHOD_HDR_RE` / `parse_method_header` / `find_regs_line` / `method_body_range` / `iter_methods` / `class_desc_to_rel` / `normalize_class_desc`。 | `scripts/lib/tests/test_lib_smali.py`（**32 断言**，纯 stdlib；覆盖整行锚定（`.locals 3` vs `.locals 30`）、方法名边界（`<init>`/`<clinit>`/R8 混淆名/含 `$`）、`find_regs_line` 白名单扫描、方法体切分无重叠）。可选 `REAL_SMALI=<path>` 做真实文件冒烟 ✅CI。**全量验证：6934 个真实 smali / 32539 个方法，方法头解析 0 失败、范围 0 异常**。⚠️ **两条纪律**：① 改 smali 正则/解析**必须改这里**，不要在调用方再写一份（`.registers/.locals` 正则曾有 3 份、`.method` 头解析曾有 5 份且语义各不相同）；② **只放"文本结构"，不放"业务策略"** —— 「找 smali 文件」有 5 份，差异是必要策略（容错无分号 / 全树生成器 / …），刻意不统一，强行合并会让某模块失去它需要的容错 |
 | `scripts/lib/lib-loader.py` | **按文件路径导入模块的唯一实现**（2026-12-10）。本仓库脚本名带连字符（`inject-loadlib.py`），Python `import` 语法不认，只能按路径加载。三个 API：`import_by_path` / `import_by_relpath` / `repo_root_from`。**统一 fail-fast**：文件不存在一律 `FileNotFoundError`，绝不返回 `None`。 | 无独立测试（被 5 个调用方的测试间接覆盖：stringenc 冒烟、anti-diff 冒烟、inject-loadlib 73、inject-reflect-load 26、uncheck resolve 17）。⚠️ **两条纪律**：① 加载器无法自举，每个调用方必须写 3~6 行 bootstrap（见模块 docstring 文末，这是**唯一允许的重复**，不是技术债）；② **不要再写第 6 份 `_load_module`** —— 2026-12-10 之前有 5 份各写各的（路径算法 4 种、失败行为 3 种），"消失的依赖"这类 bug 只在装机器上暴露 |
+| `scripts/lib/apk-common.py` | **APK 解包目录操作的单一真相**（2026-12-13）。`SMALI_DIR_RE` / `iter_smali_dirs` / `smali_dir_to_dex_name` / `find_smali_file` / `read_manifest_text` / `ensure_dcc_dir` / `install_smali_class` / `build_inject_parser` | `scripts/lib/tests/test_apk_common.py`（**35 断言**）✅CI。⚠️ **合并记录**：`SMALI_DIR_RE` 曾有 6 份副本（注释里写着「改动须 grep 三处」）、`find_smali_file` 4 份、`_ensure_dcc_dir` 3 份。判据见 §2.9 |
+| `scripts/lib/axml-read.py` | **二进制 AXML 读取 + boolean 属性原位改写**（2026-12-13）。`iter_chunks` / `read_string_pool` / `iter_start_elements` / `set_boolean_attr` | `scripts/lib/tests/test_axml_read.py`（24 断言）+ `scripts/repack/tests/test_patch_axml_attr.py`（18 断言，用真实 manifest）✅CI。⚠️ **只放读取与"原位等尺寸改写"**：重建 AXML（改结构/加属性）留在 `uncheck/axml_edit.py` —— 读写风险等级不同，不合并 |
+| `scripts/lib/zip-format.py` | **ZIP 格式常量与序列化**（2026-12-13）。`LFH_SIG`/`CD_SIG`/`EOCD_SIG` / `build_lfh` / `build_cd` / `find_eocd` / `read_eocd_summary` / `iter_central_directory` | `scripts/lib/tests/test_zip_format.py`（**34 断言**，与 Python 标准库 zipfile 逐字段对拍）✅CI。★ `find_eocd` 处理「comment 里含假 EOCD 签名」—— 朴素 `rfind` 会中招，两个 reuse 脚本历史实现都踩过 |
+| `scripts/lib/manifest.py` | **AndroidManifest 解析**（2026-12-13）。`parse` / `parse_text` / `read_manifest_bytes`。**零第三方依赖**：AXML 解码由调用方注入 `axml_to_text` 回调，不传则走纯 stdlib 兜底 | `scripts/lib/tests/test_manifest.py`（**30 断言**）✅CI。★ 核心断言：**纯 stdlib 兜底 与 androguard 在真实 manifest 上必须给出完全相同结果** —— 这是「可复用」的硬指标 |
+| `scripts/lib/apk-signing.py` | **APK 签名块解析**（2026-12-13）。`find_signing_block` / `iter_id_value_pairs` / `read_len_prefixed` / `parse_signer_certs` / `extract_apk_cert`（含可选 v1 兜底） | `scripts/lib/tests/test_apk_signing.py`（**23 断言**）✅CI。★ 核心断言：**与两份历史实现在真实 APK 上 DER 逐字节一致** —— 指纹变一字节，已发布 so 里的标准答案就全量失效 |
 | `scripts/inject/inject-direct-load.py` | **第③层 so 加载兜底**：方法内字符串加密加载 nc。dex 字符串池里搜不到 `"nc"` / `"loadLibrary"` / `"java.lang.System"`，只剩 `System.load` 的符号引用（要反汇编才看得到）。注入 `Application.onCreate` + `Activity.onCreate` 的**每一个** `return-void` 前。 | `scripts/inject/tests/test_inject_direct_load.py`（**45 断言**，纯 stdlib） ✅CI。⚠️ **四条纪律**：① **必须【直接调用】`System.load(绝对路径)`**：反射调时栈顶是 `java.lang.reflect.Method`（`core-oj.jar` 的类）→ ART 选 **APEX ns** → `JNI_ERR from JNI_OnLoad` → `Guard` 的 catch → `kill()` → 崩；直接调用时栈顶是本类 → App 的 `clns-*` ns → `RegisterNatives` 成功。**2026-12-12 真机逐层验证**（关掉 L1/L2/L4 + 手工摘掉 `NcLink.ensureLoaded()` 与 `NativeGuard.c()` 调用点）：`[layer] L3 ✅ 本层正在加载 nc` + `caller=base.apk` + 进程存活 ✅。⚠️ **摘 `ensureLoaded` 必须连 `NativeGuard.c()` 调用点一起摘** —— 只清空方法体会命中 `Guard.c()` 的 `catch(UnsatisfiedLinkError){kill()}` 直接闪退（详见 `流程文档.md` §3.12.12「第五个加载点」）；② **密文不能手算**（手算错过三次；现由 `build-guard.sh` 编译期自检兜住，7 个常量全验）；③ **每个 `return-void` 前都要插**（Compose 的 `onCreate` 有多条返回路径）；④ **日志 tag 不能是明文 `"nc"`**（会进 dex 字符串池）。 |
 | `scripts/inject/inject-provider-load.py` | **第④层 so 加载兜底**：AXML 注册 `ContentProvider`（`com.android.support.loader.ProviderInit`）。前三层全在 dex 里（删几条 invoke 就没了），本层在 `AndroidManifest.xml` 里 —— 删它必须动 manifest，且删不干净会留下可检测的不一致。**执行时机**：早于 `Application.onCreate`（`installContentProviders` 在 `callApplicationOnCreate` 之前），但**晚于** `Application.<clinit>` —— 旧描述写「最早」是错的（2026-12-12 按 AOSP 源码更正）。 | `scripts/inject/tests/test_inject_provider_load.py`（**15 断言**） ✅CI。⚠️ **两条硬纪律**：① **`<provider>` 属性必须按 resourceId 升序**（`name` 0x01010003 → `exported` 0x01010010 → `authorities` 0x01010018）—— AOSP 的 PackageParser 遇降序就 `break`，**系统静默不注册**（而 androguard 解析正常，看不出问题；用 `cmd package dump` 的 Registered ContentProviders 才能发现）；② **onCreate 复用 `LoaderInit.load(ctx, "L4")`**，不重复实现加载逻辑。⚠️ 四层各有关闭开关（`NC_LOADLIB`/`NC_HIDE_LOAD`/`NC_DIRECT_LOAD`/`NC_PROVIDER_LOAD`），逐层已验证都能独立兜底。**但还有第五个加载点 `NcLink.ensureLoaded()` 不受任何开关控制**（签名校验模块自带，见 §3.12.12）。 |
 | `scripts/repack/inject-needed.py` | **第②层 so 加载兜底**：给已编好的 so 追加 `DT_NEEDED libnc.so`。dex 里不出现加载动作，改由 linker 在读业务 so 的依赖表时自动带起 nc。 | `scripts/repack/tests/test_inject_needed.py`（**26 断言**，纯 stdlib） ✅CI。⚠️ **不要用 `patchelf`**：它重排全部段，实测 `libandroidx.graphics.path.so` 9,952→68,009 B（**+583%**）；本脚本只往文件尾追加（+452~1,416 B）。**六条纪律**：① 不能让 so 依赖自己（按 `DT_SONAME` 拒绝）；② 逐 ABI 配对；③ 改完必须重跑 `zipalign -f -p 4`；④ 幂等靠 `--check` 先判；⑤ 真机验证看 constructor 是否执行，不能只看 `readelf -d`；⑥ 删掉 `libnc.so` 必须能复现 fail-closed。兼容性实测 **758 个真实 so：可处理 746（98.4%）**，段偏移被改 **0/454**，新增 warning **0/454**<br>**2026-12-10 真机四轮定位**：① `p_memsz` 用 `max()` 吃 BSS → 同步增长；② 新数据压 BSS 虚拟地址 → 位移到 BSS 之后；③ 段名抹零时 `.dynamic` 段头不同步 → 按类型反查（否则 linker 报 "PT_DYNAMIC 与 .dynamic 不一致"）；④ **BSS 位移跨页 → `.text` 的 `adrp` 失效**（`adrp` 编码的是页号差，位移 <4096 才安全）→ 新增 S5 卡小位移 + S4 前查 `adrp→BSS` 计数，>0 就拒绝注入。<br>⚠️ **「拒绝注入」不是失败**：24/38 个 so 注入必崩，主动拒绝才对；走 `⏭️` 且不计退出码（否则 `protect.sh` 的 `set -e` 会杀掉流水线）。<br>**覆盖 14/38**：S5 小位移 13 个 + 无 adrp 的 S4 1 个。测试 37 断言（含 ELF32/64、幂等、自依赖、段名抹零、BSS 位移、重定位修正、7 类边界）。 |
@@ -455,16 +460,45 @@ adb shell "cat /storage/emulated/0/Android/data/<包名>/files/ncguard_log.md"
 > **换个调用方，答案是否完全一样？**
 > 一样 → 该统一到 `scripts/lib/`；不一样 → 保留各自实现。
 
-实测判断表：
+### ⚠️ 关键是「核心算法」是否一样，不是「有没有差异」
 
-| 逻辑 | 份数 | 判断 | 依据 |
+这一条是本轮**判断错过一次**之后补上的：
+
+`patch-debuggable` 与 `patch-extractnativelibs` 我最初判「缺省语义相反
+（一个抛错一个放行）→ 不该合并」。**错的。** 我只看了差异，没看
+**共同的 52 行核心**（找字符串池 → 找属性索引 → 遍历元素 → 原位改 4 字节）。
+
+差异其实只有四处，全部可参数化：属性名 / 目标值 / 属性不存在时的行为 /
+字符串池无该名时的行为。合并后两个文件 166+154 行 → 86+76 行。
+
+**教训：判断"该不该合并"时，先数共同部分的行数，再看差异能否参数化。
+"有差异"不等于"不该合并"。**
+
+### 实测判断表（2026-12-13 完成）
+
+| 逻辑 | 份数 | 结论 | 依据 |
 |---|---|---|---|
-| `SMALI_DIR_RE` | 6 | ✅ 统一 | 正则语义与调用方无关 |
-| `find_smali_file` | 4 | ✅ 统一 | 都是「描述符→路径」 |
-| `_ensure_dcc_dir` | 3 | ✅ 统一 | 都是「缺就解压」 |
-| `extract_cert_der` | 3 | ❌ 不统一 | v3→v2→v1 优先级不同 / 一个只要 DER 不要指纹 |
-| `find_smali_files`（全树遍历）| 2 | ❌ 不统一 | 一个是「找某个类」，一个是「列出全部」 |
+| `SMALI_DIR_RE` | 6 | ✅ 已统一 | 正则语义与调用方无关 |
+| `find_smali_file` | 4 | ✅ 已统一 | 都是「描述符→路径」 |
+| `_ensure_dcc_dir` | 3 | ✅ 已统一 | 都是「缺就解压」 |
+| `extract_cert_der` | 3 | ✅ 已统一 | **核心算法**一样（v3 优先退 v2）；v1 兜底做成 `v1_fallback` 开关 |
+| `patch_manifest`（AXML 属性改写） | 2 | ✅ 已统一 | **核心算法**一样；缺省语义做成参数（上一轮我判错的就是这个） |
+| 中央目录解析 | 2 | ✅ 已统一 | ZIP 格式规范固定 |
+| EOCD 定位 | 3 | ✅ 已统一 | 含「comment 里的假签名」处理 |
+| `install_class` | 2 | ✅ 已统一 | 只差类文件路径与 need_methods |
+| 注入器 CLI（argparse） | 2 | ✅ 已统一 | 参数定义一样；**main() 不合并**（后续流程不同） |
+| `find_smali_files`（全树遍历）| 2 | ❌ 不统一 | 一个是「找某个类」，一个是「列出全部」——**算法不同** |
+| `verify()` 的 5 行开头 | 2 | ❌ 不值得 | 读文件 + 调 `read_eocd_summary`，再抽就是「调用的调用」 |
 | `_load_dex_capacity` | 3 | ❌ 不值得 | 只剩 1 行胶水（变量名不同），抽了反而多一跳 |
+| `axml_edit`（AXML **改写**）| — | ❌ 不合并 | 与 `axml-read` 是**不同风险等级**：读取错了是结论错（能测出来），改写错了是**产物坏**（装机才发现） |
+
+### 第二条边界：风险等级不同的代码，即使算法相似也不合并
+
+`axml-read` 与 `axml_edit` 都操作 AXML，但：
+- 读取 → 结论错 → 能测出来
+- 改写 → 产物坏 → 装机才发现，可能静默
+
+合并会让人以为「读懂了就能改」。所以**读取进 lib，改写留在原型模块**。
 
 ### 怎么用（统一入口，2026-12-13 起）
 
@@ -479,8 +513,7 @@ from scripts.lib import dex, smali, apk      # ← 一行搞定
 
 ⚠️ 仍要写那 2 行 `sys.path` —— 按脚本路径执行时 `sys.path[0]` 是脚本
 所在目录，仓库根不在里面。但它比原来的 6 行 bootstrap 更短，且**含义
-统一**（都是"把仓库根加进搜索路径"），不再有"路径算法 4 种、失败行为
-3 种"的分歧。
+统一**（都是"把仓库根加进搜索路径"）。
 
 ### 为什么这件事值得专门立一节
 
@@ -493,6 +526,25 @@ from scripts.lib import dex, smali, apk      # ← 一行搞定
 同理，`AGENTS.md` §1「冻结模块清单」也有代价：它让"不敢改"成为默认心态。
 本节的判据是给那个心态一个**出口** —— 不是"什么都别动"，也不是
 "什么都统一"，而是**按换调用方答案是否一致来判断**。
+
+### 怎么发现重复（工具 + 方法论）
+
+查「同名函数」只能找到 36 处，**漏掉大量名字不同但代码相同**的块。
+有效做法是**行级相似度扫描**：
+
+```bash
+python3 scripts/dev/find-duplicates.py                       # 汇总
+python3 scripts/dev/find-duplicates.py --pair A.py B.py      # 看具体块内容
+```
+
+把每个文件的有效代码行（排除 import / 注释 / `_HERE`/`_ROOT` 样板）切成
+6 行窗口，跨文件比对哈希。
+
+⚠️ **噪声过滤是必需的** —— 第一版没做，把 `import os/struct/sys` 这种固定
+样板也算成重复，占了一半以上假阳性。加过滤后才看清真实情况。
+
+⚠️ **工具只在 CI 里自检，不断言"必须为 0"**：有重复 ≠ 该合并，
+判断仍要人按上面的判据做。
 
 ## 3. 改动后的必做动作(任何改动,不论大小)
 
@@ -559,6 +611,34 @@ git diff                          # 自查: 只含预期改动
 
 - 模块 = 独立脚本 + 明确 CLI 契约 `<输入> <输出> [参数]`,不 import 仓库内
   其他模块的内部函数(公共能力放 `scripts/lib/`)。
+- **要用公共能力时，走统一入口**（2026-12-13 起）:
+
+      import os, sys
+      # 从 scripts/inject/x.py 出发：上 3 级到仓库根
+      #   scripts/inject → scripts → <仓库根>
+      _ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+      if _ROOT not in sys.path:
+          sys.path.insert(0, _ROOT)
+      from scripts.lib import dex, smali, apk, axml_read, zip_format, manifest, apk_signing
+
+  ⚠️ **层级必须按脚本自身位置数**，数错就是
+      `ModuleNotFoundError: No module named 'scripts'`：
+
+          scripts/x.py          → 上 2 级
+          scripts/inject/x.py   → 上 3 级
+          scripts/guard/src/x.py → 上 4 级
+
+      （2026-12-13 我写这节时就数错了，实测才暴露。）
+
+      **为什么不写成"往上找 scripts/lib"的循环**：那需要 7 行样板，且
+      仍要先能 import lib-loader 才能用它 —— 鸡生蛋，没有更简单的解。
+      固定层级 + 一行注释（`# scripts/inject → scripts → 仓库根`）最实用。
+      **改完务必实际跑一次** `python3 <你的脚本> --help` 验证能导入。
+
+  ⚠️ **别再写 `_load_by_path_bootstrap`（原 11 份）** —— 见 §2.9。
+  ⚠️ **也别在调用方自己写一份**「读 dex 头 / 解析 AXML / 解 ZIP」——
+  先查 `scripts/lib/` 有没有；没有就加进 lib 并在 `__init__.py` 的
+  `_ALIASES` 登记一行。判断该不该加：见 §2.9 的判据。
 - so 名统一 `nc`;`ndk_write_mk` 是唯一 mk 模板来源(报错十一)。
 - 每个新模块必须带最小回归测试(若仓库恢复 `tests/` 目录则挂进运行入口)。
 - 文档 `docs/流程文档.md` 与代码同步更新；变更留痕写进 `docs/变更历史/`

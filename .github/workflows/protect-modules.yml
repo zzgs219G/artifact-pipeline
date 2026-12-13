@@ -334,6 +334,15 @@ jobs:
         if: steps.scope.outputs.code == 'true'
         run: python3 scripts/lib/tests/test_apk_signing.py
 
+      # 重复代码扫描（2026-12-13）：这是审查「有没有重复」的第一工具。
+      # 查「同名函数」只能找到 36 处，漏掉大量名字不同但代码相同的块
+      # （SMALI_DIR_RE 6 份、AXML 解析 3 份都是这么发现的）。
+      # ⚠️ 不断言"必须为 0"：有重复 ≠ 该合并（判断见 AGENTS.md §2.9）。
+      #    这里只跑一遍确认工具本身不崩，并打印当前分布。
+      - name: 重复代码扫描（工具自检 + 分布打印）
+        if: steps.scope.outputs.code == 'true'
+        run: python3 scripts/dev/find-duplicates.py
+
       # ensure_nox 的换版幂等（2026-12-12 事故）：旧实现只判
       # 「nc_guard_layout.h 在不在」，换 zip 后旧解压产物还在就**静默用旧包**
       # —— 换 v0.9.90 后真机日志始终缺 U20，查两轮才发现包没换。
