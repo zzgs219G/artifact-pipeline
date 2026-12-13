@@ -3,6 +3,6 @@
   "apk": "样本.apk",
   "provider": "ok",
   "loadlib": "prepended/prepended",
-  "direct": "ok(already)"
+  "direct": "ok(DELIBERATELY-WRONG)"
  }
 ]
