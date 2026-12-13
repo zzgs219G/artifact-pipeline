@@ -97,6 +97,25 @@ def load_module(path, name):
     return m
 
 
+def _cleanup_stale():
+    """删掉上次中断留下的 audit-* 临时目录。
+
+    ⚠️ 为什么需要（2026-12-13）：48 个包 × 1.6GB，靠 finally 兜底。但如果进程
+    被 timeout kill / Ctrl-C / OOM，finally 不执行 → 残留会一直堆到磁盘满
+    （实测跑完一轮后家目录只剩 1.5GB，导致后续解包全失败）。
+    """
+    import glob
+    keep = []
+    for d in glob.glob(os.path.join(tempfile.gettempdir(), 'audit-*')):
+        try:
+            shutil.rmtree(d, ignore_errors=True)
+            keep.append(d)
+        except Exception:
+            pass
+    if keep:
+        log(f'ℹ️  清理上次残留临时目录 {len(keep)} 个')
+
+
 def audit_one(apk, apktool_jar, libs):
     """返回 {'loadlib': status, 'direct': status, 'provider': status, 'err': ...}"""
     out = {}
@@ -195,6 +214,9 @@ def main(argv):
         'provider': load_module(os.path.join(ROOT, 'scripts/inject/inject-provider-load.py'),
                                 'inject_provider_load'),
     }
+
+    # 清理上次残留（进程被 kill 时 finally 不执行 → 每个包 1.6GB 会越积越多）
+    _cleanup_stale()
 
     apks = sorted(f for f in os.listdir(a.apk_dir) if f.lower().endswith('.apk'))
     if a.limit:
