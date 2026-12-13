@@ -36,8 +36,6 @@ import os
 import re
 import sys
 
-SMALI_DIR_RE = re.compile(r'^smali(?:_classes\d+)?$')
-
 # ── smali 文本原语（.registers/.locals 正则等）单一真相 ──────────────
 # 2026-12-10：此前 .registers/.locals 正则全仓库 3 份副本
 # （本文件 + encrypt-strings 2 处）。改为引用 scripts/lib/lib-smali.py。
@@ -57,6 +55,13 @@ def _load_by_path_bootstrap(path):
 _LL = _load_by_path_bootstrap(os.path.join(_ROOT_, 'scripts/lib/lib-loader.py'))
 _LIB_SMALI = _LL.import_by_path('lib_smali',
                                 os.path.join(_ROOT_, 'scripts/lib/lib-smali.py'))
+
+# ── APK 目录操作原语（2026-12-13 抽出，单一真相）─────────────────────
+# 此前 SMALI_DIR_RE 在本文件 + dex-capacity + inject-javacheck + uncheck×2
+# 各写一份（6 份），注释里自己写着「改动须 grep 三处」。现统一到 apk-common。
+_APK = _LL.import_by_path('apk_common',
+                          os.path.join(_ROOT_, 'scripts/lib/apk-common.py'))
+SMALI_DIR_RE = _APK.SMALI_DIR_RE
 
 # androguard 从 Dex2C 目录导入（2026-10-21 起；原 tools/dcc 已退役删除）。
 # dex2c.zip 携带的 androguard 与原 dcc 版语义逐字节相同（仅转义写法差异）。

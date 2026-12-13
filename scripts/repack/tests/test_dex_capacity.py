@@ -222,44 +222,56 @@ def main():
               stats['smali_classes2']['methods'] == 0
               and stats['smali_classes2']['exact'] is True)
 
-    print("[6/6] SMALI_DIR_RE 单一真相 + 各消费方一致性（报错七铁律）")
+    print("[6/6] SMALI_DIR_RE 单一真相 + 各消费方一致（报错七铁律）")
     import re
-    # 真相源：inject-loadlib.py 定义正则字面量；其余模块通过 import 复用，
-    # 不允许各自再写一份字面量（历史报错七：改写时转义漂移成静默收窄）。
-    OWNER = os.path.join(ROOT, 'scripts', 'inject', 'inject-loadlib.py')
+    # ⚠️ 2026-12-13：真相源从 inject-loadlib.py **移到** scripts/lib/apk-common.py。
+    #
+    #   原来的做法是「从 inject-loadlib.py 源码里抠正则字面量，再逐份比对
+    #   其它文件的字面量文本」—— 那是文本检查。一旦把 6 份副本合并成 1 份，
+    #   就抠不到字面量了（本次重构即如此）。
+    #
+    #   现在两层验证：
+    #     ① 真相源字面量在 apk-common.py 里存在且没有双重转义（报错七病灶）
+    #     ② **行为验证**：各消费方拿到的必须是同一个对象 / 同 pattern
+    OWNER = os.path.join(ROOT, 'scripts', 'lib', 'apk-common.py')
     lit = re.compile(r"SMALI_DIR_RE\s*=\s*re\.compile\(r'([^']+)'\)")
     with open(OWNER, encoding='utf-8') as fp:
         m = lit.search(fp.read())
-    check("inject-loadlib.py 持有正则字面量（单一真相源）", m is not None)
+    check("apk-common.py 持有正则字面量（单一真相源）", m is not None)
     truth = m.group(1) if m else None
+    if truth is not None:
+        check("真相源无双重转义（报错七病灶 r'\\d'）", '\\\\d' not in truth,
+              f"实际 {truth!r}")
 
+    # 行为验证：dex-capacity 用的必须与真相源同 pattern
+    check("dex-capacity.py 与真相源同 pattern",
+          truth is not None and DC.SMALI_DIR_RE.pattern == truth,
+          f"{DC.SMALI_DIR_RE.pattern!r} vs {truth!r}")
+    check("dex-capacity.py 认 smali_classes10（两位数）",
+          DC.SMALI_DIR_RE.match('smali_classes10') is not None)
+
+    # 其余消费方：不再要求"自带字面量"，而是要求"不再自带字面量"
+    # （自带 = 又出现了一份副本，正是本轮要消灭的东西）
     consumers = {
         'inject-javacheck.py': os.path.join(ROOT, 'scripts', 'guard', 'javalink',
                                             'inject-javacheck.py'),
         'encrypt-strings.py': os.path.join(ROOT, 'scripts', 'string-enc',
                                            'encrypt-strings.py'),
         'mark-native.py': os.path.join(ROOT, 'scripts', 'repack', 'mark-native.py'),
+        'inject-loadlib.py': os.path.join(ROOT, 'scripts', 'inject',
+                                          'inject-loadlib.py'),
+        'uncheck/inject.py': os.path.join(ROOT, 'scripts', 'uncheck', 'inject.py'),
     }
     for name, path in consumers.items():
         with open(path, encoding='utf-8') as fp:
             text = fp.read()
         dup = lit.search(text)
-        if dup:
-            # 自带字面量的模块：必须与真相源逐字一致。
-            # 报错七的真实形态就是"改写时转义漂移导致静默收窄"
-            # （r'\d' → r'\\d'），不是"多写了一份"。
-            check(f"{name} 自带字面量与真相源逐字一致",
-                  dup.group(1) == truth, f"{dup.group(1)!r} vs {truth!r}")
-        else:
-            check(f"{name} 通过 import 引用 SMALI_DIR_RE",
-                  re.search(r'SMALI_DIR_RE\s*=\s*\w+\.SMALI_DIR_RE', text) is not None)
-
-    check("dex-capacity.py 的正则与真相源逐字一致",
-          truth is not None and DC.SMALI_DIR_RE.pattern == truth,
-          f"{DC.SMALI_DIR_RE.pattern!r} vs {truth!r}")
+        check(f"{name} 不再自写副本（引用 apk-common）", dup is None,
+              f"仍自带字面量 {dup.group(1)!r} —— 该合并到 apk-common.py" if dup else '')
 
     print()
     print(f"通过 {PASS}，失败 {FAIL}")
+
     return 0 if FAIL == 0 else 1
 
 

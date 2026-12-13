@@ -67,7 +67,12 @@ BRIDGE_DESC = 'Lcom/nc/link/NcLink;'
 # 现改为【挂到已注入的 NcLink 上】:零新类、零新链路,selftest 与 ncVerify/
 # heartbeat 同源。native 侧对应 Java_com_nc_link_NcLink_selftest。
 SO_NAME_RE = re.compile(r'^[A-Za-z0-9_]{1,30}$')
-SMALI_DIR_RE = re.compile(r'^smali(?:_classes\d+)?$')   # 与 inject-loadlib/mark-native 同源,改动须 grep 三处
+# ⚠️ 2026-12-13：原来这里是一份独立副本（注释写着「改动须 grep 三处」）。
+# 现统一到 scripts/lib/apk-common.py —— 单一真相，不再需要 grep。
+_apk_common = _LL.import_by_path(
+    'apk_common', os.path.join(_ROOT, 'scripts/lib/apk-common.py'))
+SMALI_DIR_RE = _apk_common.SMALI_DIR_RE
+_find_smali_file = _apk_common.find_smali_file
 
 _AG_DIR = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                         '..', '..', '..', 'tools', 'Dex2C'))
@@ -520,13 +525,14 @@ def inject_call_site(path, wrapper_desc):
 
 
 def find_smali_file(decompiled_dir, desc):
-    rel = desc[1:-1] + '.smali'
-    for entry in sorted(os.listdir(decompiled_dir)):
-        if SMALI_DIR_RE.match(entry):
-            p = os.path.join(decompiled_dir, entry, rel)
-            if os.path.isfile(p):
-                return p
-    return None
+    """按类描述符找 .smali。实现走 apk-common.py（单一真相）。
+
+    ⚠️ 2026-12-13 去重：原来这里自己遍历目录，与 inject-loadlib /
+       uncheck.inject / mark-native 各写一份（共 4 份）。差异只在
+       「是否自己剥分号」——apk-common 的版本会正确补分号且防止剥错
+       （旧实现 `desc[1:-1]` 对无分号输入会多去一个字符）。
+    """
+    return _find_smali_file(decompiled_dir, desc)
 
 
 def _create_oncreate_override(path, desc, super_desc):

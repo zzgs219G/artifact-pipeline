@@ -39,8 +39,8 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.dirname(os.path.dirname(_HERE))
 APKTOOL = os.path.join(_ROOT, 'tools', 'apktool.jar')
 
-SMALI_DIR_RE = re.compile(r'^smali(?:_classes\d+)?$')
-
+# SMALI_DIR_RE 见文件后段（_LL 加载之后统一从 apk-common 取）
+#
 # APK Signing Block（v2/v3）的魔数：位于中央目录前 16 字节
 SIG_BLOCK_MAGIC = b'APK Sig Block 42'
 
@@ -125,7 +125,7 @@ def assemble_smali(decompiled_dir, out_dex, api):
 # 本文件此前自己算 root（退两级），与 inject.py 的 _ROOT 各写一份。
 # ⚠️ 加载器无法自举，下面几行是唯一允许的重复。
 # _HERE = scripts/uncheck，往上退两级 = 仓库根。
-_ROOT = os.path.dirname(os.path.dirname(_HERE))
+# ⚠️ _HERE/_ROOT 已在文件开头定义（本处原有一份重复，2026-12-13 删）
 
 
 def _load_by_path_bootstrap(path):
@@ -136,6 +136,13 @@ def _load_by_path_bootstrap(path):
 
 
 _LL = _load_by_path_bootstrap(os.path.join(_ROOT, 'scripts/lib/lib-loader.py'))
+
+# ⚠️ 2026-12-13：SMALI_DIR_RE 原是本文件自己 re.compile 的一份副本（全仓库 6 份
+# 之一）。现统一到 scripts/lib/apk-common.py。定义必须在这里（_LL 之后）——
+# 原位置在本文件开头，那时 _LL 还没加载。
+_apk_common = _LL.import_by_path(
+    'apk_common', os.path.join(_ROOT, 'scripts/lib/apk-common.py'))
+SMALI_DIR_RE = _apk_common.SMALI_DIR_RE
 
 
 def _extract_sig_block(apk_path):

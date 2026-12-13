@@ -72,9 +72,12 @@ try:
 except ImportError:  # pragma: no cover
     raise
 
-# 与 inject-loadlib.py / inject-javacheck.py / encrypt-strings.py 同源约定
-# （报错七：改一处必须 grep 另外三处；tests 里有断言钉住这份副本一致）
-SMALI_DIR_RE = re.compile(r'^smali(?:_classes\d+)?$')
+# ⚠️ 2026-12-13：这份副本已合并到 scripts/lib/apk-common.py。
+# 原注释写着「改一处必须 grep 另外三处」—— 那种约定本身就说明该合并了。
+_apk_common = _LL.import_by_path(
+    'apk_common', os.path.join(_ROOT, 'scripts/lib/apk-common.py'))
+SMALI_DIR_RE = _apk_common.SMALI_DIR_RE
+iter_smali_dirs = _apk_common.iter_smali_dirs
 
 # 本轮自建注入 dex 的标记文件（与 apktool 产物同放解包目录根）。
 # 作用：同一条流水线里 javacheck / stringenc 两处注入共用同一个自建 dex，

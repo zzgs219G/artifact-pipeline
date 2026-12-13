@@ -370,23 +370,27 @@ def parse_manifest_text(text):
 
 # ───────────────────────── smali 定位与插桩 ─────────────────────────
 
-SMALI_DIR_RE = re.compile(r'^smali(?:_classes\d+)?$')
+# ⚠️ 2026-12-13：这三样原来各写一份（本文件 + inject-loadlib +
+#   inject-javacheck + uncheck.run + dex-capacity，共 6 份 SMALI_DIR_RE）。
+#   现统一到 scripts/lib/apk-common.py。
+#
+#   兼容说明：
+#   · iter_smali_dirs 原来是**生成器**（yield），apk-common 返回**列表**。
+#     两处调用都是 `for d in iter_smali_dirs(...)`，两者都支持，故安全。
+#   · find_smali_file 旧实现用 `desc[1:-1]` 剥分号，对无分号输入会多去
+#     一个字符；apk-common 的版本先补分号再剥，更稳。
+_apk_common = _LL.import_by_path(
+    'apk_common', os.path.join(_ROOT, 'scripts/lib/apk-common.py'))
+SMALI_DIR_RE = _apk_common.SMALI_DIR_RE
 
 
 def iter_smali_dirs(decompiled_dir):
-    for entry in sorted(os.listdir(decompiled_dir)):
-        if SMALI_DIR_RE.match(entry):
-            yield entry
+    return _apk_common.iter_smali_dirs(decompiled_dir)
 
 
 def find_smali_file(decompiled_dir, desc):
     """按类描述符找 .smali（可能在任何 smali_classesN/ 下）。"""
-    rel = desc[1:-1] + '.smali'
-    for d in iter_smali_dirs(decompiled_dir):
-        p = os.path.join(decompiled_dir, d, rel)
-        if os.path.isfile(p):
-            return p
-    return None
+    return _apk_common.find_smali_file(decompiled_dir, desc)
 
 
 def _method_info(lines, start_idx):

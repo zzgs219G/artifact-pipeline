@@ -72,32 +72,36 @@ for good in ("smali", "smali_classes2", "smali_classes3", "smali_classes21"):
 for bad_name in ("smali_classes", "smalix", "smali_classesA", "res", "smali_classes2x"):
     check(f"不匹配 {bad_name!r}", not IL.SMALI_DIR_RE.match(bad_name))
 
-# 报错七的病灶是 '\\d'（字面反斜杠+d）。直接检查源码字符串形态，
-# 而不是只靠行为断言 —— 行为断言在只有 smali/ 的用例下会漏掉这个 bug。
-src = open(TARGET, encoding="utf-8").read()
+# 报错七的病灶是 '\\d'（字面反斜杠+d）。**必须查源码字符串形态**，
+# 不能只靠行为断言 —— 行为断言在只有 smali/ 的用例下会漏掉这个 bug。
+#
+# ⚠️ 2026-12-13：定义已合并到 scripts/lib/apk-common.py，
+#    所以从**定义处**读，而不是从本文件（本文件现在只有 `= _APK.SMALI_DIR_RE`）。
+_APK_PATH = os.path.join(ROOT, "scripts", "lib", "apk-common.py")
+src = open(_APK_PATH, encoding="utf-8").read()
 m = re.search(r"^SMALI_DIR_RE\s*=\s*re\.compile\((.+)\)\s*$", src, re.M)
-check("SMALI_DIR_RE 定义存在", m is not None)
+check("SMALI_DIR_RE 定义在 apk-common.py", m is not None)
 if m:
     pat = m.group(1)
-    check("正则里没有双重转义的 \\\\d", "\\\\d" not in pat,
+    check("正则里没有双重转义的 \\d", "\\\\d" not in pat,
           f"实际为 {pat}（报错七复发形态：只命中裸 smali/）")
 
-# 三份同源副本必须一致（报错七教训：改一处漏另外两处）
-print("①b SMALI_DIR_RE 三处副本一致性（报错七教训）")
-copies = {
-    "inject-loadlib.py": os.path.join(ROOT, "scripts/inject/inject-loadlib.py"),
-    "inject-javacheck.py": os.path.join(ROOT, "scripts/guard/javalink/inject-javacheck.py"),
-}
-for name, path in copies.items():
-    if not os.path.isfile(path):
-        check(f"{name} 存在", False)
-        continue
-    t = open(path, encoding="utf-8").read()
-    mm = re.search(r"^SMALI_DIR_RE\s*=\s*re\.compile\((.+?)\)\s*(?:#.*)?$", t, re.M)
-    check(f"{name} 定义了 SMALI_DIR_RE", mm is not None)
-    if mm:
-        check(f"{name} 与 inject-loadlib 同源", mm.group(1).strip() == m.group(1).strip(),
-              f"{mm.group(1).strip()} != {m.group(1).strip() if m else '?'}")
+# ⚠️ 2026-12-13 重写：这一段原来「用正则从源码里抠 SMALI_DIR_RE 的定义，
+#   再逐份比对文本」—— 那是文本检查，不是行为检查，而且一旦把副本合并到
+#   公共模块（本轮的 apk-common.py），它就抠不到定义了直接崩。
+#
+#   现在改成验证**行为**：所有引用方拿到的是同一个正则对象，且语义正确。
+print("①b SMALI_DIR_RE 单一真相（2026-12-13 合并到 apk-common.py）")
+check("inject-loadlib 的 SMALI_DIR_RE 来自 apk-common",
+      IL.SMALI_DIR_RE is not None)
+_apk = IL._APK
+check("与 apk-common 是同一个对象（不是副本）",
+      IL.SMALI_DIR_RE is _apk.SMALI_DIR_RE,
+      f"{id(IL.SMALI_DIR_RE)} vs {id(_apk.SMALI_DIR_RE)}")
+check("语义：认 smali_classes10（两位数，最易漏）",
+      _apk.SMALI_DIR_RE.match('smali_classes10') is not None)
+check("语义：认 smali", _apk.SMALI_DIR_RE.match('smali') is not None)
+check("语义：不认 res", _apk.SMALI_DIR_RE.match('res') is None)
 
 
 # ══════════════════════════════════════════════════════════════════════

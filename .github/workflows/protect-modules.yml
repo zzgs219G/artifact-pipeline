@@ -283,6 +283,14 @@ jobs:
         if: steps.scope.outputs.code == 'true'
         run: python3 scripts/lib/tests/test_lib_dex.py
 
+      # apk-common（2026-12-13）：smali 目录定位 / 类文件查找 / AXML 读取的单一真相。
+      # 此前 SMALI_DIR_RE 有 6 份副本、find_smali_file 有 4 份，注释里写着
+      # 「改动须 grep 三处」—— 那种约定本身就是 bug 温床。这类原语错了的表现是
+      # 「注入成功但产物里找不到类」，构建绿、运行时 UnsatisfiedLinkError。
+      - name: apk-common 原语（smali 目录/类查找/AXML）
+        if: steps.scope.outputs.code == 'true'
+        run: python3 scripts/lib/tests/test_apk_common.py
+
       # ensure_nox 的换版幂等（2026-12-12 事故）：旧实现只判
       # 「nc_guard_layout.h 在不在」，换 zip 后旧解压产物还在就**静默用旧包**
       # —— 换 v0.9.90 后真机日志始终缺 U20，查两轮才发现包没换。
