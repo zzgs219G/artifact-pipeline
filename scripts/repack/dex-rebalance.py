@@ -82,18 +82,13 @@ import zipfile
 # ⚠️ 加载器无法自举，这几行是**唯一允许的重复**（详见 lib-loader.py 文末）。
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.dirname(os.path.dirname(_HERE))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+from scripts.lib import dex, loader   # noqa: E402
 
 
-def _load_by_path_bootstrap(path):
-    """把 lib-loader.py 自身加载进来（它不能用自己加载自己）。"""
-    spec = importlib.util.spec_from_file_location('lib_loader', path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
 
-
-_LL = _load_by_path_bootstrap(os.path.join(_ROOT, 'scripts/lib/lib-loader.py'))
-_LD = _LL.import_by_path('lib_dex', os.path.join(_ROOT, 'scripts/lib/lib-dex.py'))
+_LD = dex
 
 # dalvik 硬限：dex header 的 method_ids_size 是 16 位
 MAX_METHOD_IDS = 65536

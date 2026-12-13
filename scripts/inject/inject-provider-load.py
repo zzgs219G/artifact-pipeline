@@ -73,20 +73,19 @@ LOADER_SMALI = 'com/android/support/loader/LoaderInit.smali'
 
 
 # ── 依赖加载：统一走 scripts/lib/lib-loader.py ───────────────────────
-def _load_by_path_bootstrap(path):
-    """⚠️ 加载器无法自举 —— 这几行是唯一允许的重复（见 lib-loader.py 文末）。"""
-    import importlib.util
-    spec = importlib.util.spec_from_file_location(
-        '_bootstrap_' + os.path.basename(path).replace('-', '_').replace('.py', ''), path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
 
+# ⚠️ 加载器无法自举：2 行 sys.path 必须写在 import 之前（唯一允许的重复，
+# 含义统一：把仓库根加进搜索路径）。2026-12-13 从 6 行 bootstrap 收敛到此。
+_ROOT = os.path.dirname(os.path.dirname(HERE))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
 
-_LL = _load_by_path_bootstrap(os.path.join(HERE, '..', 'lib', 'lib-loader.py'))
+from scripts.lib import loader as _LL, apk                            # noqa: E402
 
 
 def _load_axml_edit():
+    """axml_edit 不在 scripts/lib 下（它是二进制**改写**，与 apk-common 的
+    **读取**是不同风险等级，刻意不合并），所以仍按路径加载。"""
     return _LL.import_by_path('axml_edit', os.path.join(HERE, '..', 'uncheck', 'axml_edit.py'))
 
 

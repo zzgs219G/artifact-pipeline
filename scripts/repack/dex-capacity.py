@@ -46,6 +46,7 @@ smali 目录 → dex 文件的映射（以 apktool 字节码为准，勿凭猜�
 """
 import importlib.util
 import os
+import sys
 import re
 import struct
 import zipfile
@@ -54,18 +55,13 @@ import zipfile
 # ⚠️ 加载器无法自举，这几行是**唯一允许的重复**（详见 lib-loader.py 文末）。
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.dirname(os.path.dirname(_HERE))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+from scripts.lib import dex, apk, loader   # noqa: E402
 
 
-def _load_by_path_bootstrap(path):
-    """把 lib-loader.py 自身加载进来（它不能用自己加载自己）。"""
-    spec = importlib.util.spec_from_file_location('lib_loader', path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
 
-
-_LL = _load_by_path_bootstrap(os.path.join(_ROOT, 'scripts/lib/lib-loader.py'))
-_LD = _LL.import_by_path('lib_dex', os.path.join(_ROOT, 'scripts/lib/lib-dex.py'))
+_LD = dex
 
 try:
     import json
@@ -74,10 +70,8 @@ except ImportError:  # pragma: no cover
 
 # ⚠️ 2026-12-13：这份副本已合并到 scripts/lib/apk-common.py。
 # 原注释写着「改一处必须 grep 另外三处」—— 那种约定本身就说明该合并了。
-_apk_common = _LL.import_by_path(
-    'apk_common', os.path.join(_ROOT, 'scripts/lib/apk-common.py'))
-SMALI_DIR_RE = _apk_common.SMALI_DIR_RE
-iter_smali_dirs = _apk_common.iter_smali_dirs
+SMALI_DIR_RE = apk.SMALI_DIR_RE
+iter_smali_dirs = apk.iter_smali_dirs
 
 # 本轮自建注入 dex 的标记文件（与 apktool 产物同放解包目录根）。
 # 作用：同一条流水线里 javacheck / stringenc 两处注入共用同一个自建 dex，

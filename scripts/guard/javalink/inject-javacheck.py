@@ -33,18 +33,13 @@ import importlib.util
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.dirname(os.path.dirname(os.path.dirname(_HERE)))   # javalink → sigcheck → scripts → 仓库根
+# 依赖加载统一走 scripts/lib（2026-12-13：从 6 行 bootstrap 收敛到此）。
+# ⚠️ 加载器无法自举：这 2 行 sys.path 必须写在 import 之前 —— 唯一允许的
+# 重复，含义统一（都是"把仓库根加进搜索路径"）。见 AGENTS.md §2.9。
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
 
-
-# 依赖加载统一走 scripts/lib/lib-loader.py（2026-12-10 去重）。
-# ⚠️ 加载器无法自举，下面几行是唯一允许的重复。
-def _load_by_path_bootstrap(path):
-    spec = importlib.util.spec_from_file_location('lib_loader', path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-_LL = _load_by_path_bootstrap(os.path.join(_ROOT, 'scripts/lib/lib-loader.py'))
+from scripts.lib import loader as _LL, apk as _apk_common   # noqa: E402
 
 
 def _load_dex_capacity():

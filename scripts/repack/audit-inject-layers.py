@@ -141,14 +141,10 @@ def audit_one(apk, apktool_jar, libs):
         except Exception as e:
             out['provider'] = 'EXC:' + type(e).__name__
 
-        # 第①层 loadlib —— 需要先知道 launcher / application 类
-        try:
-            jc = libs['loadlib']._load_by_path_bootstrap(
-                os.path.join(ROOT, 'scripts/lib/lib-loader.py'))
-            info_m = libs['loadlib']._load_javacheck() \
-                if hasattr(libs['loadlib'], '_load_javacheck') else None
-        except Exception:
-            info_m = None
+        # 第①层 loadlib
+        # ⚠️ 2026-12-13：删掉了一段调试期遗留 —— 它调
+        #    libs['loadlib']._load_by_path_bootstrap（该方法已随统一入口改造
+        #    而删除），且产物 info_m 从未被使用。
         try:
             cls = libs['loadlib'].find_application_class(dec) or _guess_entry(dec)
             r = libs['loadlib'].inject_loadlib_to_entrypoints(cls, dec, 'nc')

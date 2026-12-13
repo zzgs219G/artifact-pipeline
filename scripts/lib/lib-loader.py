@@ -72,6 +72,7 @@
 """
 import importlib.util
 import os
+import sys
 
 
 def import_by_path(module_name: str, file_path: str):
@@ -143,3 +144,56 @@ def repo_root_from(script_file: str, up_levels: int) -> str:
     for _ in range(up_levels):
         d = os.path.dirname(d)
     return d
+
+# ══════════════════════════════════════════════════════════════════════
+# bootstrap() —— 不需要知道"退几级"的一行式入口（2026-12-13）
+# ══════════════════════════════════════════════════════════════════════
+
+def find_repo_root(start_path):
+    """从 start_path 开始**往上找**含 `scripts/lib/` 的目录，返回仓库根。
+
+    为什么不用「退 N 级」：脚本分布在 scripts/inject(2级)、
+    scripts/guard/javalink(3级)、scripts/uncheck(2级)…… 每处都要人算
+    层级，算错就是静默失败（历史上这类 bug 反复出现）。
+
+    往上找只依赖一个不变事实：**仓库根是唯一含 scripts/lib/ 的祖先**。
+
+    ⚠️ 边界（如实）：如果本仓库被嵌套在另一个也有 scripts/lib/ 的仓库里，
+       可能找到外层的。实测本仓库不存在这种嵌套；真出现时可在调用点
+       显式传 repo_root 覆盖。
+    """
+    d = os.path.abspath(start_path)
+    while True:
+        if os.path.isdir(os.path.join(d, 'scripts', 'lib')):
+            return d
+        parent = os.path.dirname(d)
+        if parent == d:                 # 到根了
+            raise FileNotFoundError(
+                f'从 {start_path} 往上找不到含 scripts/lib 的仓库根')
+        d = parent
+
+
+def bootstrap(script_file, with_path=True):
+    """给消费者用的一行式入口：推导仓库根 + 注入 sys.path + 返回 lib 包。
+
+    用法（放在脚本顶部，替换原来 6 行的 _load_by_path_bootstrap）：
+
+        import os, sys
+        _HERE = os.path.dirname(os.path.abspath(__file__))
+        sys.path.insert(0, os.path.dirname(_HERE))          # ← 仍需 2 行，
+        from scripts.lib import apk, dex                     #    但含义统一
+
+    ⚠️ 为什么还需要那 2 行：本函数本身要靠 `import` 才能被调用，
+       鸡生蛋。所以「把仓库根放进 sys.path」这一步必须在 import 我之前完成。
+
+       替代方案是让每个脚本都 copy 一份 find_repo_root —— 那又是重复。
+
+    所以本函数的实际用途是给**已经能 import 到 lib 包**的场景用，
+    例如 `python3 -c` 或已被 sys.path 覆盖的调用方。
+    真正的 6→2 行收益来自「用 `from scripts.lib import X` 替代
+    `_load_by_path_bootstrap` + `import_by_path`」，见 AGENTS.md §2.9。
+    """
+    root = find_repo_root(os.path.dirname(os.path.abspath(script_file)))
+    if with_path and root not in sys.path:
+        sys.path.insert(0, root)
+    return root

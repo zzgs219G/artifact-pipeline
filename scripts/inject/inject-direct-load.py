@@ -119,20 +119,14 @@ _ONCREATE_ACT_PROTO = '(Landroid/os/Bundle;)V'
 # ── 依赖加载：统一走 scripts/lib/lib-loader.py（2026-12-10 去重）──────
 # ⚠️ 加载器无法自举，这几行是**唯一允许的重复**（详见 lib-loader.py 文末）。
 #    ⚠️ 必须先定义函数再调用（Python 执行到赋值那行时函数得存在）。
-def _load_by_path_bootstrap(path):
-    """把 lib-loader.py 自身加载进来（它不能用自己加载自己）。"""
-    spec = importlib.util.spec_from_file_location('lib_loader', path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
 
+# ⚠️ 加载器无法自举：2 行 sys.path 必须写在 import 之前（唯一允许的重复）。
+# 2026-12-13 从 6 行 bootstrap 收敛到此，见 AGENTS.md §2.9。
+_ROOT = os.path.dirname(os.path.dirname(_HERE))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
 
-_LIB_LOADER = _load_by_path_bootstrap(
-    os.path.join(_HERE, '..', 'lib', 'lib-loader.py'))
-
-# smali 文本原语（方法头解析 / 方法体切分）的单一真相
-_LIB_SMALI = _LIB_LOADER.import_by_path(
-    'lib_smali', os.path.join(_HERE, '..', 'lib', 'lib-smali.py'))
+from scripts.lib import loader as _LIB_LOADER, smali as _LIB_SMALI, apk   # noqa: E402
 
 
 def _inject_loadlib():

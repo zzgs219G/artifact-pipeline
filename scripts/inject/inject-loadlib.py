@@ -39,28 +39,21 @@ import sys
 # ── smali 文本原语（.registers/.locals 正则等）单一真相 ──────────────
 # 2026-12-10：此前 .registers/.locals 正则全仓库 3 份副本
 # （本文件 + encrypt-strings 2 处）。改为引用 scripts/lib/lib-smali.py。
-# ⚠️ 加载器无法自举，下面几行是唯一允许的重复。
+# ⚠️ 加载器无法自举：靠 import 才能拿到的包，无法用 import 自己拿到自己。
+# 所以「把仓库根放进 sys.path」这 2 行必须写在 import 之前 —— 这是
+# **唯一允许的重复**（含义统一：都是"把仓库根加进搜索路径"，不再有
+# "路径算法 4 种 / 失败行为 3 种"的分歧）。
+# 2026-12-13：从 6 行 _load_by_path_bootstrap 收敛到此，见 AGENTS.md §2.9。
 _HERE_ = os.path.dirname(os.path.abspath(__file__))
 _ROOT_ = os.path.dirname(os.path.dirname(_HERE_))
+if _ROOT_ not in sys.path:
+    sys.path.insert(0, _ROOT_)
 
-
-def _load_by_path_bootstrap(path):
-    import importlib.util
-    spec = importlib.util.spec_from_file_location('lib_loader', path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-_LL = _load_by_path_bootstrap(os.path.join(_ROOT_, 'scripts/lib/lib-loader.py'))
-_LIB_SMALI = _LL.import_by_path('lib_smali',
-                                os.path.join(_ROOT_, 'scripts/lib/lib-smali.py'))
+from scripts.lib import smali as _LIB_SMALI, apk as _APK, loader as _LL   # noqa: E402
 
 # ── APK 目录操作原语（2026-12-13 抽出，单一真相）─────────────────────
 # 此前 SMALI_DIR_RE 在本文件 + dex-capacity + inject-javacheck + uncheck×2
 # 各写一份（6 份），注释里自己写着「改动须 grep 三处」。现统一到 apk-common。
-_APK = _LL.import_by_path('apk_common',
-                          os.path.join(_ROOT_, 'scripts/lib/apk-common.py'))
 SMALI_DIR_RE = _APK.SMALI_DIR_RE
 
 # androguard 从 Dex2C 目录导入（2026-10-21 起；原 tools/dcc 已退役删除）。
@@ -345,9 +338,7 @@ def find_application_class(decompiled_dir):
     if not os.path.exists(manifest):
         return None
     try:
-        _LL = _load_by_path_bootstrap(
-            os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                         '..', 'lib', 'lib-loader.py'))
+        # 2026-12-13：_LL 已在模块级导入，这里不再重新 bootstrap
         jc = _LL.import_by_path(
             'inject_javacheck',
             os.path.join(os.path.dirname(os.path.abspath(__file__)),

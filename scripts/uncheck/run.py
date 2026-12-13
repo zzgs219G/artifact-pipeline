@@ -37,6 +37,9 @@ import zipfile
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.dirname(os.path.dirname(_HERE))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+from scripts.lib import loader   # noqa: E402
 APKTOOL = os.path.join(_ROOT, 'tools', 'apktool.jar')
 
 # SMALI_DIR_RE 见文件后段（_LL 加载之后统一从 apk-common 取）
@@ -128,14 +131,7 @@ def assemble_smali(decompiled_dir, out_dex, api):
 # ⚠️ _HERE/_ROOT 已在文件开头定义（本处原有一份重复，2026-12-13 删）
 
 
-def _load_by_path_bootstrap(path):
-    spec = importlib.util.spec_from_file_location('lib_loader', path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
 
-
-_LL = _load_by_path_bootstrap(os.path.join(_ROOT, 'scripts/lib/lib-loader.py'))
 
 # ⚠️ 2026-12-13：SMALI_DIR_RE 原是本文件自己 re.compile 的一份副本（全仓库 6 份
 # 之一）。现统一到 scripts/lib/apk-common.py。定义必须在这里（_LL 之后）——

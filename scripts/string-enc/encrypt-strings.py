@@ -20,22 +20,13 @@ import sys
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.dirname(os.path.dirname(_HERE))          # scripts/string-enc → 仓库根
-
-# 依赖加载统一走 scripts/lib/lib-loader.py（2026-12-10 去重：此前本仓库
-# 有 5 份 _load_module 各写各的路径算法，失败行为还各不相同）。
-# ⚠️ 加载器无法自举，下面几行是唯一允许的重复（见 lib-loader.py 文末）。
-def _load_by_path_bootstrap(path):
-    """把 lib-loader.py 自身加载进来（它不能用自己加载自己）。"""
-    spec = importlib.util.spec_from_file_location('lib_loader', path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-_LL = _load_by_path_bootstrap(os.path.join(_ROOT, 'scripts/lib/lib-loader.py'))
-# smali 文本原语（方法头解析 / 寄存器行正则）的单一真相
-_LIB_SMALI = _LL.import_by_path('lib_smali',
-                                os.path.join(_ROOT, 'scripts/lib/lib-smali.py'))
+# 依赖加载统一走 scripts/lib（2026-12-13：从 6 行 bootstrap 收敛到此）。
+# ⚠️ 加载器无法自举：这 2 行 sys.path 必须写在 import 之前 —— 唯一允许的
+# 重复，含义统一（都是"把仓库根加进搜索路径"）。见 AGENTS.md §2.9。
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+from scripts.lib import loader as _LL, smali as _LIB_SMALI, apk   # noqa: E402
+# _LIB_SMALI：smali 文本原语（方法头解析 / 寄存器行正则）的单一真相
 
 # 规则解析复用 dcc 侧同一脚本(用户要求"语法与 dex2c_rules 完全一致")
 _RULES = _LL.import_by_relpath('rules_to_filter',

@@ -127,21 +127,15 @@ import time
 # 复用 inject-loadlib 的单一真相(报错七:别处不要另写一份 smali 目录正则)
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.dirname(os.path.dirname(_HERE))          # scripts/anti-diff → 仓库根
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+from scripts.lib import loader as _LL   # noqa: E402
 
 
 # 依赖加载统一走 scripts/lib/lib-loader.py（2026-12-10 去重：
 # 此前本仓库有 5 份 _load_module 各写各的路径算法，失败还各不一样）。
 # ⚠️ 加载器无法自举，下面 3 行是唯一允许的重复。
-def _load_by_path_bootstrap(path):
-    """把 lib-loader.py 自身加载进来（它不能用自己加载自己）。"""
-    import importlib.util
-    spec = importlib.util.spec_from_file_location('lib_loader', path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
 
-
-_LL = _load_by_path_bootstrap(os.path.join(_ROOT, 'scripts/lib/lib-loader.py'))
 
 _INJECT = _LL.import_by_relpath('inject_loadlib',
                                 'scripts/inject/inject-loadlib.py',

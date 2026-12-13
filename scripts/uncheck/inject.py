@@ -36,6 +36,9 @@ import sys
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.dirname(os.path.dirname(_HERE))       # uncheck → scripts → 仓库根
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+from scripts.lib import loader   # noqa: E402
 
 MARKER = '# nc-uncheck-applied v1'
 CALL_MARKER = '# nc-uncheck-call'
@@ -80,14 +83,7 @@ APPLICATION_POINTS = [
 # 本文件此前那份带 fail-fast（RuntimeError），lib-loader 的行为是
 # FileNotFoundError —— 语义等价，测试已覆盖。
 # ⚠️ 加载器无法自举，下面几行是唯一允许的重复。
-def _load_by_path_bootstrap(path):
-    spec = importlib.util.spec_from_file_location('lib_loader', path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
 
-
-_LL = _load_by_path_bootstrap(os.path.join(_ROOT, 'scripts/lib/lib-loader.py'))
 
 
 # ───────────────────────── 证书提取（纯 stdlib）─────────────────────────

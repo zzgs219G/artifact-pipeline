@@ -32,21 +32,17 @@ import sys
 # ⚠️ 加载器无法自举，下面几行是唯一允许的重复。
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.dirname(os.path.dirname(_HERE))          # scripts/repack → 仓库根
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+from scripts.lib import smali, loader   # noqa: E402
 
 
-def _load_by_path_bootstrap(path):
-    spec = importlib.util.spec_from_file_location('lib_loader', path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
 
-
-_LL = _load_by_path_bootstrap(os.path.join(_ROOT, 'scripts/lib/lib-loader.py'))
-_inject_loadlib = _LL.import_by_path(
+_inject_loadlib = loader.import_by_path(
     'inject_loadlib', os.path.join(_HERE, '..', 'inject', 'inject-loadlib.py'))
 SMALI_DIR_RE = _inject_loadlib.SMALI_DIR_RE
-# smali 文本原语（方法头解析）的单一真相
-_LIB_SMALI = _LL.import_by_path('lib_smali', os.path.join(_ROOT, 'scripts/lib/lib-smali.py'))
+# smali 文本原语（方法头解析）的单一真相（2026-12-13：直接走 lib 别名）
+_LIB_SMALI = smali
 
 SO_NAME = 'nc'
 
