@@ -196,6 +196,236 @@ PY
 # 从 protect.sh 顶层抽出（2026-12-13）。抽出判据：块内不产生任何跨阶段变量
 # （自闭合），只读 $ROOT/$WORK/$STEP5_APK/$WANT_TRANSPILE。
 # 抽出的目的是让它【可单独测试】—— 此前这段逻辑只能靠整条流水线验证。
+_stage_lock_so() {
+  for so in "$WORK"/project/libs/*/libnc.so; do
+    [[ -f "$so" ]] || continue
+    # ── .comment 段移除（2026-10-21，白嫖清单 #2——实为还债）──────
+    # -fno-ident 只去 C 编译器指纹（__FILE__ 等），管不住链接器/工具链
+    # 写进 .comment 的版本串（实测：两版 clang 精确版本号明文躺着）。
+    # 攻击者据此查该版本已知优化与漏洞行为——情报直接送上门。
+    # strip-all 不删 .comment（只删符号表），必须显式移除。
+    # ⚠️ 必须在锁箱【之前】：objcopy 重排段布局，锁箱后跑会破坏
+    #    slot 里已写好的链接期地址（sh_addr 失配 → 运行期基址计算崩）。
+    #
+    # ⚠️⚠️ 2026-11-02 修：此前只用 `command -v objcopy` 找 GNU objcopy，
+    #    在 GitHub Actions ubuntu runner 上【不存在】（只有 llvm-objcopy），
+    #    于是每次都走 else 分支打印一条警告后继续 —— 而 .comment 一直
+    #    留在产物里。实测 CI 日志：
+    #        [strip] ⚠️ .comment 移除失败（objcopy 异常）——继续但不阻塞
+    #    产物 strings 仍能扫出 clang 18.0.4 完整版本串与 LLVM commit hash。
+    #    「继续但不阻塞」是刻意设计（不让 strip 失败阻断出包），但它掩盖
+    #    了一个【每一版产物都失效】的防护。
+    # 修法：按 NDK llvm-objcopy → 系统 llvm-objcopy → GNU objcopy 顺序探测，
+    #      并在全部失败时输出 ERROR 级提示（仍不阻塞出包）。
+    _objcopy=""
+    for _cand in \
+        "${ANDROID_NDK_HOME:+$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objcopy}" \
+        "${ANDROID_NDK_HOME:+$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-aarch64/bin/llvm-objcopy}" \
+        "$(command -v llvm-objcopy 2>/dev/null)" \
+        "$(command -v objcopy 2>/dev/null)"; do
+      if [[ -n "$_cand" && -x "$_cand" ]]; then _objcopy="$_cand"; break; fi
+    done
+    if [[ -n "$_objcopy" ]]; then
+      if "$_objcopy" --remove-section=.comment "$so" 2>/dev/null; then
+        echo "  [strip] .comment 已移除（$(basename "$_objcopy")，工具链指纹归零）"
+      else
+        echo "  [strip] ❌ .comment 移除失败（$_objcopy 报错）——产物将泄露 clang 版本" >&2
+      fi
+    else
+      echo "  [strip] ❌ 找不到任何 objcopy（llvm-objcopy / objcopy 均不可用）——产物将泄露 clang 版本" >&2
+    fi
+    # 一级锁箱：.ncx 代码段 + .ncxr 常量表段（共用 k_so/同一个 MAC）
+    #
+    # 2026-10-19 为什么是两段（实测报告 §8.1 的核心缺陷）：
+    #   此前只锁 .ncx，而真正的签名判定函数 nc_verify_t1 与两张表
+    #   SIG_SALT/SIG_HASH_STORED 全在明文——加密只保护了 ncVerify 转发壳，
+    #   核心留在 .rodata，`od` 一条命令就能读出并反推通过凭据。
+    #   现在判定函数进 .ncx（AXR），表进 .ncxr（AWR，不可执行）——
+    #   分两段是 clang 的硬约束：const 数据不能进可执行段。
+    # ⚠️ 老产物若没有 .ncxr（未定义 NC_GUARD_SECTIONED），锁箱器会
+    #   在 --section 列表里找不到它而报错。故此处先探测段是否存在，
+    #   不存在则退回单段（向前兼容，且不会静默降级——会打印明确提示）。
+    # ⚠️ 段名必须与 nc_guard_boot.c 的宏 / so-section-lock.py 的常量一致。
+    # 2026-10-19 段名中性化（.ncguard→.ncx）时漏改这里 → 锁箱报
+    # 「段 .ncguard 不存在」→ 构建失败（CI 39176711044 实证）。
+    # ── 一级锁箱的段列表 ────────────────────────────────────────────
+    # ⚠️⚠️ 用【数组】而不是字符串拼接（2026-11-13 重构）：
+    #
+    #   此前是三段字符串拼接：
+    #     _SECTIONS=".ncx"
+    #     _SECTIONS=".nct,$_SECTIONS"          # → .nct,.ncx
+    #     _SECTIONS=".nct,.ncv,$_SECTIONS"     # → .nct,.ncv,.nct,.ncx  ← .nct 两次！
+    #   第二句已经把 .nct 加进去了，第三句又写死一遍前缀。
+    #
+    #   后果（实测）：
+    #     · .nct 被 RC4 加密两次 → 等于还原成明文
+    #     · MAC 输入把 .nct 密文拼了两遍
+    #   症状：ncg_head_unlock 返回 -11（MAC 失败）→ .ncx/.nct 保持密文
+    #        → 执行密文 → SIGILL，崩溃点落在 .ncx+0x8f78，完全不指向段列表。
+    #
+    #   改用数组后：每个段只在 append 处出现一次，顺序由 append 顺序决定，
+    #   不可能重复。若要加新段，只在下面 append 一处加。
+    #
+    # 段序必须与 nc_guard_boot.c 的 segs[] 严格一致：
+    #   0 .nct   第二套解释器（k_nct）
+    #   1 .ncv   第二套字节码（k_bc2）
+    #   2 .ncx   业务代码+壳（k_so）
+    #   3 .ncxr  签名表（k_so_r）
+    _SEC_ARR=()
+    # ── 2026-11-13：.ncv/.nct 不进锁箱（用户决定）──────────────────
+    # 收益/代价实测：
+    #   .ncv 128,533 B 加密 → APK 压后从 37KB 涨到 128KB（+91KB）
+    #   .nct 104,200 B 加密 → APK 压后从 45KB 涨到 104KB（+59KB）
+    #   加密段熵 8.0，zlib 完全压不动（100.0%），体积代价是硬开销。
+    #
+    # 而加密带来的强度增益接近于零，理由：
+    #   ① 解释器不是秘密：Amice 开源，vmp-profile-func/runtime.vm 就在
+    #      公开仓库里，攻击者抄一份即可，不需要逆你的。
+    #   ② 解释器必须能执行 → 运行期必然在内存里明文（解密后 mprotect RX），
+    #      frida dump 一次就有。加密只在"静态读 so"这条路上有效。
+    #   ③ 五段共用同一 master：攻破一次五个全开。加密收益是"一次性"的，
+    #      体积代价是"线性"的 —— 多项加密的边际收益递减。
+    #
+    # 字节码（.ncv）的强度来自 VMP（理解成本），不来自加密（获取成本）。
+    # 所以这两个段保持明文，跟着 .rodata/.text 走正常压缩。
+    #
+    # ⚠️ 保留加密能力的段：.ncx / .ncxr / .ncxh（体积小、且是"判定逻辑"
+    #    本身 —— 那才是静态改包的目标）。
+    #
+    # ① .nct = 消费方第二套 VMP 的【解释器】
+    #   ⚠️ 必须排最前：.ncx 里的 wrapper 第一条就 bl 到解释器；若 .nct 尚未
+    #      解密 → 执行密文 → SIGILL（2026-11-12 实测，崩溃点在 .ncx 段内）。
+    #      而 k_nct 只需 master（.ncxhr 已解），与 .ncx 无依赖，先解不循环。
+    #   ⚠️ 解释器是代码，解密后按 RX 处理（由 is_code/SHF_EXECINSTR 决定）。
+    if readelf -SW "$so" 2>/dev/null | grep -q '\.nct'; then
+      echo "  [lock] 发现 .nct（消费方 VMP 解释器段）—— 不加密（体积/收益不划算）"
+    else
+      echo "  [lock] 未发现 .nct —— 本次构建没有第二套 VMP 解释器" >&2
+    fi
+    # ② .ncv = 消费方第二套的【VM 字节码】
+    #   字节码是每包独有的业务逻辑，比解释器更值得保护（解释器是通用 VM 规则）。
+    #   ⚠️ 不能与第一套共用段名：两套链接进同一个 so，同名会混淆 →
+    #      第一套解释器按 adr 偏移找到第二套的表 → 寄存器读垃圾 → SIGSEGV。
+    #      第一套专用 .ncq(字节码)/.ncs(表)，第二套专用 .ncv/.ncw。
+    if readelf -SW "$so" 2>/dev/null | grep -q '\.ncv'; then
+      echo "  [lock] 发现 .ncv（消费方 VM 字节码段）—— 不加密（体积/收益不划算）"
+    else
+      echo "  [lock] 未发现 .ncv —— 本次构建没有第二套 VMP 字节码" >&2
+    fi
+    # ③ .ncx = 业务代码 + VMP 壳（一直都有）
+    _SEC_ARR+=(".ncx")
+    # ④ .ncxr = 签名表（可选）
+    if readelf -SW "$so" 2>/dev/null | grep -q '\.ncxr'; then
+      _SEC_ARR+=(".ncxr")
+    else
+      echo "  [lock] ⚠️ 未发现 .ncxr 段（NC_GUARD_SECTIONED 未定义？）" >&2
+      echo "  [lock]    → 签名判定函数已加密，但 SIG_SALT/SIG_HASH_STORED 仍在明文" >&2
+    fi
+    _SECTIONS=$(IFS=,; echo "${_SEC_ARR[*]}")
+    echo "  [lock] 锁箱段序: $_SECTIONS"
+    # ⚠️ 断言：段名不得重复。
+    #    2026-11-13 的 SIGILL 就是段名重复导致的（.nct 被加密两次 =
+    #    RC4 两次还原成明文 + MAC 拼两遍），而症状完全不指向段列表。
+    #    数组写法已从根上避免，这条断言是第二道保险（有人再改回字符串拼接时）。
+    _DUP=$(printf '%s\n' "${_SEC_ARR[@]}" | sort | uniq -d)
+    if [[ -n "$_DUP" ]]; then
+      echo "❌ 锁箱段列表有重复段名: $_DUP" >&2
+      echo "   → 重复加密 = RC4 两次还原成明文；MAC 也会拼错" >&2
+      echo "   → 症状是解锁返回 -11 + 执行密文 SIGILL，不指向这里" >&2
+      exit 1
+    fi
+    python3 "$GUARD_SRC/so-section-lock.py" "$so" "$so" \
+      --section "$_SECTIONS" --from-apk "$IN_APK" \
+      2>&1 | sed 's/^/  [lock] /' || {
+      echo "❌ .ncx 锁箱失败（段未标记？cert/包名提取失败？）——so 静态加固未生效" >&2
+      exit 1
+    }
+    # 二级锁箱（2026-10-18 自解谜）：把 unlock 本体也锁进 .ncxh。
+    # ⚠️ 顺序有依赖：必须先跑一级再跑二级。原因是一级会改 .ncx 内容，
+    #    而二级要锁的 .ncxh 是另一个段，本无先后；但若二级先跑，
+    #    unlock 本体已变密文，此时一级锁箱器本身不依赖 unlock（纯 Python
+    #    读盘），所以其实可交换 —— 但保持"先业务后本体"更易读。
+    # ⚠️ 二级失败必须 fail-fast：stub 见 slot 无 magic 会静默放行，
+    #    head 段保持明文 → 自解谜没发生 → 静态攻击者照旧读 unlock 本体。
+    #    那种"以为防了其实没防"的静默降级正是本机制最该避免的。
+    # ── 字符串段（.ncxs）加密（2026-11-28）─────────────────────────
+    # 只加密【显式标记】的字符串，不碰 .rodata —— 用户约束：
+    # 「不能大量加密（否则无法利用压缩）」。
+    #   整段 .rodata 加密(134KB) → zlib +242%，APK 涨 95KB
+    #   只加密字符串(4.7KB)      → +4.3%，APK 涨 1.7KB
+    #
+    # ⚠️ 必须在【一级锁箱之后】：需要 master，而 master 由 lock() 写进
+    #    .ncxhr。这里从产物里读回来（不解析日志 —— 日志格式会变）。
+    # ⚠️ 必须在【二级锁箱之前或之后都行】（改的是不同段），但放在
+    #    lock-head 之前更整齐：lock-head 失败时能早一点失败。
+    # ⚠️ 段不存在 = 本产物不用字符串加密，锁箱器会打印"跳过"并返回 0。
+    #    那是合法状态，不能当错误。
+    if readelf -SW "$so" 2>/dev/null | grep -q '\.ncxs'; then
+      _MASTER_HEX=$(python3 - "$so" <<'PYEOF'
+import struct, sys
+d = open(sys.argv[1], 'rb').read()
+sh = struct.unpack_from('<Q', d, 0x28)[0]
+es = struct.unpack_from('<H', d, 0x3a)[0]
+en = struct.unpack_from('<H', d, 0x3c)[0]
+si = struct.unpack_from('<H', d, 0x3e)[0]
+def hdr(i): return struct.unpack_from('<IIQQQQ', d, sh + i * es)
+so = hdr(si)[4]
+for i in range(en):
+    f = hdr(i)
+    n = d[so + f[0]: d.index(b'\0', so + f[0])].decode('latin1')
+    if n == '.ncxhr':
+        print(d[f[4]:f[4] + 32].hex())
+        break
+PYEOF
+)
+      if [[ -n "$_MASTER_HEX" ]]; then
+        python3 "$GUARD_SRC/so-section-lock.py" "$so" "$so" --strsec \
+          --master-hex "$_MASTER_HEX" --from-apk "$IN_APK" \
+          2>&1 | sed 's/^/  [strsec] /' || {
+          echo "❌ .ncxs 字符串段加密失败 —— 段存在却没加密，明文会留在产物里" >&2
+          exit 1
+        }
+      else
+        echo "❌ 取不到 master（.ncxhr 段缺失？）—— .ncxs 无法加密" >&2
+        exit 1
+      fi
+    else
+      echo "  [strsec] 无 .ncxs 段 —— 本产物不启用字符串加密（跳过）"
+    fi
+
+    python3 "$GUARD_SRC/so-section-lock.py" "$so" "$so" --lock-head \
+      --from-apk "$IN_APK" \
+      2>&1 | sed 's/^/  [lock2] /' || {
+      echo "❌ 二级锁箱失败（.ncxh 未标记？符号被 strip？）——unlock 本体仍可静态读取" >&2
+      exit 1
+    }
+    # ── 元数据清理（2026-11-02）：段与锁箱全部完成后才做 ──────────
+    # 删 .eh_frame / .eh_frame_hdr / .comment / .debug_*
+    #
+    # 为什么必须放在【最后】：
+    #   objcopy 会重写 ELF 文件。前面 lock/lock_head 已经往 .nck/.ncks
+    #   槽里写了链接期 sh_addr，若 objcopy 挪动它们，运行期基址计算全错。
+    #   实测确认 --remove-section 对本产物【不改任何 sh_addr/sh_offset】，
+    #   但顺序上仍放在最后最安全（不需要这个前提成立）。
+    #
+    # 删的价值（实测审计）：
+    #   .eh_frame 含 709 个 FDE，每条给出一个函数的精确起止地址 ——
+    #   加密了 6 个段，但异常表把 .ncx 里 15 个函数、.ncxh 里 8 个函数
+    #   的位置与大小全列出来了。
+    #   .comment 含 clang 18.0.4 完整版本串 + LLVM commit + PGO/BOLT/LTO
+    #   配置（这一项在 CI 上已失效三个月，见 protect.sh 上文 objcopy 注释）。
+    #
+    # 代价（如实）：失去 C++ 异常栈回溯。nc_guard/sig_check 全是 C，
+    # dex2c 产物的异常用 EX_LandingPad + 显式 goto 分发，不依赖 .eh_frame。
+    # 崩溃时 tombstone 的 backtrace 会残缺 —— 排障时用未清理的中间产物。
+    python3 "$GUARD_SRC/so-section-lock.py" "$so" "$so" --strip-meta \
+      2>&1 | sed 's/^/  [meta] /' || {
+      echo "❌ 元数据清理失败 —— 产物将泄露函数边界与工具链指纹" >&2
+      exit 1
+    }
+  done
+}
+
 _stage_javacheck() {
   # ⚠️⚠️ 2026-10-20 修 CI 红：dex2c + sigcheck 组合下此处曾【必失败】。
   #
@@ -2475,233 +2705,7 @@ fi
 
 # ⚠️ TMP_NONOX 也跳过锁箱：没有 nox 就没有解锁器，锁了必然运行期 SIGILL。
 if [[ "${TMP_NOLOCK:-0}" != "1" && "${TMP_NONOX:-0}" != "1" && -d "$WORK/project/libs" ]]; then
-  for so in "$WORK"/project/libs/*/libnc.so; do
-    [[ -f "$so" ]] || continue
-    # ── .comment 段移除（2026-10-21，白嫖清单 #2——实为还债）──────
-    # -fno-ident 只去 C 编译器指纹（__FILE__ 等），管不住链接器/工具链
-    # 写进 .comment 的版本串（实测：两版 clang 精确版本号明文躺着）。
-    # 攻击者据此查该版本已知优化与漏洞行为——情报直接送上门。
-    # strip-all 不删 .comment（只删符号表），必须显式移除。
-    # ⚠️ 必须在锁箱【之前】：objcopy 重排段布局，锁箱后跑会破坏
-    #    slot 里已写好的链接期地址（sh_addr 失配 → 运行期基址计算崩）。
-    #
-    # ⚠️⚠️ 2026-11-02 修：此前只用 `command -v objcopy` 找 GNU objcopy，
-    #    在 GitHub Actions ubuntu runner 上【不存在】（只有 llvm-objcopy），
-    #    于是每次都走 else 分支打印一条警告后继续 —— 而 .comment 一直
-    #    留在产物里。实测 CI 日志：
-    #        [strip] ⚠️ .comment 移除失败（objcopy 异常）——继续但不阻塞
-    #    产物 strings 仍能扫出 clang 18.0.4 完整版本串与 LLVM commit hash。
-    #    「继续但不阻塞」是刻意设计（不让 strip 失败阻断出包），但它掩盖
-    #    了一个【每一版产物都失效】的防护。
-    # 修法：按 NDK llvm-objcopy → 系统 llvm-objcopy → GNU objcopy 顺序探测，
-    #      并在全部失败时输出 ERROR 级提示（仍不阻塞出包）。
-    _objcopy=""
-    for _cand in \
-        "${ANDROID_NDK_HOME:+$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objcopy}" \
-        "${ANDROID_NDK_HOME:+$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-aarch64/bin/llvm-objcopy}" \
-        "$(command -v llvm-objcopy 2>/dev/null)" \
-        "$(command -v objcopy 2>/dev/null)"; do
-      if [[ -n "$_cand" && -x "$_cand" ]]; then _objcopy="$_cand"; break; fi
-    done
-    if [[ -n "$_objcopy" ]]; then
-      if "$_objcopy" --remove-section=.comment "$so" 2>/dev/null; then
-        echo "  [strip] .comment 已移除（$(basename "$_objcopy")，工具链指纹归零）"
-      else
-        echo "  [strip] ❌ .comment 移除失败（$_objcopy 报错）——产物将泄露 clang 版本" >&2
-      fi
-    else
-      echo "  [strip] ❌ 找不到任何 objcopy（llvm-objcopy / objcopy 均不可用）——产物将泄露 clang 版本" >&2
-    fi
-    # 一级锁箱：.ncx 代码段 + .ncxr 常量表段（共用 k_so/同一个 MAC）
-    #
-    # 2026-10-19 为什么是两段（实测报告 §8.1 的核心缺陷）：
-    #   此前只锁 .ncx，而真正的签名判定函数 nc_verify_t1 与两张表
-    #   SIG_SALT/SIG_HASH_STORED 全在明文——加密只保护了 ncVerify 转发壳，
-    #   核心留在 .rodata，`od` 一条命令就能读出并反推通过凭据。
-    #   现在判定函数进 .ncx（AXR），表进 .ncxr（AWR，不可执行）——
-    #   分两段是 clang 的硬约束：const 数据不能进可执行段。
-    # ⚠️ 老产物若没有 .ncxr（未定义 NC_GUARD_SECTIONED），锁箱器会
-    #   在 --section 列表里找不到它而报错。故此处先探测段是否存在，
-    #   不存在则退回单段（向前兼容，且不会静默降级——会打印明确提示）。
-    # ⚠️ 段名必须与 nc_guard_boot.c 的宏 / so-section-lock.py 的常量一致。
-    # 2026-10-19 段名中性化（.ncguard→.ncx）时漏改这里 → 锁箱报
-    # 「段 .ncguard 不存在」→ 构建失败（CI 39176711044 实证）。
-    # ── 一级锁箱的段列表 ────────────────────────────────────────────
-    # ⚠️⚠️ 用【数组】而不是字符串拼接（2026-11-13 重构）：
-    #
-    #   此前是三段字符串拼接：
-    #     _SECTIONS=".ncx"
-    #     _SECTIONS=".nct,$_SECTIONS"          # → .nct,.ncx
-    #     _SECTIONS=".nct,.ncv,$_SECTIONS"     # → .nct,.ncv,.nct,.ncx  ← .nct 两次！
-    #   第二句已经把 .nct 加进去了，第三句又写死一遍前缀。
-    #
-    #   后果（实测）：
-    #     · .nct 被 RC4 加密两次 → 等于还原成明文
-    #     · MAC 输入把 .nct 密文拼了两遍
-    #   症状：ncg_head_unlock 返回 -11（MAC 失败）→ .ncx/.nct 保持密文
-    #        → 执行密文 → SIGILL，崩溃点落在 .ncx+0x8f78，完全不指向段列表。
-    #
-    #   改用数组后：每个段只在 append 处出现一次，顺序由 append 顺序决定，
-    #   不可能重复。若要加新段，只在下面 append 一处加。
-    #
-    # 段序必须与 nc_guard_boot.c 的 segs[] 严格一致：
-    #   0 .nct   第二套解释器（k_nct）
-    #   1 .ncv   第二套字节码（k_bc2）
-    #   2 .ncx   业务代码+壳（k_so）
-    #   3 .ncxr  签名表（k_so_r）
-    _SEC_ARR=()
-    # ── 2026-11-13：.ncv/.nct 不进锁箱（用户决定）──────────────────
-    # 收益/代价实测：
-    #   .ncv 128,533 B 加密 → APK 压后从 37KB 涨到 128KB（+91KB）
-    #   .nct 104,200 B 加密 → APK 压后从 45KB 涨到 104KB（+59KB）
-    #   加密段熵 8.0，zlib 完全压不动（100.0%），体积代价是硬开销。
-    #
-    # 而加密带来的强度增益接近于零，理由：
-    #   ① 解释器不是秘密：Amice 开源，vmp-profile-func/runtime.vm 就在
-    #      公开仓库里，攻击者抄一份即可，不需要逆你的。
-    #   ② 解释器必须能执行 → 运行期必然在内存里明文（解密后 mprotect RX），
-    #      frida dump 一次就有。加密只在"静态读 so"这条路上有效。
-    #   ③ 五段共用同一 master：攻破一次五个全开。加密收益是"一次性"的，
-    #      体积代价是"线性"的 —— 多项加密的边际收益递减。
-    #
-    # 字节码（.ncv）的强度来自 VMP（理解成本），不来自加密（获取成本）。
-    # 所以这两个段保持明文，跟着 .rodata/.text 走正常压缩。
-    #
-    # ⚠️ 保留加密能力的段：.ncx / .ncxr / .ncxh（体积小、且是"判定逻辑"
-    #    本身 —— 那才是静态改包的目标）。
-    #
-    # ① .nct = 消费方第二套 VMP 的【解释器】
-    #   ⚠️ 必须排最前：.ncx 里的 wrapper 第一条就 bl 到解释器；若 .nct 尚未
-    #      解密 → 执行密文 → SIGILL（2026-11-12 实测，崩溃点在 .ncx 段内）。
-    #      而 k_nct 只需 master（.ncxhr 已解），与 .ncx 无依赖，先解不循环。
-    #   ⚠️ 解释器是代码，解密后按 RX 处理（由 is_code/SHF_EXECINSTR 决定）。
-    if readelf -SW "$so" 2>/dev/null | grep -q '\.nct'; then
-      echo "  [lock] 发现 .nct（消费方 VMP 解释器段）—— 不加密（体积/收益不划算）"
-    else
-      echo "  [lock] 未发现 .nct —— 本次构建没有第二套 VMP 解释器" >&2
-    fi
-    # ② .ncv = 消费方第二套的【VM 字节码】
-    #   字节码是每包独有的业务逻辑，比解释器更值得保护（解释器是通用 VM 规则）。
-    #   ⚠️ 不能与第一套共用段名：两套链接进同一个 so，同名会混淆 →
-    #      第一套解释器按 adr 偏移找到第二套的表 → 寄存器读垃圾 → SIGSEGV。
-    #      第一套专用 .ncq(字节码)/.ncs(表)，第二套专用 .ncv/.ncw。
-    if readelf -SW "$so" 2>/dev/null | grep -q '\.ncv'; then
-      echo "  [lock] 发现 .ncv（消费方 VM 字节码段）—— 不加密（体积/收益不划算）"
-    else
-      echo "  [lock] 未发现 .ncv —— 本次构建没有第二套 VMP 字节码" >&2
-    fi
-    # ③ .ncx = 业务代码 + VMP 壳（一直都有）
-    _SEC_ARR+=(".ncx")
-    # ④ .ncxr = 签名表（可选）
-    if readelf -SW "$so" 2>/dev/null | grep -q '\.ncxr'; then
-      _SEC_ARR+=(".ncxr")
-    else
-      echo "  [lock] ⚠️ 未发现 .ncxr 段（NC_GUARD_SECTIONED 未定义？）" >&2
-      echo "  [lock]    → 签名判定函数已加密，但 SIG_SALT/SIG_HASH_STORED 仍在明文" >&2
-    fi
-    _SECTIONS=$(IFS=,; echo "${_SEC_ARR[*]}")
-    echo "  [lock] 锁箱段序: $_SECTIONS"
-    # ⚠️ 断言：段名不得重复。
-    #    2026-11-13 的 SIGILL 就是段名重复导致的（.nct 被加密两次 =
-    #    RC4 两次还原成明文 + MAC 拼两遍），而症状完全不指向段列表。
-    #    数组写法已从根上避免，这条断言是第二道保险（有人再改回字符串拼接时）。
-    _DUP=$(printf '%s\n' "${_SEC_ARR[@]}" | sort | uniq -d)
-    if [[ -n "$_DUP" ]]; then
-      echo "❌ 锁箱段列表有重复段名: $_DUP" >&2
-      echo "   → 重复加密 = RC4 两次还原成明文；MAC 也会拼错" >&2
-      echo "   → 症状是解锁返回 -11 + 执行密文 SIGILL，不指向这里" >&2
-      exit 1
-    fi
-    python3 "$GUARD_SRC/so-section-lock.py" "$so" "$so" \
-      --section "$_SECTIONS" --from-apk "$IN_APK" \
-      2>&1 | sed 's/^/  [lock] /' || {
-      echo "❌ .ncx 锁箱失败（段未标记？cert/包名提取失败？）——so 静态加固未生效" >&2
-      exit 1
-    }
-    # 二级锁箱（2026-10-18 自解谜）：把 unlock 本体也锁进 .ncxh。
-    # ⚠️ 顺序有依赖：必须先跑一级再跑二级。原因是一级会改 .ncx 内容，
-    #    而二级要锁的 .ncxh 是另一个段，本无先后；但若二级先跑，
-    #    unlock 本体已变密文，此时一级锁箱器本身不依赖 unlock（纯 Python
-    #    读盘），所以其实可交换 —— 但保持"先业务后本体"更易读。
-    # ⚠️ 二级失败必须 fail-fast：stub 见 slot 无 magic 会静默放行，
-    #    head 段保持明文 → 自解谜没发生 → 静态攻击者照旧读 unlock 本体。
-    #    那种"以为防了其实没防"的静默降级正是本机制最该避免的。
-    # ── 字符串段（.ncxs）加密（2026-11-28）─────────────────────────
-    # 只加密【显式标记】的字符串，不碰 .rodata —— 用户约束：
-    # 「不能大量加密（否则无法利用压缩）」。
-    #   整段 .rodata 加密(134KB) → zlib +242%，APK 涨 95KB
-    #   只加密字符串(4.7KB)      → +4.3%，APK 涨 1.7KB
-    #
-    # ⚠️ 必须在【一级锁箱之后】：需要 master，而 master 由 lock() 写进
-    #    .ncxhr。这里从产物里读回来（不解析日志 —— 日志格式会变）。
-    # ⚠️ 必须在【二级锁箱之前或之后都行】（改的是不同段），但放在
-    #    lock-head 之前更整齐：lock-head 失败时能早一点失败。
-    # ⚠️ 段不存在 = 本产物不用字符串加密，锁箱器会打印"跳过"并返回 0。
-    #    那是合法状态，不能当错误。
-    if readelf -SW "$so" 2>/dev/null | grep -q '\.ncxs'; then
-      _MASTER_HEX=$(python3 - "$so" <<'PYEOF'
-import struct, sys
-d = open(sys.argv[1], 'rb').read()
-sh = struct.unpack_from('<Q', d, 0x28)[0]
-es = struct.unpack_from('<H', d, 0x3a)[0]
-en = struct.unpack_from('<H', d, 0x3c)[0]
-si = struct.unpack_from('<H', d, 0x3e)[0]
-def hdr(i): return struct.unpack_from('<IIQQQQ', d, sh + i * es)
-so = hdr(si)[4]
-for i in range(en):
-    f = hdr(i)
-    n = d[so + f[0]: d.index(b'\0', so + f[0])].decode('latin1')
-    if n == '.ncxhr':
-        print(d[f[4]:f[4] + 32].hex())
-        break
-PYEOF
-)
-      if [[ -n "$_MASTER_HEX" ]]; then
-        python3 "$GUARD_SRC/so-section-lock.py" "$so" "$so" --strsec \
-          --master-hex "$_MASTER_HEX" --from-apk "$IN_APK" \
-          2>&1 | sed 's/^/  [strsec] /' || {
-          echo "❌ .ncxs 字符串段加密失败 —— 段存在却没加密，明文会留在产物里" >&2
-          exit 1
-        }
-      else
-        echo "❌ 取不到 master（.ncxhr 段缺失？）—— .ncxs 无法加密" >&2
-        exit 1
-      fi
-    else
-      echo "  [strsec] 无 .ncxs 段 —— 本产物不启用字符串加密（跳过）"
-    fi
-
-    python3 "$GUARD_SRC/so-section-lock.py" "$so" "$so" --lock-head \
-      --from-apk "$IN_APK" \
-      2>&1 | sed 's/^/  [lock2] /' || {
-      echo "❌ 二级锁箱失败（.ncxh 未标记？符号被 strip？）——unlock 本体仍可静态读取" >&2
-      exit 1
-    }
-    # ── 元数据清理（2026-11-02）：段与锁箱全部完成后才做 ──────────
-    # 删 .eh_frame / .eh_frame_hdr / .comment / .debug_*
-    #
-    # 为什么必须放在【最后】：
-    #   objcopy 会重写 ELF 文件。前面 lock/lock_head 已经往 .nck/.ncks
-    #   槽里写了链接期 sh_addr，若 objcopy 挪动它们，运行期基址计算全错。
-    #   实测确认 --remove-section 对本产物【不改任何 sh_addr/sh_offset】，
-    #   但顺序上仍放在最后最安全（不需要这个前提成立）。
-    #
-    # 删的价值（实测审计）：
-    #   .eh_frame 含 709 个 FDE，每条给出一个函数的精确起止地址 ——
-    #   加密了 6 个段，但异常表把 .ncx 里 15 个函数、.ncxh 里 8 个函数
-    #   的位置与大小全列出来了。
-    #   .comment 含 clang 18.0.4 完整版本串 + LLVM commit + PGO/BOLT/LTO
-    #   配置（这一项在 CI 上已失效三个月，见 protect.sh 上文 objcopy 注释）。
-    #
-    # 代价（如实）：失去 C++ 异常栈回溯。nc_guard/sig_check 全是 C，
-    # dex2c 产物的异常用 EX_LandingPad + 显式 goto 分发，不依赖 .eh_frame。
-    # 崩溃时 tombstone 的 backtrace 会残缺 —— 排障时用未清理的中间产物。
-    python3 "$GUARD_SRC/so-section-lock.py" "$so" "$so" --strip-meta \
-      2>&1 | sed 's/^/  [meta] /' || {
-      echo "❌ 元数据清理失败 —— 产物将泄露函数边界与工具链指纹" >&2
-      exit 1
-    }
-  done
+  _stage_lock_so
 fi
 
 # 锁箱后的体积：与"编译后"对照，能看出锁箱/元数据清理对大小的影响。

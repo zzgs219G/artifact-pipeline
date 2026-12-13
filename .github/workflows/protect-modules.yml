@@ -339,6 +339,14 @@ jobs:
       # （SMALI_DIR_RE 6 份、AXML 解析 3 份都是这么发现的）。
       # ⚠️ 不断言"必须为 0"：有重复 ≠ 该合并（判断见 AGENTS.md §2.9）。
       #    这里只跑一遍确认工具本身不崩，并打印当前分布。
+      # protect.sh 抽出的阶段函数单独测试（2026-12-13）
+      # 这是「抽函数」唯一真实的收益：那 214 行守卫逻辑此前只能靠跑完整条
+      # 流水线验证（5~10 分钟），现在 10 毫秒就能构造「该红的输入」断言它真的红。
+      # 纯 bash + 假标记器/假注入器，无外部依赖。
+      - name: protect.sh 阶段函数（抽取后可测性）
+        if: steps.scope.outputs.code == 'true'
+        run: bash scripts/pipelines/tests/test-stage-functions.sh
+
       - name: 重复代码扫描（工具自检 + 分布打印）
         if: steps.scope.outputs.code == 'true'
         run: python3 scripts/dev/find-duplicates.py
