@@ -199,6 +199,7 @@ def main(argv):
     ap.add_argument('apk_dir')
     ap.add_argument('--limit', type=int, default=0, help='只跑前 N 个')
     ap.add_argument('--json', help='把明细写到这个文件')
+    ap.add_argument('--expect', help='基线 JSON：实际状态与之不符则退出码 1（CI 用）')
     a = ap.parse_args(argv)
 
     apktool_jar = find_apktool()
@@ -255,6 +256,62 @@ def main(argv):
         with open(a.json, 'w', encoding='utf-8') as f:
             json.dump(details, f, ensure_ascii=False, indent=1)
         log(f'\n明细已写 {a.json}')
+
+    # ── 基线比对（CI 用）────────────────────────────────────────────
+    #
+    # 为什么需要：只打印分布的话，"某天突然多了 3 个包跳过"没人会注意到 ——
+    # 构建照常绿。有了基线，状态一变就红。
+    #
+    # 基线只记 (apk, provider, loadlib, direct) 四个键；不记 loadlib_cls
+    # （那是诊断信息，改名不该导致红）。
+    if a.expect:
+        return _compare_expect(a.expect, details)
+    return 0
+
+
+def _compare_expect(expect_path, details):
+    """与基线逐包比对。任一包的任一状态不同 → 退出码 1。"""
+    try:
+        with open(expect_path, encoding='utf-8') as f:
+            base = json.load(f)
+    except (OSError, ValueError) as e:
+        log(f'❌ 读不到基线 {expect_path}: {e}')
+        return 1
+
+    KEYS = ('provider', 'loadlib', 'direct')
+    bmap = {x['apk']: x for x in base}
+    amap = {x['apk']: x for x in details}
+    bad = 0
+
+    log('')
+    log('═══ 基线比对 ═══')
+    for name in sorted(bmap):
+        b = bmap[name]
+        if name not in amap:
+            log(f'  ❌ {name}: 基线里有，本次没跑到')
+            bad += 1
+            continue
+        diffs = [(k, b.get(k), amap[name].get(k)) for k in KEYS
+                 if b.get(k) != amap[name].get(k)]
+        if diffs:
+            bad += 1
+            log(f'  ❌ {name}:')
+            for k, want, got in diffs:
+                log(f'       {k}: 基线={want!r} 实际={got!r}')
+        else:
+            log(f'  ✅ {name}')
+
+    extra = sorted(set(amap) - set(bmap))
+    if extra:
+        log(f'  ℹ️  新增包（基线里没有，不影响判定）: {extra}')
+
+    if bad:
+        log('')
+        log(f'❌ {bad} 个包的状态与基线不符 —— 注入器行为变了')
+        log('   若确认是新行为可接受，用 --json 重新生成基线并提交换掉')
+        return 1
+    log('')
+    log('✅ 全部与基线一致')
     return 0
 
 

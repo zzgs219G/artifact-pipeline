@@ -291,6 +291,29 @@ jobs:
         if: steps.scope.outputs.code == 'true'
         run: bash scripts/lib/tests/test-ensure-nox-version.sh
 
+      # 四层注入器的真实 APK 兼容性基线（2026-12-13）。
+      #
+      # 为什么值得进 CI（实测 4 秒）：注入器有大量「静默跳过」分支
+      # （no-method / no-local-register / missing / 已是 native），
+      # 全都只返回字符串、不报错，构建照常绿 —— 加固实际没做却没人知道。
+      #
+      # 用仓库里已有的 scripts/样本.apk（gitignore 白名单里那个，4.6MB），
+      # 不新增二进制夹具。基线 scripts/repack/tests/fixtures/inject-layers-baseline.json
+      # 记 (apk, provider, loadlib, direct) 四个状态；任一变化即红。
+      #
+      # 更换样本或确认新行为可接受时，重新生成基线：
+      #   python3 scripts/repack/audit-inject-layers.py <含样本的目录> --json /tmp/x.json
+      #   取 apk/provider/loadlib/direct 四键写进 baseline.json
+      - name: 四层注入器兼容性基线（真实 APK）
+        if: steps.scope.outputs.code == 'true'
+        run: |
+          set -euo pipefail
+          D=$(mktemp -d)
+          trap 'rm -rf "$D"' EXIT
+          cp scripts/样本.apk "$D/"
+          python3 scripts/repack/audit-inject-layers.py "$D" \
+            --expect scripts/repack/tests/fixtures/inject-layers-baseline.json
+
       # mark-native 同为冻结模块，历史 11 次事故（报错十/十三/三十九），
       # 此前只有 test-javacheck 的 [5b] 间接覆盖"native 壳跳过注入"一个点。
       - name: mark-native 壳替换（42 断言，纯 stdlib）
