@@ -25,21 +25,34 @@ DCC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                        '..', '..', 'tools', 'Dex2C')
 
 
+# ── 依赖加载：统一走 scripts/lib/lib-loader.py（2026-12-13 接入）─────────
+# ⚠️ 加载器无法自举，这几行是**唯一允许的重复**（详见 lib-loader.py 文末）。
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_ROOT = os.path.dirname(os.path.dirname(_HERE))
+
+
+def _load_by_path_bootstrap(path):
+    """把 lib-loader.py 自身加载进来（它不能用自己加载自己）。"""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('lib_loader', path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_LL = _load_by_path_bootstrap(os.path.join(_ROOT, 'scripts/lib/lib-loader.py'))
+_APK = _LL.import_by_path('apk_common',
+                          os.path.join(_ROOT, 'scripts/lib/apk-common.py'))
+
+
 def _ensure_dcc_dir():
-    """androguard 供应目录缺失时从 dex2c.zip 幂等解压（2026-10-21 起
-    供应源由 dcc.zip 换为 dex2c.zip，原 tools/dcc 已退役删除）。"""
-    dcc_dir = os.path.abspath(DCC_DIR)
-    if not os.path.isfile(os.path.join(dcc_dir, 'androguard', 'core', 'bytecodes', 'apk.py')):
-        ag_zip = os.path.normpath(os.path.join(dcc_dir, '..', 'dex2c.zip'))
-        if not os.path.isfile(ag_zip):
-            raise FileNotFoundError(f'dex2c 分发包缺失: {ag_zip}')
-        import zipfile
-        os.makedirs(os.path.dirname(dcc_dir), exist_ok=True)
-        with zipfile.ZipFile(ag_zip) as zf:
-            zf.extractall(os.path.dirname(dcc_dir))
-        if not os.path.isfile(os.path.join(dcc_dir, 'androguard', 'core', 'bytecodes', 'apk.py')):
-            raise FileNotFoundError(f'dex2c.zip 解压后缺 androguard: {dcc_dir}')
-    return dcc_dir
+    """androguard 供应目录缺失时从 dex2c.zip 幂等解压。
+
+    ⚠️ 2026-12-13：实现已合并到 scripts/lib/apk-common.py ——
+    此前 inject-loadlib / inject-javacheck / 本文件各写一份（3 份，
+    逻辑完全相同）。判据是「换个调用方，答案是否一样」= 一样 → 该统一。
+    """
+    return _APK.ensure_dcc_dir(DCC_DIR)
 
 
 def load_apk(apk_path):

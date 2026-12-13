@@ -139,6 +139,41 @@ with tempfile.TemporaryDirectory() as td:
     check('不足 8 字节 → None', M.read_manifest_text(td) is None)
     check('空目录 iter_smali_dirs → []', M.iter_smali_dirs(os.path.join(td, 'nope')) == [])
 
+print('\n═══ 8. ensure_dcc_dir（3 份副本合并，2026-12-13）═══')
+import zipfile as _zf
+with tempfile.TemporaryDirectory() as td:
+    # 已经解压好的情况 → 直接返回，不去碰 zip
+    ag = os.path.join(td, 'tools', 'Dex2C')
+    os.makedirs(os.path.join(ag, 'androguard', 'core', 'bytecodes'), exist_ok=True)
+    open(os.path.join(ag, 'androguard', 'core', 'bytecodes', 'apk.py'), 'w').close()
+    got = M.ensure_dcc_dir(ag)
+    check('已就绪 → 返回同一目录', got == os.path.abspath(ag), got)
+
+with tempfile.TemporaryDirectory() as td:
+    # 未解压 → 从 ../dex2c.zip 解出来（真解，验证幂等逻辑）
+    ag = os.path.join(td, 'tools', 'Dex2C')
+    os.makedirs(os.path.join(td, 'tools'), exist_ok=True)
+    zpath = os.path.join(td, 'tools', 'dex2c.zip')
+    with _zf.ZipFile(zpath, 'w') as z:
+        z.writestr('Dex2C/androguard/core/bytecodes/apk.py', '# stub')
+    got = M.ensure_dcc_dir(ag)
+    check('未就绪 → 解压成功', os.path.isfile(
+        os.path.join(got, 'androguard', 'core', 'bytecodes', 'apk.py')))
+    # 再调一次：不应重复解压（幂等）
+    mtime = os.path.getmtime(os.path.join(got, 'androguard', 'core', 'bytecodes', 'apk.py'))
+    M.ensure_dcc_dir(ag)
+    check('幂等：重复调用不覆盖', os.path.getmtime(
+        os.path.join(got, 'androguard', 'core', 'bytecodes', 'apk.py')) == mtime)
+
+with tempfile.TemporaryDirectory() as td:
+    # zip 缺失 → 必须抛（不返回 None）
+    ag = os.path.join(td, 'tools', 'Dex2C')
+    try:
+        M.ensure_dcc_dir(ag)
+        check('缺 dex2c.zip 抛 FileNotFoundError', False, '没抛')
+    except FileNotFoundError:
+        check('缺 dex2c.zip 抛 FileNotFoundError', True)
+
 print('\n' + '─' * 50)
 print(f'通过 {_pass}，失败 {_fail}')
 sys.exit(0 if _fail == 0 else 1)

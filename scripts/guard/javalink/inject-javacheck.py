@@ -78,20 +78,13 @@ _AG_DIR = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__
                                         '..', '..', '..', 'tools', 'Dex2C'))
 
 
+
 def _ensure_dcc_dir():
-    """androguard 供应目录缺失时从 dex2c.zip 幂等解压（2026-10-21 起
-    供应源由 dcc.zip 换为 dex2c.zip，原 tools/dcc 已退役删除）。"""
-    if not os.path.isfile(os.path.join(_AG_DIR, 'androguard', 'core', 'bytecodes', 'apk.py')):
-        ag_zip = os.path.normpath(os.path.join(_AG_DIR, '..', 'dex2c.zip'))
-        if not os.path.isfile(ag_zip):
-            raise FileNotFoundError(f'dex2c 分发包缺失: {ag_zip}')
-        import zipfile
-        os.makedirs(os.path.dirname(_AG_DIR), exist_ok=True)
-        with zipfile.ZipFile(ag_zip) as zf:
-            zf.extractall(os.path.dirname(_AG_DIR))
-        if not os.path.isfile(os.path.join(_AG_DIR, 'androguard', 'core', 'bytecodes', 'apk.py')):
-            raise FileNotFoundError(f'dex2c.zip 解压后缺 androguard: {_AG_DIR}')
-    return _AG_DIR
+    """androguard 供应目录缺失时从 dex2c.zip 幂等解压。
+
+    ⚠️ 2026-12-13：实现合并到 apk-common.py（原 3 份副本之一）。
+    """
+    return _apk_common.ensure_dcc_dir(_AG_DIR)
 
 
 # ───────────────────────── Manifest 解析 ─────────────────────────

@@ -157,3 +157,39 @@ def read_manifest_text(decompiled_dir, load_axml_printer=None):
     except Exception:
         return None
     return out.decode('utf-8', 'replace') if isinstance(out, bytes) else str(out)
+
+# ── androguard 供应目录（dex2c.zip 幂等解压）──────────────────────────
+#
+# 2026-12-13 合并：此前 inject-loadlib / make-filter-from-apk /
+# inject-javacheck 各写一份（3 份，逻辑完全相同 —— "换个调用方答案一样"，
+# 属该统一的类型）。
+#
+# ⚠️ 与「刻意不统一」的区别：find_smali_file 有 5 份但**语义不同**
+#    （容错无分号 / 全树遍历 / 生成器），那是必要策略差异，不合并。
+#    判据只有一条：**换个调用方，答案是否完全一样**。
+
+def ensure_dcc_dir(ag_dir):
+    """androguard 供应目录缺失时从 ../dex2c.zip 幂等解压，返回该目录。
+
+    ag_dir: androguard 所在目录（各调用方算出的 _AG_DIR / DCC_DIR）。
+    ⚠️ 为什么由调用方传入而不是算死：不同脚本相对仓库根的层级不同，
+       硬编码会算错 —— 这正是原来 3 份副本各自的 _AG_DIR 差异来源。
+
+    失败抛 FileNotFoundError（**不返回 None**）—— 这不是"可选依赖"，
+    缺了就必须红（与 lib-loader.py 的 fail-fast 纪律一致）。
+    """
+    dcc_dir = os.path.abspath(ag_dir)
+    probe = os.path.join(dcc_dir, 'androguard', 'core', 'bytecodes', 'apk.py')
+    if os.path.isfile(probe):
+        return dcc_dir
+
+    ag_zip = os.path.normpath(os.path.join(dcc_dir, '..', 'dex2c.zip'))
+    if not os.path.isfile(ag_zip):
+        raise FileNotFoundError(f'dex2c 分发包缺失: {ag_zip}')
+    import zipfile
+    os.makedirs(os.path.dirname(dcc_dir), exist_ok=True)
+    with zipfile.ZipFile(ag_zip) as zf:
+        zf.extractall(os.path.dirname(dcc_dir))
+    if not os.path.isfile(probe):
+        raise FileNotFoundError(f'dex2c.zip 解压后缺 androguard: {dcc_dir}')
+    return dcc_dir
