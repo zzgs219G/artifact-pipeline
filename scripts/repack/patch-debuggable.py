@@ -30,8 +30,17 @@
 退出码: 0=已改写 / 已是 false / 属性不存在（三者都算成功）
         1=解析失败或类型异常（不可恢复）
 """
+import os
 import struct
 import sys
+
+# ⚠️ AXML 解析走单一真相（2026-12-13：此前本文件与
+# patch-debuggable / uncheck/axml_edit 各写一份，行级扫描发现 33 个重复块）
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_ROOT = os.path.dirname(os.path.dirname(_HERE))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+from scripts.lib import axml_read as _AX   # noqa: E402
 
 RES_STRING_POOL_TYPE = 0x0001
 RES_XML_START_ELEMENT_TYPE = 0x0102
@@ -39,43 +48,6 @@ ATTR_TYPE_BOOLEAN = 0x12
 STRING_POOL_UTF8_FLAG = 0x100
 
 
-def _iter_chunks(data):
-    """遍历 AXML 顶层 chunk，yield (offset, type, size)。"""
-    off = 8  # 跳过 ResXMLTree_header(8)
-    n = len(data)
-    while off + 8 <= n:
-        ctype, _hsize, csize = struct.unpack_from('<HHI', data, off)
-        if csize < 8 or off + csize > n:
-            break
-        yield off, ctype, csize
-        off += csize
-
-
-def _parse_string_pool(data, off):
-    """解析字符串池，返回 (utf8: bool, strings: list[str])。"""
-    _ctype, _hsize, _size = struct.unpack_from('<HHI', data, off)
-    strcount, _stylecount, flags = struct.unpack_from('<III', data, off + 8)
-    strstart, _stylestart = struct.unpack_from('<II', data, off + 20)
-    utf8 = bool(flags & STRING_POOL_UTF8_FLAG)
-    offsets = struct.unpack_from(f'<{strcount}I', data, off + 28)
-    base = off + strstart
-    strings = []
-    for o in offsets:
-        p = base + o
-        if utf8:
-            _u16len = data[p]; p += 1
-            if _u16len & 0x80:
-                _u16len = ((_u16len & 0x7F) << 8) | data[p]; p += 1
-            n = data[p]; p += 1
-            if n & 0x80:
-                n = ((n & 0x7F) << 8) | data[p]; p += 1
-            strings.append(data[p:p + n].decode('utf-8', 'replace'))
-        else:
-            n = data[p] | (data[p + 1] << 8); p += 2
-            if n & 0x8000:
-                n = ((n & 0x7FFF) << 16) | (data[p] | (data[p + 1] << 8)); p += 2
-            strings.append(data[p:p + n * 2].decode('utf-16-le', 'replace'))
-    return utf8, strings
 
 
 def patch_manifest(path):
@@ -87,14 +59,16 @@ def patch_manifest(path):
     if data[:4] != b'\x03\x00\x08\x00':
         raise ValueError('不是二进制 AXML（头 4 字节应为 03 00 08 00）')
 
-    pool = None
-    for off, ctype, _size in _iter_chunks(data):
-        if ctype == RES_STRING_POOL_TYPE:
-            pool = _parse_string_pool(data, off)
+    # ⚠️ 2026-12-13：解析走 scripts/lib/axml-read.py（单一真相）。
+    #    旧实现在本文件里自己写 _iter_chunks/_parse_string_pool，
+    #    与 patch-extractnativelibs 行级重复 33 块。
+    strings = None
+    for (ctype, off, _hs, _sz) in _AX.iter_chunks(data, strict=False):
+        if ctype == _AX.RES_STRING_POOL_TYPE:
+            strings = _AX.read_string_pool(data, off)
             break
-    if pool is None:
+    if strings is None:
         raise ValueError('AXML 中未找到字符串池')
-    _utf8, strings = pool
 
     name_idx = None
     for i, s in enumerate(strings):
@@ -107,7 +81,7 @@ def patch_manifest(path):
         return 0, '字符串池无 debuggable 条目（未设置 = 默认 false，无需改写）'
 
     hits = []
-    for off, ctype, _size in _iter_chunks(data):
+    for (ctype, off, _hs, _sz) in _AX.iter_chunks(data, strict=False):
         if ctype != RES_XML_START_ELEMENT_TYPE:
             continue
         base = off + 16

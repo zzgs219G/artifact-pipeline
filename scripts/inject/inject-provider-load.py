@@ -109,23 +109,20 @@ def get_package_name(manifest_path):
 
 
 def install_class(decompiled_dir, apk_path=None):
-    """把 ProviderInit.smali 落到合适的 smali 目录。返回落点。"""
-    if not os.path.isfile(STUB_SMALI):
-        raise SystemExit(f'❌ 缺 {STUB_SMALI}\n'
-                         f'   先跑 scripts/guard/javalink/build-guard.sh 生成')
-    dc = _load_dex_capacity()
-    # ProviderInit 只有 8 个方法（onCreate + 5 抽象 + 构造），need 给 16 留余量
-    target_dir = dc.pick_target_dir(decompiled_dir, 16, apk_path)
-    target_root = os.path.join(decompiled_dir, target_dir)
+    """把类文件落到合适的 smali 目录。返回落点。
 
-    dst_dir = os.path.join(target_root, os.path.dirname(CLASS_FILE))
-    os.makedirs(dst_dir, exist_ok=True)
-    dst = os.path.join(dst_dir, os.path.basename(CLASS_FILE))
-    with open(STUB_SMALI, encoding='utf-8') as fp:
-        src = fp.read()
-    with open(dst, 'w', encoding='utf-8') as fp:
-        fp.write(src)
-    return dst
+    ⚠️ 实现走 scripts/lib/apk-common.py（2026-12-13 合并 —— 本文件与另一个
+       注入器的 install_class 曾逐行重复 6 块，差异只有类文件路径与 need）。
+
+    落点选择复用 dex-capacity.pick_target_dir，不自己挑「序号最大」：
+    序号最大 ≠ 最空。真实大型包 classes.dex 常贴顶（65519/65536），
+    随手塞进去会炸 "Unsigned short value out of range: 65536"（报错五十九）。
+    """
+    dc = _load_dex_capacity()
+    return apk.install_smali_class(
+        decompiled_dir, STUB_SMALI, CLASS_FILE,
+        need_methods=16, apk_path=apk_path,
+        pick_target_dir=dc.pick_target_dir)
 
 
 def find_loader_smali(decompiled_dir):

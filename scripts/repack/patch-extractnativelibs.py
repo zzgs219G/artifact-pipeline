@@ -19,52 +19,23 @@
     patch-extractnativelibs.py <解包目录>/AndroidManifest.xml
 退出码: 0=已改写或已是 true; 1=解析失败/属性不存在等不可恢复错误
 """
+import os
 import struct
 import sys
+
+# ⚠️ AXML 解析走单一真相（2026-12-13：此前本文件与
+# patch-debuggable / uncheck/axml_edit 各写一份，行级扫描发现 33 个重复块）
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_ROOT = os.path.dirname(os.path.dirname(_HERE))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+from scripts.lib import axml_read as _AX   # noqa: E402
 
 RES_STRING_POOL_TYPE = 0x0001
 RES_XML_START_ELEMENT_TYPE = 0x0102
 ATTR_TYPE_BOOLEAN = 0x12
 STRING_POOL_UTF8_FLAG = 0x100
 
-
-def _parse_string_pool(data, off):
-    """解析字符串池,返回 (utf8: bool, strings: list[str])。"""
-    _ctype, _hsize, _size = struct.unpack_from('<HHI', data, off)
-    strcount, _stylecount, flags = struct.unpack_from('<III', data, off + 8)
-    strstart, _stylestart = struct.unpack_from('<II', data, off + 20)
-    utf8 = bool(flags & STRING_POOL_UTF8_FLAG)
-    offsets = struct.unpack_from(f'<{strcount}I', data, off + 28)
-    base = off + strstart
-    strings = []
-    for o in offsets:
-        p = base + o
-        if utf8:
-            # u16len(可能 2 字节) + u8 len + 数据
-            _u16len = data[p]; p += 1
-            if _u16len & 0x80:
-                _u16len = ((_u16len & 0x7F) << 8) | data[p]; p += 1
-            n = data[p]; p += 1
-            if n & 0x80:
-                n = ((n & 0x7F) << 8) | data[p]; p += 1
-            strings.append(data[p:p + n].decode('utf-8', 'replace'))
-        else:
-            n = struct.unpack_from('<H', data, p)[0]; p += 2
-            if n & 0x8000:
-                n = ((n & 0x7FFF) << 16) | struct.unpack_from('<H', data, p)[0]
-                p += 2
-            strings.append(data[p:p + 2 * n].decode('utf-16-le', 'replace'))
-    return utf8, strings
-
-
-def _iter_chunks(data):
-    off = 8  # 跳过文件头(ResChunk_header)
-    while off + 8 <= len(data):
-        ctype, _hsize, size = struct.unpack_from('<HHI', data, off)
-        if size < 8 or off + size > len(data):
-            return
-        yield off, ctype, size
-        off += size
 
 
 def patch_manifest(path):
@@ -78,13 +49,16 @@ def patch_manifest(path):
 
     # 1. 找字符串池,建立 name -> 索引 反查
     pool = None
-    for off, ctype, size in _iter_chunks(data):
-        if ctype == RES_STRING_POOL_TYPE:
-            pool = _parse_string_pool(data, off)
+    # ⚠️ 2026-12-13：解析走 scripts/lib/axml-read.py（单一真相）。
+    #    新 API 的元组顺序是 (ctype, off, hsize, size)，与旧的本文件
+    #    实现 (off, ctype, size) 不同 —— 这里已按新顺序取。
+    strings = None
+    for (ctype, off, _hs, _sz) in _AX.iter_chunks(data, strict=False):
+        if ctype == _AX.RES_STRING_POOL_TYPE:
+            strings = _AX.read_string_pool(data, off)
             break
-    if pool is None:
+    if strings is None:
         raise ValueError('AXML 中未找到字符串池')
-    _utf8, strings = pool
     name_idx = None
     for i, s in enumerate(strings):
         if s == 'extractNativeLibs':
@@ -97,8 +71,8 @@ def patch_manifest(path):
     # 2. 找所有 START_ELEMENT,在其中定位 name 索引 == name_idx 的 attribute
     NO_INDEX = 0xFFFFFFFF
     hits = []  # (attr 绝对偏移, type, data)
-    for off, ctype, size in _iter_chunks(data):
-        if ctype != RES_XML_START_ELEMENT_TYPE:
+    for (ctype, off, _hs, _sz) in _AX.iter_chunks(data, strict=False):
+        if ctype != _AX.RES_XML_START_ELEMENT_TYPE:
             continue
         base = off + 16
         attr_start, attr_size, attr_count = struct.unpack_from('<HHH', data, base + 8)

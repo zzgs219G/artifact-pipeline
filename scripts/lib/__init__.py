@@ -61,6 +61,7 @@
     smali_params  lib-smali-params.py  参数寄存器计算
     loader     lib-loader.py       按路径导入（bootstrap 用）
     apk        apk-common.py       APK 目录操作（smali 目录/类查找/AXML/androguard）
+    axml_read  axml-read.py        二进制 AXML **读取**（chunk/字符串池/元素）
 """
 import importlib.util as _importlib_util
 import os as _os
@@ -74,6 +75,8 @@ _ALIASES = {
     'smali_params': 'lib-smali-params.py',
     'loader': 'lib-loader.py',
     'apk': 'apk-common.py',
+    'axml_read': 'axml-read.py',
+    'zip_format': 'zip-format.py',
 }
 
 

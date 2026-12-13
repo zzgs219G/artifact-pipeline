@@ -193,3 +193,46 @@ def ensure_dcc_dir(ag_dir):
     if not os.path.isfile(probe):
         raise FileNotFoundError(f'dex2c.zip 解压后缺 androguard: {dcc_dir}')
     return dcc_dir
+
+# ── smali 类文件落盘（2026-12-13 合并）──────────────────────────────
+#
+# 此前 inject-direct-load / inject-provider-load 各写一份 install_class，
+# 结构逐行相同（只有类文件路径与 need 不同）。行级扫描测到 6 个重复块。
+# 判据「换个调用方答案是否一样」→ 一样（抽出来只多两个参数）→ 该统一。
+
+def install_smali_class(decompiled_dir, stub_smali, class_file,
+                        need_methods, apk_path=None, pick_target_dir=None):
+    """把 stub_smali 落进 dex 容量允许的某个 smali 目录，返回目标路径。
+
+    Args:
+        decompiled_dir:   apktool 解包目录
+        stub_smali:       源 smali 路径（build-guard.sh 生成）
+        class_file:       目标相对路径，如 'com/android/support/loader/X.smali'
+        need_methods:     本类占用的方法数（给 dex-capacity 选落点用）
+        apk_path:         原 APK（让 dex-capacity 读真实方法数）
+        pick_target_dir:  选落点的函数（默认从 dex-capacity 动态加载）
+
+    Raises:
+        SystemExit: stub_smali 不存在（提示先跑 build-guard.sh）
+
+    ⚠️ 为什么 need_methods 由调用方传：LoaderInit 约 30 个方法、
+       ProviderInit 约 8 个 —— 给多了会误判「装不下」，给少了会撑爆 dex。
+    """
+    if not os.path.isfile(stub_smali):
+        raise SystemExit(f'❌ 缺 {stub_smali}\n'
+                         f'   先跑 scripts/guard/javalink/build-guard.sh 生成')
+
+    if pick_target_dir is None:
+        # 延迟到调用点提供：lib 层不依赖 dex-capacity（那是上层模块）
+        raise ValueError('install_smali_class 需要 pick_target_dir 参数')
+
+    target_dir = pick_target_dir(decompiled_dir, need_methods, apk_path)
+    target_root = os.path.join(decompiled_dir, target_dir)
+    dst_dir = os.path.join(target_root, os.path.dirname(class_file))
+    os.makedirs(dst_dir, exist_ok=True)
+    dst = os.path.join(dst_dir, os.path.basename(class_file))
+    with open(stub_smali, encoding='utf-8') as fp:
+        src = fp.read()
+    with open(dst, 'w', encoding='utf-8') as fp:
+        fp.write(src)
+    return dst

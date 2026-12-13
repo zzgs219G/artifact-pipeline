@@ -299,6 +299,26 @@ jobs:
         if: steps.scope.outputs.code == 'true'
         run: python3 scripts/lib/tests/test_lib_package.py
 
+      # AXML 读取（2026-12-13）：此前 patch-debuggable / patch-extractnativelibs /
+      # axml_edit 三处各写一份解析，行级扫描测到 33 个重复块。抽出后钉住行为 ——
+      # AXML 解析错了是「静默错结论」（读到错的属性值而不报错）。
+      - name: AXML 读取原语（chunk/字符串池/元素）
+        if: steps.scope.outputs.code == 'true'
+        run: python3 scripts/lib/tests/test_axml_read.py
+
+      # ZIP 格式（2026-12-13）：partial-reuse / zip-reuse 各写一份 ZIP 底层序列化
+      # （10 个重复块）。★ 重点覆盖 find_eocd —— comment 里可以有假 EOCD 签名，
+      # 朴素 rfind 会命中（两个脚本历史实现都这么写的）。
+      - name: ZIP 格式原语（含 comment 假 EOCD 回归）
+        if: steps.scope.outputs.code == 'true'
+        run: python3 scripts/lib/tests/test_zip_format.py
+
+      # 两个 AXML 原位改写脚本此前**没有独立测试**，却都在生产流水线里
+      # （lib-repack.sh:82 / :283）。用真实 manifest 做夹具钉住行为。
+      - name: AXML 属性改写（extractNativeLibs / debuggable）
+        if: steps.scope.outputs.code == 'true'
+        run: python3 scripts/repack/tests/test_patch_axml_attr.py
+
       # ensure_nox 的换版幂等（2026-12-12 事故）：旧实现只判
       # 「nc_guard_layout.h 在不在」，换 zip 后旧解压产物还在就**静默用旧包**
       # —— 换 v0.9.90 后真机日志始终缺 U20，查两轮才发现包没换。

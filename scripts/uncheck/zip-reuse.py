@@ -56,13 +56,22 @@ ZIP 只规定「每个条目由 [local header + 数据] 描述，offset 记录�
 python3 zip-reuse.py <已含业务补丁的apk（不含origin）> <输出apk>
 ```
 """
+import os
 import struct
 import sys
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_ROOT = os.path.dirname(os.path.dirname(_HERE))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+from scripts.lib import zip_format as _ZF   # noqa: E402
 import zipfile
 import zlib
 
-LFH_SIG = b'PK\x03\x04'
-EOCD_SIG = b'PK\x05\x06'
+# ⚠️ 2026-12-13：ZIP 常量与序列化走 scripts/lib/zip-format.py
+# （本文件与另一个 reuse 脚本行级重复 10 块，全是 ZIP 底层格式）
+LFH_SIG = _ZF.LFH_SIG
+EOCD_SIG = _ZF.EOCD_SIG
 ORIGIN_NAME = 'assets/nc_sigfix/origin.apk'
 
 
@@ -274,7 +283,7 @@ def verify(out_apk, origin_name=ORIGIN_NAME):
         data = f.read()
 
     # ── 手工解析中央目录 ─────────────────────────────────────────────
-    eocd_off = data.rfind(EOCD_SIG)
+    eocd_off = _ZF.find_eocd(data)   # 健壮版：跳过 comment 里的假签名
     if eocd_off < 0:
         return ['找不到 EOCD']
     total = struct.unpack('<H', data[eocd_off + 10:eocd_off + 12])[0]
