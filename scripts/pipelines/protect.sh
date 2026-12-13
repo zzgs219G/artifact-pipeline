@@ -3316,75 +3316,6 @@ elif [[ $WANT_SIGCHECK -eq 1 || $WANT_ENVCHECK -eq 1 ]]; then
   fi
 fi
 
-# ── 第三层兜底：直接调用 System.load + 字符串加密（2026-12-10 建，12-12 改直调）──
-#
-# 为什么独立：四层互相不依赖。攻击者删掉 dex 直调（①）、抹掉 ELF 依赖（②），
-# 仍然有这一层在 onCreate 里加载。反之亦然。
-#
-# ⚠️ 本层【直接调用】System.load(绝对路径)，**不能反射**（2026-12-12 真机）：
-#    反射时栈顶是 java.lang.reflect.Method（core-oj.jar 的类）→ ART 选 APEX ns
-#    → JNI_OnLoad 的 RegisterNatives 找不到 NcLink → JNI_ERR → kill() → 崩。
-#    直接调用时栈顶是本类 → App 的 clns-* ns → 成功。
-#    开关名里的 REFLECT / 脚本名里的 reflect 都是历史遗留，勿据此推断实现。
-#
-# ⚠️ 与 NC_HIDE_LOAD 可以同时开：nc 已被 DT_NEEDED 带起来时，本层进来先查
-# /proc/self/maps，已映射就直接打「⏭️ 跳过」返回，不会重复 load。
-#
-# ⚠️ 注入的类名是 com.android.support.loader.LoaderInit（中性名）。
-# 曾用 com.nc.loader.ReflectLoad，实测 Lcom/nc/loader/ReflectLoad; 里的
-# "nc" 会留在 dex 字符串池里，grep 直接命中 —— 白做。
-if [[ "$NC_DIRECT_LOAD" == "1" ]]; then
-  echo ""
-  echo "🕵️ NC_DIRECT_LOAD=1：注入第三层兜底（直调 System.load + 字符串加密）"
-  # ⚠️ 失败是否致命：取决于"本来该不该有注入点"。
-  #   本次跑的是有 so 的组合（sigcheck/envcheck/dex2c 任一）→ 必然有
-  #   LAUNCHER Activity，注入失败是真缺口 → 必须红。
-  #   纯 dex 组合（如只勾 stringenc 的 Java 桩）→ 本来就不该有这一层 → 跳过。
-  #
-  # 为什么不一刀切 exit 1：test-packer.sh 的桩环境用一个假 manifest
-  # （内容只有 "x"）跑 --packer，解析不出 LAUNCHER 是**预期行为**，
-  # 一刀切会让那个测试红（实测踩过）。
-  _rl_rc=0
-  python3 "$ROOT/scripts/inject/inject-direct-load.py" "$WORK/decompiled" || _rl_rc=$?
-  if [[ $_rl_rc -ne 0 ]]; then
-    # ⚠️ 2026-12-13 重写：原来是「有 so 就 exit 1」。那个假设是错的。
-    #
-    #   §3.12.12 的设计原则是「四层各自独立兜底 —— 任一层单独存在都能把
-    #   nc 拉起来」。既然这样，L3 注不进去就不该让整个构建失败：
-    #   L2（DT_NEEDED）/ L4（Provider）仍在，nc 照样能加载。
-    #
-    #   48 个真实 APK 实测：12 个（25%）的 L3 完全注不进去，原因是
-    #     · 5 个 onCreate 已是 native（包被别人 dex2c 之类转译过）
-    #     · 4 个是壳应用（业务 dex 加密，运行时才解密）
-    #     · 2 个没 override onCreate
-    #     · 5 个 .locals 0（无局部寄存器）
-    #   这些都不是我们的 bug，但原来会让这些包**直接出不了包**。
-    #
-    #   先例：inject-javacheck 遇到同类情况是「有兜底就放行」
-    #     log_warn "javacheck 无可用调用点 …… app 侧 <clinit> loadLibrary 兜底仍在"
-    #   L3 是唯一不一致的那个 —— 现在对齐。
-    #
-    # 判据：本组合是否**还有别的层在兜底**。全都没了就真缺口，才 exit 1。
-    _other_layer=0
-    [[ "$NC_HIDE_LOAD" == "1" ]] && _other_layer=1      # ② DT_NEEDED
-    [[ "$NC_PROVIDER_LOAD" == "1" ]] && _other_layer=1  # ④ Provider
-    [[ "$NC_LOADLIB" == "1" ]] && _other_layer=1        # ① dex 插桩
-    if [[ $_other_layer -eq 1 ]]; then
-      log_warn "第③层注入失败（rc=$_rl_rc）—— 本轮 L3 不生效，靠其它层兜底"
-      log_warn "  常见原因：这个包已被别的工具加固过（onCreate 已是 native）、"
-      log_warn "  或是壳应用（业务 dex 加密）/ 目标方法 .locals 0 / 没 override onCreate"
-      log_warn "  生产包若在意这一层，可先脱壳再跑；不影响本次出包"
-    elif [[ $WANT_SIGCHECK -eq 1 || $WANT_TRANSPILE -eq 1 || $WANT_ENVCHECK -eq 1 \
-            || $WANT_NATIVE_STUB -eq 1 ]]; then
-      log_err "NC_DIRECT_LOAD=1 但注入失败（rc=$_rl_rc），且 ①②④ 三层全关 —— 没有任何兜底"
-      log_err "  这是真缺口（nc 不会被加载），构建终止"
-      exit 1
-    else
-      log_warn "NC_DIRECT_LOAD=1 但本组合无 so / 无 LAUNCHER，跳过第三层（符合预期）"
-    fi
-  fi
-fi
-
 # ── 第④层：AXML 注册 ContentProvider（2026-12-11）──────────────────
 # ⚠️ 必须排在第③层【之后】：本层复用第③层的 LoaderInit.load(Context)，
 #    不重复实现加载逻辑（so 路径拼接/幂等都在那边，单一真相）。
@@ -3461,6 +3392,76 @@ if [[ $WANT_SIGCHECK -eq 1 ]]; then
     fi
   fi
 fi
+
+# ── 第三层兜底：直接调用 System.load + 字符串加密（2026-12-10 建，12-12 改直调）──
+#
+# 为什么独立：四层互相不依赖。攻击者删掉 dex 直调（①）、抹掉 ELF 依赖（②），
+# 仍然有这一层在 onCreate 里加载。反之亦然。
+#
+# ⚠️ 本层【直接调用】System.load(绝对路径)，**不能反射**（2026-12-12 真机）：
+#    反射时栈顶是 java.lang.reflect.Method（core-oj.jar 的类）→ ART 选 APEX ns
+#    → JNI_OnLoad 的 RegisterNatives 找不到 NcLink → JNI_ERR → kill() → 崩。
+#    直接调用时栈顶是本类 → App 的 clns-* ns → 成功。
+#    开关名里的 REFLECT / 脚本名里的 reflect 都是历史遗留，勿据此推断实现。
+#
+# ⚠️ 与 NC_HIDE_LOAD 可以同时开：nc 已被 DT_NEEDED 带起来时，本层进来先查
+# /proc/self/maps，已映射就直接打「⏭️ 跳过」返回，不会重复 load。
+#
+# ⚠️ 注入的类名是 com.android.support.loader.LoaderInit（中性名）。
+# 曾用 com.nc.loader.ReflectLoad，实测 Lcom/nc/loader/ReflectLoad; 里的
+# "nc" 会留在 dex 字符串池里，grep 直接命中 —— 白做。
+if [[ "$NC_DIRECT_LOAD" == "1" ]]; then
+  echo ""
+  echo "🕵️ NC_DIRECT_LOAD=1：注入第三层兜底（直调 System.load + 字符串加密）"
+  # ⚠️ 失败是否致命：取决于"本来该不该有注入点"。
+  #   本次跑的是有 so 的组合（sigcheck/envcheck/dex2c 任一）→ 必然有
+  #   LAUNCHER Activity，注入失败是真缺口 → 必须红。
+  #   纯 dex 组合（如只勾 stringenc 的 Java 桩）→ 本来就不该有这一层 → 跳过。
+  #
+  # 为什么不一刀切 exit 1：test-packer.sh 的桩环境用一个假 manifest
+  # （内容只有 "x"）跑 --packer，解析不出 LAUNCHER 是**预期行为**，
+  # 一刀切会让那个测试红（实测踩过）。
+  _rl_rc=0
+  python3 "$ROOT/scripts/inject/inject-direct-load.py" "$WORK/decompiled" || _rl_rc=$?
+  if [[ $_rl_rc -ne 0 ]]; then
+    # ⚠️ 2026-12-13 重写：原来是「有 so 就 exit 1」。那个假设是错的。
+    #
+    #   §3.12.12 的设计原则是「四层各自独立兜底 —— 任一层单独存在都能把
+    #   nc 拉起来」。既然这样，L3 注不进去就不该让整个构建失败：
+    #   L2（DT_NEEDED）/ L4（Provider）仍在，nc 照样能加载。
+    #
+    #   48 个真实 APK 实测：12 个（25%）的 L3 完全注不进去，原因是
+    #     · 5 个 onCreate 已是 native（包被别人 dex2c 之类转译过）
+    #     · 4 个是壳应用（业务 dex 加密，运行时才解密）
+    #     · 2 个没 override onCreate
+    #     · 5 个 .locals 0（无局部寄存器）
+    #   这些都不是我们的 bug，但原来会让这些包**直接出不了包**。
+    #
+    #   先例：inject-javacheck 遇到同类情况是「有兜底就放行」
+    #     log_warn "javacheck 无可用调用点 …… app 侧 <clinit> loadLibrary 兜底仍在"
+    #   L3 是唯一不一致的那个 —— 现在对齐。
+    #
+    # 判据：本组合是否**还有别的层在兜底**。全都没了就真缺口，才 exit 1。
+    _other_layer=0
+    [[ "$NC_HIDE_LOAD" == "1" ]] && _other_layer=1      # ② DT_NEEDED
+    [[ "$NC_PROVIDER_LOAD" == "1" ]] && _other_layer=1  # ④ Provider
+    [[ "$NC_LOADLIB" == "1" ]] && _other_layer=1        # ① dex 插桩
+    if [[ $_other_layer -eq 1 ]]; then
+      log_warn "第③层注入失败（rc=$_rl_rc）—— 本轮 L3 不生效，靠其它层兜底"
+      log_warn "  常见原因：这个包已被别的工具加固过（onCreate 已是 native）、"
+      log_warn "  或是壳应用（业务 dex 加密）/ 目标方法 .locals 0 / 没 override onCreate"
+      log_warn "  生产包若在意这一层，可先脱壳再跑；不影响本次出包"
+    elif [[ $WANT_SIGCHECK -eq 1 || $WANT_TRANSPILE -eq 1 || $WANT_ENVCHECK -eq 1 \
+            || $WANT_NATIVE_STUB -eq 1 ]]; then
+      log_err "NC_DIRECT_LOAD=1 但注入失败（rc=$_rl_rc），且 ①②④ 三层全关 —— 没有任何兜底"
+      log_err "  这是真缺口（nc 不会被加载），构建终止"
+      exit 1
+    else
+      log_warn "NC_DIRECT_LOAD=1 但本组合无 so / 无 LAUNCHER，跳过第三层（符合预期）"
+    fi
+  fi
+fi
+
 
 # ── 字符串加密（dex 层，与 so 无关；必须在 mark-native 之后） ──────
 # 放在 native 化之后的原因:被 dex2c 抽走的方法此时已是 native 壳、没有方法体,

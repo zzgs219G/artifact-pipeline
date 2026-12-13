@@ -183,6 +183,13 @@ for _f in "$JL"/stub-src/*.smali; do
       'Guard$Hb')
         # 心跳关闭 → 跳过（不生成，也不该存在）
         [ "$_HB_ON" -eq 1 ] || { _want=""; } ; _want="${_want:-com/test/jc/NativeGuard\$Hb.smali}" ;;
+      # ⚠️ 2026-12-13 补：这两个是第③/④层用的类，**不随 javacheck 注入**
+      #    （LoaderInit 由 inject-direct-load 装、ProviderInit 由
+      #     inject-provider-load 装）。旧清单没有它们，一律落进下面的
+      #    通配分支 → 期望 NativeGuard$LoaderInit.smali 永远不存在 → 测试
+      #    一直是红的（stash 验证过：改动前同样失败）。
+      LoaderInit|ProviderInit)
+        continue ;;
       *)      _want="com/test/jc/NativeGuard\$${_c#Guard\$}.smali" ;;
     esac
     if [ "$_c" = 'Guard$Hb' ] && [ "$_HB_ON" -eq 0 ]; then

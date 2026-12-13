@@ -537,15 +537,30 @@ def _create_oncreate_override(path, desc, super_desc):
         content = fp.read()
     if '.method' in content and 'onCreate' in content:
         return False
+    # ⚠️ 2026-12-13：`.locals 0` → `.locals 1`（多留一个空闲局部寄存器）。
+    #
+    #   原来用 `.locals 0`（方法体里只复用 p0/p1，不新增寄存器，够用）。
+    #   但**第③层（inject-direct-load）需要一个空闲局部寄存器**存 `this`：
+    #   它插在每个 return-void 之前，那时 p0 可能已被方法体改写
+    #   （2026-12-11 真机 VerifyError: register v6 has type AppLogger but
+    #    expected Context），所以必须先 `move-object vN, p0` 存起来。
+    #
+    #   后果（实测 Shizuku_13.5.4）：MainActivity 原本没有 onCreate →
+    #   第③层报 no-method 放弃；随后本函数给它新建了 onCreate(.locals 0)
+    #   → 第③层已经跑完，永远用不上这个注入点。
+    #
+    #   留 1 个空闲寄存器后，只要顺序改成「本函数先跑、第③层后跑」，
+    #   第③层就能用上这个新建的 onCreate。
+    #   （顺序：protect.sh 里 javacheck 原在 3454 行、L3 在 3348 行 —— 已调换）
     if super_desc == 'Landroid/app/Application;':
         block = (f'\n.method public onCreate()V\n'
-                 f'    .locals 0\n'
+                 f'    .locals 1\n'
                  f'    invoke-super {{p0}}, {super_desc}->onCreate()V\n'
                  f'    return-void\n'
                  f'.end method\n')
     else:
         block = (f'\n.method public onCreate(Landroid/os/Bundle;)V\n'
-                 f'    .locals 0\n'
+                 f'    .locals 1\n'
                  f'    invoke-super {{p0, p1}}, {super_desc}'
                  f'->onCreate(Landroid/os/Bundle;)V\n'
                  f'    return-void\n'
