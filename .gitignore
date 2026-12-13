@@ -5,6 +5,14 @@ build/
 /tools/executable/
 # nox.zip 解压产物(tools/nox/ 单层,真源是 tools/nox.zip;上游 nox 仓库)
 /tools/nox/
+# 仓库根 lib/ —— 2026-12-13 移除。
+# 它是 52a257c（inject-needed 修 BSS/段头表 bug）时放进来的 38 个真实 so
+# （80 MB），只作为那一次手工验证的样本，没有任何代码 / CI / 配置按路径读它。
+# 根因判断：兼容性验证的样本应该放在仓库外（48 个 APK 的样本库在
+# /storage/emulated/0/MT2/），不该进仓库 —— 一旦进了，就会被下一轮
+# 拷贝成"约定"（同 AGENTS.md §2.9 描述的 SMALI_DIR_RE 6 份的成因）。
+/lib/
+
 # 历史残留：nox-src.zip 已于 b655f0a 删除（回归测试改读 ../nox 仓库源码）。
 # 这条忽略规则仅用于清掉旧克隆里残留的解压目录，勿再写入新文件。
 /tools/nox-src/
