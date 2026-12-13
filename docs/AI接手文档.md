@@ -507,6 +507,23 @@ CI 的 `setup-toolchain` action 会校验，源码形态会直接失败：
 > 已完成的项已归档到 `docs/变更历史/01-架构演进-2026-11.md`。
 > 这里只留**现在仍然没做**的 —— 写"已完成"的清单会一直过期。
 
+### ⚠️ 仓库体积守则（2026-12-13 瘦身后，防止再涨回去）
+
+瘦身从 706MB 到 155MB（历史重写，详见变更历史 01）。**体积是会被无声
+吃掉的**，加约束比事后清理便宜：
+
+| 规则 | 理由 |
+|---|---|
+| **不要提交大文件的新版本**（`tools/*.zip`、`*.jar`、样本 APK） | 当前 `tools/` 里 5 个分发包 63.5MB 是**必要的**（保持现状，用户已决策）。但每换一次版就在历史里留一份：`dpt-shell.zip` 曾有 12 版占 175MB、`nox.zip` 98 版占 34MB。换版前先想「旧版还需要吗」 |
+| **验证样本放仓库外** | 根 `lib/arm64-v8a/` 38 个 so（80MB）就是「一次验证的样本进了仓库」的代价。样本库在 `/storage/emulated/0/MT2/`，不属于版本控制 |
+| **推完查垃圾** | `git count-objects -v` 的 `garbage:` 非 0 就是推送残骸（本项目出现过 114MB 与 578MB 两次）。`git gc --prune=now` 清 |
+| **定期 `git gc`** | 松散对象曾累积 239MB。`git count-objects -vH` 看 `count:` 与 `size:` |
+| **改完 `.gitignore` 要验证不误伤** | `/lib/` 锚定仓库根（不伤 `scripts/lib/`）；`git check-ignore -v scripts/lib/common.sh` 应无输出 |
+
+⚠️ **历史重写（`filter-repo` + 强推）是不可逆操作**，会让所有旧克隆作废。
+要做必须：① 先备份 `.git`；② **逐 tree 比对**证明除目标文件外无变化；
+③ 保留被标签引用的 blob，否则标签语义失效；④ 通知所有人重新 clone。
+
 | 项 | 状态 |
 |---|---|
 | **UI 层不拦 `dex2c_stub` × 纯 C 桩的互斥** | `dex2c_stub` 已从 UI 隐藏（`hidden: true`，2026-11-27），但若有人直传 CLI，仍靠 `trigger_build.py` / `protect.sh` 两层 fail-fast 兜底。schema 没有表达"互斥"的能力（`required.unless` 只能表达"必填豁免"） |
