@@ -313,9 +313,23 @@ fi
 if python3 - "$ROOT/scripts/pipelines/protect.sh" <<'PY'
 import sys,re
 s=open(sys.argv[1]).read()
-i=s.find('if [[ $WANT_VMP -eq 1 ]]; then')
-if i<0: sys.exit(1)
-seg=s[i:s.find('\nfi',i)]
+# ⚠️ 2026-12-13 修：原判据用 s.find() 取【文件里第一个】该字符串，
+#    隐含假设「它一定是顶层 VMP 主分支」。抽取 _stage_mark_dex2c 之后，
+#    函数体里也有一处同名字符串，且函数定义在文件更前面 → find 命中错的那个，
+#    seg 变成几十行的函数片段 → has_sw/has_pf 都为 False → 假红。
+#
+#    改为找【真正的 VMP 主分支】：必须是顶格（行首无缩进）的 if，
+#    且该分支体内含 resolve_amice_bundle("--vmp")（那是主分支独有的首行）。
+cands = [m.start() for m in re.finditer(r'^if \[\[ \$WANT_VMP -eq 1 \]\]; then', s, re.M)]
+if not cands: sys.exit(1)
+i = None
+for c in cands:
+    tail = s[c:s.find('\nfi', c)]
+    if 'resolve_amice_bundle' in tail and '--vmp' in tail:
+        i = c
+        break
+if i is None: sys.exit(1)
+seg = s[i:s.find('\nfi', i)]
 # 只认行首的 export 语句，不认注释里的说明文字
 has_sw = re.search(r'^[ \t]*export AMICE_VM_VIRTUALIZE=true', seg, re.M) is not None
 has_pf = re.search(r'^[ \t]*export AMICE_VM_PROFILE_PATH', seg, re.M) is not None

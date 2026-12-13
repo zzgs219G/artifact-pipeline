@@ -191,6 +191,236 @@ PY
     rm -f "$tmp"
   fi
 }
+# _stage_javacheck — Java 层判决式签名联动（§3.11，随 --sigcheck 自动生效）
+#
+# 从 protect.sh 顶层抽出（2026-12-13）。抽出判据：块内不产生任何跨阶段变量
+# （自闭合），只读 $ROOT/$WORK/$STEP5_APK/$WANT_TRANSPILE。
+# 抽出的目的是让它【可单独测试】—— 此前这段逻辑只能靠整条流水线验证。
+_stage_javacheck() {
+  # ⚠️⚠️ 2026-10-20 修 CI 红：dex2c + sigcheck 组合下此处曾【必失败】。
+  #
+  # 根因链（本地已复现，输出与 CI build.log 逐字一致）：
+  #   dex2c 把 LAUNCHER activity 的 onCreate 抽成 native 壳
+  #     （build.log: `🔧 .../MainActivity.smali: 1 个方法 → native`）
+  #   → inject-javacheck.py 按【报错三十九】防线跳过 native 壳上的点
+  #     （给 native 方法凭空造方法体 → 回编炸
+  #      "A native method cannot have any instructions"）
+  #   → sites 为空 → 该脚本 return 2
+  #   → 本脚本 set -e（脚本头部） 直接杀掉流水线，
+  #     日志停在"🏷️ 自适应命名"之后，无任何 Error/Traceback（极难定位）
+  #
+  # 为什么 dex2c 组合下 return 2 不是缺陷、不该 fail-fast：
+  #   inject-loadlib.py:26 已明确——联合方案的 onCreate 兜底【不需要】，
+  #   因为 onCreate 进 so 变 native 壳后，攻击者删 loadLibrary 即触发
+  #   UnsatisfiedLinkError（fail-closed），壳本身就是承重墙；
+  #   且 app 侧 <clinit> 的 loadLibrary 注入点仍在（双保险的另一半）。
+  #
+  # 故：dex2c 组合 → 记警告放行；非 dex2c 组合 → 仍 fail-fast
+  #   （那种场景没有 native 壳保护，注入不到就是真缺口，必须红）。
+  #
+  # --apk（报错五十九，2026-11-04）：把原始 APK 传进去，让注入器从 dex header
+  #   读权威方法数来决定落点。不给也能跑（回落到扫 .method × 1.25 的保守估算），
+  #   但给了才能精确判断 classes.dex 是否贴顶——真实大型包经 R8 编译后
+  #   classes.dex 常是 65519/65536（余量 17），固定写 smali/ 必炸
+  #   "Unsigned short value out of range: 65536"。
+  if ! python3 "$ROOT/scripts/guard/javalink/inject-javacheck.py" \
+      "$WORK/decompiled" --so-name nc --apk "$STEP5_APK"; then
+    if [[ $WANT_TRANSPILE -eq 1 ]]; then
+      log_warn "javacheck 无可用调用点 —— dex2c 组合下 onCreate 已是 native 壳（报错三十九防线跳过），放行；app 侧 <clinit> loadLibrary 兜底仍在"
+    else
+      echo "❌ javacheck 注入失败（非 dex2c 组合，无 native 壳保护 = 真缺口）" >&2
+      exit 1
+    fi
+  fi
+}
+# _stage_mark_dex2c — dex2c 产物的段标记 + 静默失防守卫
+#
+# 从 protect.sh 顶层抽出（2026-12-13）。抽出判据：块内定义的变量
+# （JNI_STATIC/JNI_DYNAMIC/JNI_HDRS/_D2C_ANNOT/_D2C_IN_NCX/_MARK_EXTRA）
+# 全部块内自用，无跨阶段输出 —— 只读 $WORK/$GUARD_SRC/$WANT_VMP。
+#
+# 抽出的价值：这 177 行此前只能在整条流水线里验证，而它守的是
+# 「dex2c 产物必须带 +no_obf 且不进 .ncx」这条结论 —— 一旦正则脱节就会
+# 静默失防（2026-11-10 那次假绿）。现在可以单独喂它一个造好的 jni 目录断言。
+_stage_mark_dex2c() {
+  echo "[mark] 段标记：dex2c 转译产物 → .ncx"
+
+  # 判据：dex2c 产物里【实际存在】的 JNI 函数定义数（用于"静默失防"守卫）。
+  #
+  # ⚠️ 2026-11-10 修（这是本仓库最严重的一次假绿）：
+  #   旧实现数的是 `JNIEXPORT ... JNICALL`，但 protect.sh 的 dex2c 调用处一直传
+  #   `--dynamic-register` → writer.py:106 产出的形态是
+  #       void Java_com_xxx_MainActivity_onCreate(JNIEnv *env, ...)
+  #   【没有】JNIEXPORT / JNICALL。于是：
+  #     · so_section_mark.py 的 dex2c-jni 规则命中 0   → 一个都没标
+  #     · 本守卫 JNI_HDRS 也是 0 → `0 > 0` 为假 → 直接放行
+  #   「规则」与「守卫」共用同一个失效正则，一起失效，所以两边都安静。
+  #
+  #   实测后果（protected_unsigned_sign.apk / arm64）：
+  #     .ncx  7,908 B（只有 sigcheck/stringenc 的几个小函数）
+  #     .text 250,156 B（含 jni.onCreate 4,072 B / jni.k 16,492 B，熵 6.179 = 明文）
+  #     → dex2c 抽走的业务逻辑【全部】留在明文段，零加密。
+  #
+  #   现在按【两种形态都数】判定：静态注册数 JNIEXPORT，动态注册数 Java_ 定义。
+  #
+  # ⚠️ 2026-11-11 修：两条 grep 必须带 `|| true`。
+  #   本脚本开了 `set -euo pipefail`，而 grep 无匹配时退出码是 1 ——
+  #   pipefail 让整条管道返回 1 → set -e 直接终止 protect.sh。
+  #   实测（CI run 42851661903）：纯 C 桩 + VMP 组合下 jni 目录里没有
+  #   动态注册形态的文件 → JNI_DYNAMIC 那条 grep 无匹配 → rc=1 行号 1169
+  #   → 整个构建失败。这是"统计数字"的语句，无匹配本就是合法结果（0）。
+  JNI_STATIC=$(grep -rhoE 'JNIEXPORT[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]+JNICALL' \
+               "$WORK/project/jni" --include='*.cpp' --include='*.cc' --include='*.c' 2>/dev/null | wc -l || true)
+  JNI_DYNAMIC=$(grep -rhoE '^[[:space:]]*(jboolean|jbyte|jshort|jchar|jint|jlong|jfloat|jdouble|jstring|jobject|jarray|jclass|jthrowable|void|jsize)[[:space:]]+\**[[:space:]]*Java_[A-Za-z0-9_]+[[:space:]]*\(' \
+                "$WORK/project/jni" --include='*.cpp' --include='*.cc' --include='*.c' 2>/dev/null | wc -l || true)
+  JNI_STATIC=${JNI_STATIC:-0}; JNI_DYNAMIC=${JNI_DYNAMIC:-0}
+  JNI_HDRS=$((JNI_STATIC + JNI_DYNAMIC))
+
+  # 两条规则都挂上：静态注册 + 动态注册。
+  # 只挂其中一条会在换注册方式时静默失防（本次事故就是这么来的）。
+  #
+  # ── VMP（2026-11-10）：给业务方法同时打 +vm_virtualize ──────────────
+  # 目的：解锁后内存里是 VM 字节码而不是明文 ARM64，挡住动态 dump。
+  # 前置条件（四条，缺一即被 Amice 静默跳过）：
+  #   ① 函数地址不被「非调用用途」引用 —— vm_virtualize/mod.rs:1067 的
+  #      has_unsupported_function_uses 只豁免 direct-call 和
+  #      @llvm.global.annotations。所以：
+  #        · 动态注册的 JNINativeMethod 表存 (void *)Java_xxx = 取地址 → 跳过
+  #          → 必须用 --dex2c-static-register 关掉它（--vmp 已自动联动）
+  #        · attribute 里不能带 used / retain（clang 会把它们变成
+  #          @llvm.used 表，表里是 ptr @func → 也算地址引用，实测确认）
+  #   ② 属性必须在 extern "C" 作用域内，否则 C++ mangling 成 _Z40Java_...
+  #      → ART 找不到符号。静态注册形态自带 extern "C"，天然满足。
+  #   ③ amice 插件必须真的加载（-fpass-plugin）→ 由 --vmp 负责
+  #   ④ 函数得有独立符号（noinline），否则被内联掉就无处虚拟化
+  #
+  # ⚠️⚠️ 2026-11-11 实测结论：dex2c 产物【不再打 VMP 注解】。
+  #
+  #   真构建（RUST_LOG=amice=debug）拿到 4 个业务方法的跳过原因，
+  #   全是结构性的、改配置解决不了的：
+  #     attachBaseContext : register pressure  values=27 vregs=32 free=0
+  #     k                 : register pressure  values=27 vregs=32 free=0
+  #     onCreate          : register pressure  values=27 vregs=32 free=0
+  #     onConfigurationChanged : non-null pointer constants cannot be materialized
+  #
+  #   根因：Amice 的 VM 只有 x0..x31 共 32 个虚拟寄存器，而 dex2c 生成的
+  #   函数把 Dalvik 的每个局部变量映射成一个 C 变量（Dalvik 最多 255 个
+  #   局部变量），寄存器需求天生超限。nox 当初的 ncg_stub_recover 也是
+  #   这个坑（values=22 就超），靠「拆函数」才过 —— 但 dex2c 产物是引擎
+  #   生成的一整个方法，没法为了 VMP 去拆。
+  #
+  #   留着注解的代价：实测 .so 从 527KB 涨到 1.2MB（Amice 把 profile 和
+  #   VM runtime 全编进去了），而 .ncx 一个字节没变、没有函数被虚拟化 ——
+  #   纯亏 674KB。所以这里不再打。
+  #
+  #   要保护 dex2c 产物得换路子（PVM2 在 Dalvik 层虚拟化 / VMPacker 做
+  #   二进制级 VMP / 或干脆只做 flatten）。--vmp 现在的实际作用是保护
+  #   sigcheck 与 stringenc 自己的小函数（它们的寄存器需求小得多）。
+  _MARK_EXTRA=()
+  if [[ $WANT_VMP -eq 1 ]]; then
+    echo "[mark] VMP: dex2c 产物【不】打注解（实测 4/4 因寄存器预算被跳过，见 protect.sh 注释）"
+  fi
+  # ═══ 2026-11-18：dex2c 产物【不再】进 .ncx ═══════════════════════
+  #
+  # 用户决策：撤掉 dex2c 产物的加密，改留 .text 明文。
+  #
+  # 依据（实测，不是推断）：
+  #   ① dex2c 不是混淆、不是加密，只是"换个执行形态"（解释器 → native）。
+  #      解开 .ncx 后读明文 ARM64，类名/方法名/签名全是 .rodata 里的明文常量。
+  #      实测 attachBaseContext 的反汇编里直接可读出：
+  #         adrp/add → "java/lang/Object" "getClass" "()Ljava/lang/Class;"
+  #      攻击者把 blr 序列翻译回 Java 调用的成本 ≈ 读 jadx 输出。
+  #   ② 也就是说加密只把"1 小时"变成"2 小时"（多一道解锁手续），
+  #      而解锁链本身是可脚本化的（nox 文档 §15.7 已记载）。
+  #   ③ 这 4 个方法实测内容是纯 UI：
+  #        k(1336B)               → theme_prefs / theme_mode / SYSTEM /
+  #                                 theme_color / DYNAMIC / custom_seed_color
+  #        attachBaseContext(198B)→ "[StartTheme] App" + uiMode
+  #        onCreate(358B)         → show_crash / crash_info
+  #        onConfigurationChanged → 空
+  #      无密钥、无校验、无业务核心 → 明文暴露无实质损失。
+  #   ④ 体积：这 4 个方法转译后 31,228 B，占 .ncx 55,636 B 的 56%。
+  #      而 .ncx 是密文（熵 8.0），zlib 完全压不动 → 线性增加 APK 体积；
+  #      留在 .text（明文）则能正常压缩。
+  #
+  # 所以这里【故意不调用】so_section_mark.py 对 dex2c 产物打标记。
+  # dex2c 产物由 Dex2C 引擎生成，本身不带 section 属性 → 自动落 .text。
+  #
+  # ⚠️ 仍保留 sig_check.c / sig_guard2.c 的段标记：它们是【源码内】
+  #    的 SIG_SEC_MARKED / G2_SEC_MARKED 宏，不经过本工具。
+  # ⚠️ 下面的守卫语义已反转：从"必须标记"改为"必须不标记"。
+  # ⚠️⚠️ 2026-11-18 二次修正（run 44148280741 实测）：
+  #   首版是「完全不标记 → 落 .text」，结果 dex2c 产物在 .text 里
+  #   被 Flatten 混淆，膨胀 3.7 倍（k 方法 22,716 → 84,648 B），
+  #   .text 从 107,764 涨到 228,772 B，APK 反而大 82 KB。
+  #
+  #   也就是说：只把"加密"撤掉不够 —— 还必须同时阻止混淆。
+  #   而 AMICE_OBF_SKIP_SECTIONS 是按【段】排除的，dex2c 产物若在
+  #   .text 就与正常代码同段，无法区分。
+  #
+  #   解法演进（三代）：
+  #     ② 打专属段 .d2c + 段级排除 → 能用，但【段名本身是情报】：
+  #        readelf -S 一眼看到「这个段是 dex2c 产物，重点看这」。
+  #     ③ 当前方案：留在 .text + annotate("+no_obf")。
+  #        amice 的 aotu/obf_skip.rs 读注解跳过混淆，
+  #        .text 里 150+ 个函数混在一起，段结构上零特征。
+  if [[ $WANT_TRANSPILE -eq 1 ]]; then
+    echo "[mark] dex2c 产物 → 留在 .text，只打 annotate(\"+no_obf\")"
+    # 关键：--section ".text"（不是新段名）+ --annotate "+no_obf"
+    #   · 写 section(".text") 等价于"没有 section 属性" —— 编译器本来就
+    #     放这里，实测 elfdump 只剩一个 .text，不产生任何额外段
+    #   · 而 so_section_mark.py 的 --annotate 路径必须带 --section
+    #     （ANNOTATED_ATTR 由 ATTR 派生，仍含 section(...)），
+    #     所以不能省略，只能显式写 .text
+    #   · 段名是情报：`.d2c` 会让 readelf -S 一眼看到「这是 dex2c 产物」；
+    #     留在 .text 后与 150+ 个函数混在一起，段结构上零特征
+    #   · amice 侧的 aotu/obf_skip.rs 读 +no_obf 跳过全部混淆
+    python3 "$GUARD_SRC/so_section_mark.py" "$WORK/project/jni" \
+      --rule dex2c-jni \
+      --rule dynamic-register-jni \
+      --section ".text" \
+      --annotate "+no_obf" \
+      --exclude nc_guard_jni.c \
+      2>&1 | sed 's/^/  [mark] /' || {
+      echo "❌ dex2c 产物打 +no_obf 注解失败" >&2
+      exit 1
+    }
+  fi
+
+  # ── 守卫（2026-11-18 三版：annotate 方式）─────────────────────────
+  #
+  # 判据：dex2c 产物必须带 annotate("+no_obf")，且【不得】标进 .ncx。
+  #
+  # 三次演进（每次都是一次实测翻车）：
+  #   ① 「必须都标进 .ncx」→ 与「不加密」决策冲突
+  #   ② 「不许有任何 .ncx 标记 + 打 .d2c 段」→ 段名是情报，且
+  #      grep --include='*.c' 扫全目录把 nc_strdec.c 算进来 → 假红
+  #   ③ 现在：留在 .text + annotate。判据精确到 dex2c 文件 + 退出码兜底。
+  _D2C_ANNOT=$( grep -rl 'no_obf' "$WORK/project/jni" \
+                   --include='Java_*.cpp' --include='Dex2C.cpp' 2>/dev/null \
+                   | wc -l ) || true
+  _D2C_IN_NCX=$( grep -rl 'section(".ncx")' "$WORK/project/jni" \
+                   --include='Java_*.cpp' --include='Dex2C.cpp' 2>/dev/null \
+                   | wc -l ) || true
+  _D2C_ANNOT=${_D2C_ANNOT:-0}
+  _D2C_IN_NCX=${_D2C_IN_NCX:-0}
+
+  if [[ $WANT_TRANSPILE -eq 1 && $_D2C_ANNOT -eq 0 ]]; then
+    echo "❌ 勾了 dex2c 但没有任何产物带 +no_obf 注解" >&2
+    echo "   → 那它们会被 Flatten 混淆（实测 k 方法 22,716 → 84,648 B）" >&2
+    echo "   → 检查 so_section_mark.py 的 --annotate 是否生效" >&2
+    exit 1
+  fi
+  if [[ $_D2C_IN_NCX -gt 0 ]]; then
+    echo "❌ 检出 $_D2C_IN_NCX 个 dex2c 文件被标进 .ncx（加密段）" >&2
+    echo "   → 2026-11-18 决策：dex2c 明文可还原，加密只为体积埋单" >&2
+    exit 1
+  fi
+  echo "[mark] dex2c 产物：$_D2C_ANNOT 个文件带 +no_obf（留 .text 不混淆），.ncx 0 处"
+
+}
+
+
 
 WANT_SIGCHECK=0; WANT_DEX2C=0; WANT_PACKER=0; WANT_ENVCHECK=0; DEX2C_RULES=""
 # NC_HIDE_LOAD（2026-12-10）：**额外**给业务 so 挂 DT_NEEDED libnc.so。
@@ -1942,181 +2172,7 @@ ndk_write_mk "$WORK/project/jni" nc "$GUARD_LIB_DIR" "$_MK_OBF_SPEC"   # mk 模�
 # 引擎。有了标记器，加一个消费者 = 加一条规则，谁也不写自己的防御。
 # 详见 docs/流程文档.md §3.12 的三层设施说明。
 if [[ $WANT_TRANSPILE -eq 1 ]]; then
-  echo "[mark] 段标记：dex2c 转译产物 → .ncx"
-
-  # 判据：dex2c 产物里【实际存在】的 JNI 函数定义数（用于"静默失防"守卫）。
-  #
-  # ⚠️ 2026-11-10 修（这是本仓库最严重的一次假绿）：
-  #   旧实现数的是 `JNIEXPORT ... JNICALL`，但 protect.sh:467 一直传
-  #   `--dynamic-register` → writer.py:106 产出的形态是
-  #       void Java_com_xxx_MainActivity_onCreate(JNIEnv *env, ...)
-  #   【没有】JNIEXPORT / JNICALL。于是：
-  #     · so_section_mark.py 的 dex2c-jni 规则命中 0   → 一个都没标
-  #     · 本守卫 JNI_HDRS 也是 0 → `0 > 0` 为假 → 直接放行
-  #   「规则」与「守卫」共用同一个失效正则，一起失效，所以两边都安静。
-  #
-  #   实测后果（protected_unsigned_sign.apk / arm64）：
-  #     .ncx  7,908 B（只有 sigcheck/stringenc 的几个小函数）
-  #     .text 250,156 B（含 jni.onCreate 4,072 B / jni.k 16,492 B，熵 6.179 = 明文）
-  #     → dex2c 抽走的业务逻辑【全部】留在明文段，零加密。
-  #
-  #   现在按【两种形态都数】判定：静态注册数 JNIEXPORT，动态注册数 Java_ 定义。
-  #
-  # ⚠️ 2026-11-11 修：两条 grep 必须带 `|| true`。
-  #   本脚本开了 `set -euo pipefail`，而 grep 无匹配时退出码是 1 ——
-  #   pipefail 让整条管道返回 1 → set -e 直接终止 protect.sh。
-  #   实测（CI run 42851661903）：纯 C 桩 + VMP 组合下 jni 目录里没有
-  #   动态注册形态的文件 → JNI_DYNAMIC 那条 grep 无匹配 → rc=1 行号 1169
-  #   → 整个构建失败。这是"统计数字"的语句，无匹配本就是合法结果（0）。
-  JNI_STATIC=$(grep -rhoE 'JNIEXPORT[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]+JNICALL' \
-               "$WORK/project/jni" --include='*.cpp' --include='*.cc' --include='*.c' 2>/dev/null | wc -l || true)
-  JNI_DYNAMIC=$(grep -rhoE '^[[:space:]]*(jboolean|jbyte|jshort|jchar|jint|jlong|jfloat|jdouble|jstring|jobject|jarray|jclass|jthrowable|void|jsize)[[:space:]]+\**[[:space:]]*Java_[A-Za-z0-9_]+[[:space:]]*\(' \
-                "$WORK/project/jni" --include='*.cpp' --include='*.cc' --include='*.c' 2>/dev/null | wc -l || true)
-  JNI_STATIC=${JNI_STATIC:-0}; JNI_DYNAMIC=${JNI_DYNAMIC:-0}
-  JNI_HDRS=$((JNI_STATIC + JNI_DYNAMIC))
-
-  # 两条规则都挂上：静态注册 + 动态注册。
-  # 只挂其中一条会在换注册方式时静默失防（本次事故就是这么来的）。
-  #
-  # ── VMP（2026-11-10）：给业务方法同时打 +vm_virtualize ──────────────
-  # 目的：解锁后内存里是 VM 字节码而不是明文 ARM64，挡住动态 dump。
-  # 前置条件（四条，缺一即被 Amice 静默跳过）：
-  #   ① 函数地址不被「非调用用途」引用 —— vm_virtualize/mod.rs:1067 的
-  #      has_unsupported_function_uses 只豁免 direct-call 和
-  #      @llvm.global.annotations。所以：
-  #        · 动态注册的 JNINativeMethod 表存 (void *)Java_xxx = 取地址 → 跳过
-  #          → 必须用 --dex2c-static-register 关掉它（--vmp 已自动联动）
-  #        · attribute 里不能带 used / retain（clang 会把它们变成
-  #          @llvm.used 表，表里是 ptr @func → 也算地址引用，实测确认）
-  #   ② 属性必须在 extern "C" 作用域内，否则 C++ mangling 成 _Z40Java_...
-  #      → ART 找不到符号。静态注册形态自带 extern "C"，天然满足。
-  #   ③ amice 插件必须真的加载（-fpass-plugin）→ 由 --vmp 负责
-  #   ④ 函数得有独立符号（noinline），否则被内联掉就无处虚拟化
-  #
-  # ⚠️⚠️ 2026-11-11 实测结论：dex2c 产物【不再打 VMP 注解】。
-  #
-  #   真构建（RUST_LOG=amice=debug）拿到 4 个业务方法的跳过原因，
-  #   全是结构性的、改配置解决不了的：
-  #     attachBaseContext : register pressure  values=27 vregs=32 free=0
-  #     k                 : register pressure  values=27 vregs=32 free=0
-  #     onCreate          : register pressure  values=27 vregs=32 free=0
-  #     onConfigurationChanged : non-null pointer constants cannot be materialized
-  #
-  #   根因：Amice 的 VM 只有 x0..x31 共 32 个虚拟寄存器，而 dex2c 生成的
-  #   函数把 Dalvik 的每个局部变量映射成一个 C 变量（Dalvik 最多 255 个
-  #   局部变量），寄存器需求天生超限。nox 当初的 ncg_stub_recover 也是
-  #   这个坑（values=22 就超），靠「拆函数」才过 —— 但 dex2c 产物是引擎
-  #   生成的一整个方法，没法为了 VMP 去拆。
-  #
-  #   留着注解的代价：实测 .so 从 527KB 涨到 1.2MB（Amice 把 profile 和
-  #   VM runtime 全编进去了），而 .ncx 一个字节没变、没有函数被虚拟化 ——
-  #   纯亏 674KB。所以这里不再打。
-  #
-  #   要保护 dex2c 产物得换路子（PVM2 在 Dalvik 层虚拟化 / VMPacker 做
-  #   二进制级 VMP / 或干脆只做 flatten）。--vmp 现在的实际作用是保护
-  #   sigcheck 与 stringenc 自己的小函数（它们的寄存器需求小得多）。
-  _MARK_EXTRA=()
-  if [[ $WANT_VMP -eq 1 ]]; then
-    echo "[mark] VMP: dex2c 产物【不】打注解（实测 4/4 因寄存器预算被跳过，见 protect.sh 注释）"
-  fi
-  # ═══ 2026-11-18：dex2c 产物【不再】进 .ncx ═══════════════════════
-  #
-  # 用户决策：撤掉 dex2c 产物的加密，改留 .text 明文。
-  #
-  # 依据（实测，不是推断）：
-  #   ① dex2c 不是混淆、不是加密，只是"换个执行形态"（解释器 → native）。
-  #      解开 .ncx 后读明文 ARM64，类名/方法名/签名全是 .rodata 里的明文常量。
-  #      实测 attachBaseContext 的反汇编里直接可读出：
-  #         adrp/add → "java/lang/Object" "getClass" "()Ljava/lang/Class;"
-  #      攻击者把 blr 序列翻译回 Java 调用的成本 ≈ 读 jadx 输出。
-  #   ② 也就是说加密只把"1 小时"变成"2 小时"（多一道解锁手续），
-  #      而解锁链本身是可脚本化的（nox 文档 §15.7 已记载）。
-  #   ③ 这 4 个方法实测内容是纯 UI：
-  #        k(1336B)               → theme_prefs / theme_mode / SYSTEM /
-  #                                 theme_color / DYNAMIC / custom_seed_color
-  #        attachBaseContext(198B)→ "[StartTheme] App" + uiMode
-  #        onCreate(358B)         → show_crash / crash_info
-  #        onConfigurationChanged → 空
-  #      无密钥、无校验、无业务核心 → 明文暴露无实质损失。
-  #   ④ 体积：这 4 个方法转译后 31,228 B，占 .ncx 55,636 B 的 56%。
-  #      而 .ncx 是密文（熵 8.0），zlib 完全压不动 → 线性增加 APK 体积；
-  #      留在 .text（明文）则能正常压缩。
-  #
-  # 所以这里【故意不调用】so_section_mark.py 对 dex2c 产物打标记。
-  # dex2c 产物由 Dex2C 引擎生成，本身不带 section 属性 → 自动落 .text。
-  #
-  # ⚠️ 仍保留 sig_check.c / sig_guard2.c 的段标记：它们是【源码内】
-  #    的 SIG_SEC_MARKED / G2_SEC_MARKED 宏，不经过本工具。
-  # ⚠️ 下面的守卫语义已反转：从"必须标记"改为"必须不标记"。
-  # ⚠️⚠️ 2026-11-18 二次修正（run 44148280741 实测）：
-  #   首版是「完全不标记 → 落 .text」，结果 dex2c 产物在 .text 里
-  #   被 Flatten 混淆，膨胀 3.7 倍（k 方法 22,716 → 84,648 B），
-  #   .text 从 107,764 涨到 228,772 B，APK 反而大 82 KB。
-  #
-  #   也就是说：只把"加密"撤掉不够 —— 还必须同时阻止混淆。
-  #   而 AMICE_OBF_SKIP_SECTIONS 是按【段】排除的，dex2c 产物若在
-  #   .text 就与正常代码同段，无法区分。
-  #
-  #   解法演进（三代）：
-  #     ② 打专属段 .d2c + 段级排除 → 能用，但【段名本身是情报】：
-  #        readelf -S 一眼看到「这个段是 dex2c 产物，重点看这」。
-  #     ③ 当前方案：留在 .text + annotate("+no_obf")。
-  #        amice 的 aotu/obf_skip.rs 读注解跳过混淆，
-  #        .text 里 150+ 个函数混在一起，段结构上零特征。
-  if [[ $WANT_TRANSPILE -eq 1 ]]; then
-    echo "[mark] dex2c 产物 → 留在 .text，只打 annotate(\"+no_obf\")"
-    # 关键：--section ".text"（不是新段名）+ --annotate "+no_obf"
-    #   · 写 section(".text") 等价于"没有 section 属性" —— 编译器本来就
-    #     放这里，实测 elfdump 只剩一个 .text，不产生任何额外段
-    #   · 而 so_section_mark.py 的 --annotate 路径必须带 --section
-    #     （ANNOTATED_ATTR 由 ATTR 派生，仍含 section(...)），
-    #     所以不能省略，只能显式写 .text
-    #   · 段名是情报：`.d2c` 会让 readelf -S 一眼看到「这是 dex2c 产物」；
-    #     留在 .text 后与 150+ 个函数混在一起，段结构上零特征
-    #   · amice 侧的 aotu/obf_skip.rs 读 +no_obf 跳过全部混淆
-    python3 "$GUARD_SRC/so_section_mark.py" "$WORK/project/jni" \
-      --rule dex2c-jni \
-      --rule dynamic-register-jni \
-      --section ".text" \
-      --annotate "+no_obf" \
-      --exclude nc_guard_jni.c \
-      2>&1 | sed 's/^/  [mark] /' || {
-      echo "❌ dex2c 产物打 +no_obf 注解失败" >&2
-      exit 1
-    }
-  fi
-
-  # ── 守卫（2026-11-18 三版：annotate 方式）─────────────────────────
-  #
-  # 判据：dex2c 产物必须带 annotate("+no_obf")，且【不得】标进 .ncx。
-  #
-  # 三次演进（每次都是一次实测翻车）：
-  #   ① 「必须都标进 .ncx」→ 与「不加密」决策冲突
-  #   ② 「不许有任何 .ncx 标记 + 打 .d2c 段」→ 段名是情报，且
-  #      grep --include='*.c' 扫全目录把 nc_strdec.c 算进来 → 假红
-  #   ③ 现在：留在 .text + annotate。判据精确到 dex2c 文件 + 退出码兜底。
-  _D2C_ANNOT=$( grep -rl 'no_obf' "$WORK/project/jni" \
-                   --include='Java_*.cpp' --include='Dex2C.cpp' 2>/dev/null \
-                   | wc -l ) || true
-  _D2C_IN_NCX=$( grep -rl 'section(".ncx")' "$WORK/project/jni" \
-                   --include='Java_*.cpp' --include='Dex2C.cpp' 2>/dev/null \
-                   | wc -l ) || true
-  _D2C_ANNOT=${_D2C_ANNOT:-0}
-  _D2C_IN_NCX=${_D2C_IN_NCX:-0}
-
-  if [[ $WANT_TRANSPILE -eq 1 && $_D2C_ANNOT -eq 0 ]]; then
-    echo "❌ 勾了 dex2c 但没有任何产物带 +no_obf 注解" >&2
-    echo "   → 那它们会被 Flatten 混淆（实测 k 方法 22,716 → 84,648 B）" >&2
-    echo "   → 检查 so_section_mark.py 的 --annotate 是否生效" >&2
-    exit 1
-  fi
-  if [[ $_D2C_IN_NCX -gt 0 ]]; then
-    echo "❌ 检出 $_D2C_IN_NCX 个 dex2c 文件被标进 .ncx（加密段）" >&2
-    echo "   → 2026-11-18 决策：dex2c 明文可还原，加密只为体积埋单" >&2
-    exit 1
-  fi
-  echo "[mark] dex2c 产物：$_D2C_ANNOT 个文件带 +no_obf（留 .text 不混淆），.ncx 0 处"
-
+  _stage_mark_dex2c
 fi
 
 # ── 纯 C 解密桩的段标记（2026-11-09）────────────────────────────────
@@ -3356,41 +3412,7 @@ fi
 # 由"可删开关"变"承重墙"(修复 sigcheck-only 删开关静默绕过的最大缺口)。
 # 必须在插桩/loadLibrary 之后、stringenc 之前:新类常量可被 stringenc 顺带加密。
 if [[ $WANT_SIGCHECK -eq 1 ]]; then
-  # ⚠️⚠️ 2026-10-20 修 CI 红：dex2c + sigcheck 组合下此处曾【必失败】。
-  #
-  # 根因链（本地已复现，输出与 CI build.log 逐字一致）：
-  #   dex2c 把 LAUNCHER activity 的 onCreate 抽成 native 壳
-  #     （build.log: `🔧 .../MainActivity.smali: 1 个方法 → native`）
-  #   → inject-javacheck.py 按【报错三十九】防线跳过 native 壳上的点
-  #     （给 native 方法凭空造方法体 → 回编炸
-  #      "A native method cannot have any instructions"）
-  #   → sites 为空 → 该脚本 return 2
-  #   → 本脚本 set -e(protect.sh:49) 直接杀掉流水线，
-  #     日志停在"🏷️ 自适应命名"之后，无任何 Error/Traceback（极难定位）
-  #
-  # 为什么 dex2c 组合下 return 2 不是缺陷、不该 fail-fast：
-  #   inject-loadlib.py:26 已明确——联合方案的 onCreate 兜底【不需要】，
-  #   因为 onCreate 进 so 变 native 壳后，攻击者删 loadLibrary 即触发
-  #   UnsatisfiedLinkError（fail-closed），壳本身就是承重墙；
-  #   且 app 侧 <clinit> 的 loadLibrary 注入点仍在（双保险的另一半）。
-  #
-  # 故：dex2c 组合 → 记警告放行；非 dex2c 组合 → 仍 fail-fast
-  #   （那种场景没有 native 壳保护，注入不到就是真缺口，必须红）。
-  #
-  # --apk（报错五十九，2026-11-04）：把原始 APK 传进去，让注入器从 dex header
-  #   读权威方法数来决定落点。不给也能跑（回落到扫 .method × 1.25 的保守估算），
-  #   但给了才能精确判断 classes.dex 是否贴顶——真实大型包经 R8 编译后
-  #   classes.dex 常是 65519/65536（余量 17），固定写 smali/ 必炸
-  #   "Unsigned short value out of range: 65536"。
-  if ! python3 "$ROOT/scripts/guard/javalink/inject-javacheck.py" \
-      "$WORK/decompiled" --so-name nc --apk "$STEP5_APK"; then
-    if [[ $WANT_TRANSPILE -eq 1 ]]; then
-      log_warn "javacheck 无可用调用点 —— dex2c 组合下 onCreate 已是 native 壳（报错三十九防线跳过），放行；app 侧 <clinit> loadLibrary 兜底仍在"
-    else
-      echo "❌ javacheck 注入失败（非 dex2c 组合，无 native 壳保护 = 真缺口）" >&2
-      exit 1
-    fi
-  fi
+  _stage_javacheck
 fi
 
 # ── 第三层兜底：直接调用 System.load + 字符串加密（2026-12-10 建，12-12 改直调）──

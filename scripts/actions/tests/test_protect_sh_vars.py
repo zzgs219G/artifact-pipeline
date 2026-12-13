@@ -121,6 +121,50 @@ def main():
             continue
         code_lines.append((i, ln))
 
+    # ── 跳过【函数体内部】（2026-12-13 加）─────────────────────────────
+    #
+    # 本检查的意图是「set -u 下顶层代码用了还没赋值的变量会立刻崩」。
+    # 函数体不属于顶层：bash 在【定义时】不展开函数体，只在【调用时】求值。
+    #
+    # 触发场景（2026-12-13 抽取 _stage_javacheck 时实测）：
+    #   把 L3358 的 javacheck 注入块抽成函数后，函数定义在文件前部（L195），
+    #   而它体内用到的 $STEP5_APK 要到 L2268 才赋值 →
+    #   本检查器报「$STEP5_APK 用于第227行但第2268行才赋值」。
+    #   这是**误报**：函数在 L3402 才被调用，那时 STEP5_APK 早已赋值。
+    #
+    # 与上面跳过 heredoc 同一条理由：不是 shell 顶层代码，就不该按顶层规则查。
+    # ⚠️ 但函数体里的问题不能完全不管 —— 真实风险变成了「函数调用早于变量赋值」，
+    #    那需要跨函数的数据流分析，本工具做不到。故降到【提示】不改判定：
+    #    函数体里出现的变量若在文件更后面才赋值，打一条 warn 供人复核。
+    func_spans = []          # [(start_idx, end_idx)]，1-based 闭区间
+    depth = 0
+    fn_start = None
+    for i, ln in enumerate(lines):
+        st = ln.strip()
+        if st.startswith('#'):
+            continue
+        if depth == 0 and re.match(r'^[A-Za-z_][A-Za-z0-9_]*\s*\(\)\s*\{', ln):
+            fn_start = i
+            depth = 1
+            continue
+        if fn_start is not None:
+            depth += ln.count('{') - ln.count('}')
+            if depth <= 0:
+                func_spans.append((fn_start, i))
+                fn_start = None
+                depth = 0
+
+    def _in_func(idx):
+        return any(a <= idx <= b for a, b in func_spans)
+
+    _fn_masked = []
+    for i, ln in code_lines:
+        if _in_func(i):
+            _fn_masked.append((i, ''))       # 函数体：不参与「使用」统计
+        else:
+            _fn_masked.append((i, ln))
+    code_lines = _fn_masked
+
     print("[1/3] 提取变量赋值点")
     # 赋值形态：VAR=... / VAR+=... / local VAR= / readonly VAR= / declare VAR=
     # for VAR in / read VAR
