@@ -3347,13 +3347,41 @@ if [[ "$NC_DIRECT_LOAD" == "1" ]]; then
   _rl_rc=0
   python3 "$ROOT/scripts/inject/inject-direct-load.py" "$WORK/decompiled" || _rl_rc=$?
   if [[ $_rl_rc -ne 0 ]]; then
-    if [[ $WANT_SIGCHECK -eq 1 || $WANT_TRANSPILE -eq 1 || $WANT_ENVCHECK -eq 1 \
-          || $WANT_NATIVE_STUB -eq 1 ]]; then
-      log_err "NC_DIRECT_LOAD=1 但注入失败（rc=$_rl_rc，找不到 LAUNCHER 或注入点）"
-      log_err "  本组合有 so，必然存在 LAUNCHER —— 注入失败是真缺口，构建终止"
+    # ⚠️ 2026-12-13 重写：原来是「有 so 就 exit 1」。那个假设是错的。
+    #
+    #   §3.12.12 的设计原则是「四层各自独立兜底 —— 任一层单独存在都能把
+    #   nc 拉起来」。既然这样，L3 注不进去就不该让整个构建失败：
+    #   L2（DT_NEEDED）/ L4（Provider）仍在，nc 照样能加载。
+    #
+    #   48 个真实 APK 实测：12 个（25%）的 L3 完全注不进去，原因是
+    #     · 5 个 onCreate 已是 native（包被别人 dex2c 之类转译过）
+    #     · 4 个是壳应用（业务 dex 加密，运行时才解密）
+    #     · 2 个没 override onCreate
+    #     · 5 个 .locals 0（无局部寄存器）
+    #   这些都不是我们的 bug，但原来会让这些包**直接出不了包**。
+    #
+    #   先例：inject-javacheck 遇到同类情况是「有兜底就放行」
+    #     log_warn "javacheck 无可用调用点 …… app 侧 <clinit> loadLibrary 兜底仍在"
+    #   L3 是唯一不一致的那个 —— 现在对齐。
+    #
+    # 判据：本组合是否**还有别的层在兜底**。全都没了就真缺口，才 exit 1。
+    _other_layer=0
+    [[ "$NC_HIDE_LOAD" == "1" ]] && _other_layer=1      # ② DT_NEEDED
+    [[ "$NC_PROVIDER_LOAD" == "1" ]] && _other_layer=1  # ④ Provider
+    [[ "$NC_LOADLIB" == "1" ]] && _other_layer=1        # ① dex 插桩
+    if [[ $_other_layer -eq 1 ]]; then
+      log_warn "第③层注入失败（rc=$_rl_rc）—— 本轮 L3 不生效，靠其它层兜底"
+      log_warn "  常见原因：这个包已被别的工具加固过（onCreate 已是 native）、"
+      log_warn "  或是壳应用（业务 dex 加密）/ 目标方法 .locals 0 / 没 override onCreate"
+      log_warn "  生产包若在意这一层，可先脱壳再跑；不影响本次出包"
+    elif [[ $WANT_SIGCHECK -eq 1 || $WANT_TRANSPILE -eq 1 || $WANT_ENVCHECK -eq 1 \
+            || $WANT_NATIVE_STUB -eq 1 ]]; then
+      log_err "NC_DIRECT_LOAD=1 但注入失败（rc=$_rl_rc），且 ①②④ 三层全关 —— 没有任何兜底"
+      log_err "  这是真缺口（nc 不会被加载），构建终止"
       exit 1
+    else
+      log_warn "NC_DIRECT_LOAD=1 但本组合无 so / 无 LAUNCHER，跳过第三层（符合预期）"
     fi
-    log_warn "NC_DIRECT_LOAD=1 但本组合无 so / 无 LAUNCHER，跳过第三层（符合预期）"
   fi
 fi
 
