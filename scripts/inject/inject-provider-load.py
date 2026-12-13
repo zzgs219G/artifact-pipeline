@@ -109,14 +109,15 @@ def get_package_name(manifest_path):
 
 
 def install_class(decompiled_dir, apk_path=None):
-    """把类文件落到合适的 smali 目录。返回落点。
+    """把 ProviderInit.smali 落到容量允许的 smali 目录，返回落点。
 
-    ⚠️ 实现走 scripts/lib/apk-common.py（2026-12-13 合并 —— 本文件与另一个
-       注入器的 install_class 曾逐行重复 6 块，差异只有类文件路径与 need）。
+    与 inject-direct-load 的同名函数共用 apk-common.install_smali_class，
+    差异只在两处（各自的类文件与 need_methods）：
+      · STUB_SMALI / CLASS_FILE → ProviderInit 的路径
+      · need_methods=16         → ProviderInit 约 8 个方法，留余量到 16
 
-    落点选择复用 dex-capacity.pick_target_dir，不自己挑「序号最大」：
-    序号最大 ≠ 最空。真实大型包 classes.dex 常贴顶（65519/65536），
-    随手塞进去会炸 "Unsigned short value out of range: 65536"（报错五十九）。
+    ⚠️ need 给少了会撑爆 dex（报错五十九："Unsigned short value out of
+       range: 65536"），给多了会误判"装不下"。见另一个注入器的同名说明。
     """
     dc = _load_dex_capacity()
     return apk.install_smali_class(
@@ -183,11 +184,10 @@ def do_inject(decompiled_dir, apk_path=None, dry_run=False):
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument('decompiled_dir')
-    ap.add_argument('--apk', default=None,
-                    help='原 APK（给 dex-capacity 读真实方法数决定落点）')
-    ap.add_argument('--dry-run', action='store_true')
+    # ⚠️ 2026-12-13：参数定义走 apk-common.build_inject_parser ——
+    # 两个注入器的 argparse 曾逐行重复（行级扫描测到 2 块）。
+    # 只统一参数，**不合并 main()**（后续流程不同）。
+    ap = apk.build_inject_parser('第④层：AXML 注册 ContentProvider 加载 nc')
     args = ap.parse_args()
 
     if not os.path.isdir(args.decompiled_dir):

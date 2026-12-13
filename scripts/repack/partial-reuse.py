@@ -104,25 +104,13 @@ def _make_lfh(name, method, crc, csize, fsize, flags=0, mtime=0, mdate=0x0021,
 
 def _make_cd(name, method, crc, csize, fsize, offset, flags=0, mtime=0,
              mdate=0x0021, extra=b''):
-    nb = name.encode('utf-8')
-    return (b'PK\x01\x02'
-            + struct.pack('<H', 20)
-            + struct.pack('<H', 20 if method == 8 else 10)
-            + struct.pack('<H', flags)
-            + struct.pack('<H', method)
-            + struct.pack('<HH', mtime, mdate)
-            + struct.pack('<I', crc)
-            + struct.pack('<I', csize)
-            + struct.pack('<I', fsize)
-            + struct.pack('<H', len(nb))
-            + struct.pack('<H', len(extra))
-            + struct.pack('<H', 0)
-            + struct.pack('<H', 0)
-            + struct.pack('<H', 0)
-            + struct.pack('<I', 0)
-            + struct.pack('<I', offset)
-            + nb
-            + extra)
+    """构造 CD 记录。实现走 zip-format.build_cd（2026-12-13 合并）。
+
+    ⚠️ 保留这个薄包装而不是直接调用：调用点用的是 `offset` 这个参数名，
+       而 build_cd 里叫 `lfh_off`。改名会牵动本文件多处，收益为零。
+    """
+    return _ZF.build_cd(name, method, crc, csize, fsize, offset,
+                        flags=flags, mtime=mtime, mdate=mdate, extra=extra)
 
 
 def _data_start(buf, lfh_off):
@@ -281,29 +269,22 @@ def verify(out_apk, origin_name=ORIGIN_NAME):
     with open(out_apk, 'rb') as f:
         data = f.read()
 
-    eocd_off = _ZF.find_eocd(data)   # 健壮版：跳过 comment 里的假签名
-    if eocd_off < 0:
+    # ⚠️ 2026-12-13：EOCD/CD 解析走 scripts/lib/zip-format.py
+    # （本文件与另一个 reuse 脚本行级重复 10 块，全是 ZIP 格式规范）。
+    summ = _ZF.read_eocd_summary(data)
+    if summ is None:
         return ['找不到 EOCD']
-    total = struct.unpack('<H', data[eocd_off + 10:eocd_off + 12])[0]
-    cd_size, cd_off = struct.unpack('<II', data[eocd_off + 12:eocd_off + 20])
+    total, cd_size, cd_off = summ['total'], summ['cd_size'], summ['cd_off']
 
+    # ⚠️ 中央目录遍历走 zip-format.iter_central_directory（2026-12-13 合并）。
+    #    原实现自己按偏移解 46 字节固定头 —— 与另一个 reuse 脚本逐字相同。
     entries = {}
-    p = cd_off
-    for _ in range(total):
-        if data[p:p + 4] != b'PK\x01\x02':
-            problems.append('中央目录条目非法 @ %d' % p)
-            break
-        method = struct.unpack('<H', data[p + 10:p + 12])[0]
-        crc = struct.unpack('<I', data[p + 16:p + 20])[0]
-        csize = struct.unpack('<I', data[p + 20:p + 24])[0]
-        fsize = struct.unpack('<I', data[p + 24:p + 28])[0]
-        namelen = struct.unpack('<H', data[p + 28:p + 30])[0]
-        elen = struct.unpack('<H', data[p + 30:p + 32])[0]
-        clen = struct.unpack('<H', data[p + 32:p + 34])[0]
-        off = struct.unpack('<I', data[p + 42:p + 46])[0]
-        name = data[p + 46:p + 46 + namelen].decode('utf-8', 'replace')
-        entries[name] = (method, crc, csize, fsize, off)
-        p += 46 + namelen + elen + clen
+    try:
+        for e in _ZF.iter_central_directory(data, cd_off=cd_off, total=total):
+            entries[e['name']] = (e['method'], e['crc'], e['csize'],
+                                  e['fsize'], e['lfh_off'])
+    except _ZF.ZipFormatError as ex:
+        problems.append(str(ex))
 
     if len(entries) != total:
         problems.append('解析到 %d 条，EOCD 声明 %d 条' % (len(entries), total))

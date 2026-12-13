@@ -42,82 +42,28 @@ if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 from scripts.lib import axml_read as _AX   # noqa: E402
 
-RES_STRING_POOL_TYPE = 0x0001
-RES_XML_START_ELEMENT_TYPE = 0x0102
-ATTR_TYPE_BOOLEAN = 0x12
+# ⚠️ 2026-12-13：AXML 常量与改写逻辑已移入 scripts/lib/axml-read.py。
+#    本文件不再自己解析/改写 AXML 结构（patch_manifest 是薄包装）。
 STRING_POOL_UTF8_FLAG = 0x100
 
 
 
 
 def patch_manifest(path):
-    """把 application/debuggable 强制改为 false。
-    返回 (changed: int, msg: str)。属性不存在时 changed=0 且不算错误。"""
-    with open(path, 'rb') as fp:
-        data = bytearray(fp.read())
+    """把 application/debuggable 强制改为 false。返回 (changed, message)。
 
-    if data[:4] != b'\x03\x00\x08\x00':
-        raise ValueError('不是二进制 AXML（头 4 字节应为 03 00 08 00）')
+    返回 (changed: int, msg: str)。属性不存在时 changed=0 且不算错误。
 
-    # ⚠️ 2026-12-13：解析走 scripts/lib/axml-read.py（单一真相）。
-    #    旧实现在本文件里自己写 _iter_chunks/_parse_string_pool，
-    #    与 patch-extractnativelibs 行级重复 33 块。
-    strings = None
-    for (ctype, off, _hs, _sz) in _AX.iter_chunks(data, strict=False):
-        if ctype == _AX.RES_STRING_POOL_TYPE:
-            strings = _AX.read_string_pool(data, off)
-            break
-    if strings is None:
-        raise ValueError('AXML 中未找到字符串池')
+    ⚠️ 2026-12-13：核心算法走 scripts/lib/axml-read.py 的 set_boolean_attr。
 
-    name_idx = None
-    for i, s in enumerate(strings):
-        if s == 'debuggable':
-            name_idx = i
-            break
-    if name_idx is None:
-        # 字符串池里没有这个属性名 → manifest 根本没写 debuggable
-        # → 语义等价于 false（Android 默认）→ 无需改写，返回成功
-        return 0, '字符串池无 debuggable 条目（未设置 = 默认 false，无需改写）'
-
-    hits = []
-    for (ctype, off, _hs, _sz) in _AX.iter_chunks(data, strict=False):
-        if ctype != RES_XML_START_ELEMENT_TYPE:
-            continue
-        base = off + 16
-        attr_start, attr_size, attr_count = struct.unpack_from('<HHH', data, base + 8)
-        if attr_size < 20:
-            raise ValueError(f'attribute 结构异常: attr_size={attr_size}')
-        abase = off + 16 + attr_start
-        for k in range(attr_count):
-            ao = abase + k * attr_size
-            _ns, aname, _raw = struct.unpack_from('<III', data, ao)
-            tsize, _res0, ttype, tdata = struct.unpack_from('<HBBI', data, ao + 12)
-            if aname == name_idx:
-                hits.append((ao, ttype, tdata, tsize))
-
-    if not hits:
-        # 字符串池有该名字但没有元素真正使用它（罕见：池里残留），
-        # 同样视为"未设置"→ 默认 false
-        return 0, 'debuggable 未被任何元素使用（默认 false，无需改写）'
-
-    changed = 0
-    for ao, ttype, tdata, _tsize in hits:
-        data_off = ao + 16   # ns(4)+name(4)+raw(4)+size(2)+res0(1)+type(1)+data(4)
-        if ttype != ATTR_TYPE_BOOLEAN:
-            raise ValueError(
-                f'debuggable 类型异常: type=0x{ttype:02x}（应为 BOOLEAN 0x12）'
-                f' —— 不重建 AXML，宁失败也不产出错包')
-        if tdata != 0:
-            struct.pack_into('<I', data, data_off, 0)
-            changed += 1
-        # tdata == 0 已是 false，幂等跳过
-
-    if changed:
-        with open(path, 'wb') as fp:
-            fp.write(data)
-    return changed, f'{changed} 处改写（共 {len(hits)} 处该属性）'
-
+    ⚠️ 本脚本的缺省语义（与 patch-extractnativelibs **相反**，通过参数表达）：
+       debuggable 是原 App 可写可不写的属性，**未设置时 Android 默认就是
+       false**，所以"不存在"应当**成功返回**而不是报错。
+       照搬 extractNativeLibs 的行为会让绝大多数正常 App 构建失败。
+    """
+    return _AX.set_boolean_attr(
+        path, 'debuggable', target_true=False,
+        missing_is_ok=True, pool_missing_is_ok=True)
 
 def _main():
     if len(sys.argv) != 2:

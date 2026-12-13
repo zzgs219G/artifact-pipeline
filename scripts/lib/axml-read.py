@@ -181,3 +181,117 @@ def iter_start_elements(data, pool, strict=False):
             a_data = struct.unpack_from('<I', data, a + 16)[0]
             attrs.append((a_ns, a_name, a_raw, a_type, a_data))
         yield (off, hsize, size, name, attrs)
+
+# ── boolean 属性的原位改写（2026-12-13 合并）────────────────────────────
+#
+# patch-extractnativelibs.py 与 patch-debuggable.py 的 patch_manifest
+# 各有 ~55 行真实代码、行级重复 16 块。核心算法**完全相同**：
+#   找字符串池 → 找属性名索引 → 遍历 START_ELEMENT 定位属性
+#   → 改 4 字节 data 字段（原位，不重建 AXML）
+#
+# 差异只有四处，全部参数化：
+#   属性名 / 目标值 / 属性不存在时的行为 / 字符串池无该名时的行为
+#
+# ⚠️ 最初我判定「缺省语义相反（一个抛错一个放行）→ 不该合并」。
+#    那是只看差异、没看共同部分的 52 行。判据（AGENTS.md §2.9）说的是
+#    「换个调用方答案是否一样」—— **核心算法一样**，差异可用参数表达，
+#    所以该合并。
+#
+# ⚠️ 改写是**原位等尺寸**：只改 attribute 的 data 字段（4 字节），
+#    不动 AXML 结构、不改任何偏移、文件大小不变。
+#    这是本函数最关键的约束 —— 重建 AXML 需要重算全部 chunk 偏移，
+#    历史上手拼 AXML 失败过 6 轮。
+
+# attribute 结构：ns(4) name(4) rawValue(4) valueSize(2) res0(1) type(1) data(4)
+_ATTR_FIXED = 20
+_ATTR_TYPE_BOOLEAN = 0x12
+
+
+def set_boolean_attr(path, attr_name, target_true,
+                     missing_is_ok=False, pool_missing_is_ok=False,
+                     android_ns_only=True):
+    """把二进制 AXML 里某个 boolean 属性原位改成目标值。
+
+    Args:
+        path:               AXML 文件路径（会被原地改写）
+        attr_name:          属性名（如 'debuggable'），**不含** android: 前缀
+        target_true:        True → 写成 0xFFFFFFFF；False → 写成 0
+        missing_is_ok:      属性在 manifest 里不存在时是否算成功
+                            （True = 未设置即默认值，无需改写）
+        pool_missing_is_ok: 字符串池里根本没有该属性名时是否算成功
+        android_ns_only:    只改 android 命名空间下的属性（默认 True）
+                            —— 防同名非 android 属性被误改
+
+    Returns:
+        (changed_count, message)
+
+    Raises:
+        AxmlError: 结构异常、属性类型不是 BOOLEAN、或 missing_is_ok=False
+                   且找不到属性
+    """
+    with open(path, 'rb') as fp:
+        data = bytearray(fp.read())
+    if not is_axml(data):
+        raise AxmlError('不是二进制 AXML（头 4 字节应为 03 00 08 00）')
+
+    # 1) 找字符串池，定位属性名索引
+    pool = None
+    for (ctype, off, _hs, _sz) in iter_chunks(data, strict=False):
+        if ctype == RES_STRING_POOL_TYPE:
+            pool = read_string_pool(data, off)
+            break
+    if pool is None:
+        raise AxmlError('AXML 中未找到字符串池')
+
+    name_idx = find_string_index(pool, attr_name)
+    if name_idx is None:
+        if pool_missing_is_ok:
+            return 0, f'字符串池无 {attr_name} 条目（未设置 = 默认值，无需改写）'
+        raise AxmlError(
+            f'字符串池中无 {attr_name} 条目'
+            '(极少见的精简 manifest，暂不支持新增属性)')
+
+    # 2) 遍历 START_ELEMENT，收集该属性的绝对偏移
+    hits = []      # (attr_off, type, data)
+    for (off, hs, _sz, elem, attrs) in iter_start_elements(data, pool):
+        # 只要 android 命名空间下的（防同名非 android 属性）
+        for (ns, nm, _rw, tp, dt) in attrs:
+            if nm != name_idx:
+                continue
+            if android_ns_only and ns != NO_INDEX and ns < len(pool) \
+                    and 'schemas.android.com/apk/res/android' not in pool[ns]:
+                continue
+            # 属性绝对偏移 = 元素属性区基址 + 序号 * 属性尺寸
+            a_start, a_size = struct.unpack_from(
+                '<HH', data, off + hs + 8)
+            base = off + hs + a_start
+            for k in range(len(attrs)):
+                ao = base + k * a_size
+                an = struct.unpack_from('<I', data, ao + 4)[0]
+                if an == name_idx:
+                    hits.append((ao, tp, dt))
+                    break
+
+    if not hits:
+        if missing_is_ok:
+            return 0, f'{attr_name} 未被任何元素使用（默认值，无需改写）'
+        raise AxmlError(
+            f'manifest 中不存在 {attr_name} 属性'
+            '(原包没写该属性；需新增属性必须重建 AXML，超出本函数职责)')
+
+    # 3) 原位改值（等尺寸，不动结构）
+    want = 0xFFFFFFFF if target_true else 0
+    changed = 0
+    for (ao, tp, dt) in hits:
+        if tp != _ATTR_TYPE_BOOLEAN:
+            raise AxmlError(
+                f'{attr_name} 类型异常: type=0x{tp:02x}（应为 BOOLEAN 0x12）'
+                ' —— 不重建 AXML，宁失败也不产出错包')
+        if dt != want:
+            struct.pack_into('<I', data, ao + 16, want)
+            changed += 1
+
+    if changed:
+        with open(path, 'wb') as fp:
+            fp.write(bytes(data))
+    return changed, f'{changed} 处改写(共 {len(hits)} 处该属性)'

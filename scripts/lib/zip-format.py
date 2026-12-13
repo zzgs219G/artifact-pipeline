@@ -91,3 +91,112 @@ def find_eocd(data):
             return pos                   # 长度对上了，这才是真 EOCD
         pos -= 1
     return None
+
+# ── 中央目录解析（2026-12-13 合并）────────────────────────────────────
+#
+# `repack/partial-reuse.py` 与 `uncheck/zip-reuse.py` 各自实现了同一套
+# ZIP 中央目录解析（行级重复 10 块）：EOCD 字段布局、CD 记录字段偏移、
+# 名字/extra/comment 长度累加。ZIP 格式是固定规范 —— 换调用方答案一样。
+#
+# ⚠️ 只抽**解析**，不抽业务：两个脚本各自的"哪些条目值得共享、偏移怎么算"
+#    留在原地（上游 ZIP 结构不同，将来会各自演化）。
+
+EOCD_FIXED = 22
+CD_FIXED = 46
+
+
+def read_eocd_summary(data):
+    """读 EOCD 里的汇总字段。
+
+    Returns:
+        dict(total, cd_size, cd_off) 或 None（找不到 EOCD）
+
+    布局（EOCD 起始处）：
+        +0  sig(4)  +4 disk(2)  +6 cd_disk(2)  +8 entries_disk(2)
+        +10 entries_total(2)  +12 cd_size(4)  +16 cd_off(4)  +20 comment_len(2)
+    """
+    off = find_eocd(data)
+    if off is None:
+        return None
+    return {
+        'total': struct.unpack('<H', data[off + 10:off + 12])[0],
+        'cd_size': struct.unpack('<I', data[off + 12:off + 16])[0],
+        'cd_off': struct.unpack('<I', data[off + 16:off + 20])[0],
+    }
+
+
+def iter_central_directory(data, cd_off=None, total=None):
+    """迭代中央目录条目，产出 dict(name, method, crc, csize, fsize, off, cd_off)。
+
+    Args:
+        cd_off, total: 不传则从 EOCD 读
+
+    Raises:
+        ZipFormatError: CD 条目签名非法或越界
+
+    中央目录条目布局（CD_FIXED = 46 字节固定部分）：
+        +0  sig(4)=PK\x01\x02   +4 ver_made(2)     +6 ver_need(2)
+        +8  flags(2)             +10 method(2)      +12 time(2)
+        +14 date(2)              +16 crc(4)         +20 csize(4)
+        +24 fsize(4)             +28 namelen(2)     +30 elen(2)
+        +32 clen(2)              +34 disk(2)        +36 iattr(2)
+        +38 eattr(4)             +42 lfh_off(4)     +46 name...
+    """
+    if cd_off is None or total is None:
+        summ = read_eocd_summary(data)
+        if summ is None:
+            raise ZipFormatError('找不到 EOCD')
+        cd_off = summ['cd_off']
+        total = summ['total']
+
+    p = cd_off
+    n = len(data)
+    for _ in range(total):
+        if p + CD_FIXED > n:
+            raise ZipFormatError(f'中央目录越界 @ {p}')
+        if data[p:p + 4] != CD_SIG:
+            raise ZipFormatError(f'中央目录条目非法 @ {p}')
+        method = struct.unpack('<H', data[p + 10:p + 12])[0]
+        crc = struct.unpack('<I', data[p + 16:p + 20])[0]
+        csize = struct.unpack('<I', data[p + 20:p + 24])[0]
+        fsize = struct.unpack('<I', data[p + 24:p + 28])[0]
+        namelen = struct.unpack('<H', data[p + 28:p + 30])[0]
+        elen = struct.unpack('<H', data[p + 30:p + 32])[0]
+        clen = struct.unpack('<H', data[p + 32:p + 34])[0]
+        lfh_off = struct.unpack('<I', data[p + 42:p + 46])[0]
+        name = data[p + CD_FIXED:p + CD_FIXED + namelen].decode('utf-8', 'replace')
+        yield {'name': name, 'method': method, 'crc': crc, 'csize': csize,
+               'fsize': fsize, 'lfh_off': lfh_off, 'cd_hdr_off': p}
+        p += CD_FIXED + namelen + elen + clen
+
+
+class ZipFormatError(ValueError):
+    """ZIP 结构异常。继承 ValueError 以便旧 except 兼容。"""
+
+def build_cd(name, method, crc, csize, fsize, lfh_off,
+             flags=0, mtime=0, mdate=0x0021, extra=b'', comment=b''):
+    """构造一个 Central Directory Header 记录。
+
+    ⚠️ 字段顺序是 ZIP 规范硬约束（APPNOTE 4.3.12），不是随便排的。
+       两个 reuse 脚本各自写了一份相同的 pack 序列（行级重复 6 块之一）。
+
+    version_needed 按压缩方法自动取：deflate(8) → 20，其它 → 10。
+    """
+    nb = name.encode('utf-8')
+    return (CD_SIG
+            + struct.pack('<H', 20)                       # version made by
+            + struct.pack('<H', 20 if method == 8 else 10)  # version needed
+            + struct.pack('<H', flags)
+            + struct.pack('<H', method)
+            + struct.pack('<HH', mtime, mdate)
+            + struct.pack('<I', crc)
+            + struct.pack('<I', csize)
+            + struct.pack('<I', fsize)
+            + struct.pack('<H', len(nb))
+            + struct.pack('<H', len(extra))
+            + struct.pack('<H', len(comment))
+            + struct.pack('<H', 0)                        # disk number start
+            + struct.pack('<H', 0)                        # internal attrs
+            + struct.pack('<I', 0)                        # external attrs
+            + struct.pack('<I', lfh_off)
+            + nb + extra + comment)

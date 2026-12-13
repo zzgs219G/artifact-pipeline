@@ -236,3 +236,32 @@ def install_smali_class(decompiled_dir, stub_smali, class_file,
     with open(dst, 'w', encoding='utf-8') as fp:
         fp.write(src)
     return dst
+
+# ── 注入器 CLI 的公共参数（2026-12-13 合并）──────────────────────────
+#
+# inject-direct-load / inject-provider-load 的 argparse 逐行相同
+# （行级扫描测到 2 个重复块）：都是「解包目录 + 可选 --apk + --dry-run」。
+# 判据「换个调用方答案是否一样」→ 一样 → 该统一。
+#
+# ⚠️ **不合并它们的 main()**：两个注入器的后续流程不同
+#    （一个插 System.load、一个注册 Provider），只统一参数定义。
+
+def build_inject_parser(description):
+    """构造注入器通用的命令行解析器。
+
+    三个参数在四层注入器里语义一致：
+        decompiled_dir  apktool 解包目录（位置参数）
+        --apk           原 APK 路径；给 dex-capacity 读**真实**方法数决定落点
+                        （不给则回落到「扫 .method × 1.25」的保守估算）
+        --dry-run       只报状态不落盘
+
+    Args:
+        description: 各注入器自己的说明（会显示在 --help 顶部）
+    """
+    import argparse
+    ap = argparse.ArgumentParser(description=description)
+    ap.add_argument('decompiled_dir')
+    ap.add_argument('--apk', default=None,
+                    help='原 APK（给 dex-capacity 读真实方法数决定落点）')
+    ap.add_argument('--dry-run', action='store_true')
+    return ap

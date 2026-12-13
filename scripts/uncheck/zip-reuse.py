@@ -283,28 +283,24 @@ def verify(out_apk, origin_name=ORIGIN_NAME):
         data = f.read()
 
     # ── 手工解析中央目录 ─────────────────────────────────────────────
-    eocd_off = _ZF.find_eocd(data)   # 健壮版：跳过 comment 里的假签名
-    if eocd_off < 0:
+    # ⚠️ 2026-12-13：EOCD/CD 解析走 scripts/lib/zip-format.py
+    # （本文件与另一个 reuse 脚本行级重复 10 块，全是 ZIP 格式规范）。
+    summ = _ZF.read_eocd_summary(data)
+    if summ is None:
         return ['找不到 EOCD']
-    total = struct.unpack('<H', data[eocd_off + 10:eocd_off + 12])[0]
-    cd_size, cd_off = struct.unpack('<II', data[eocd_off + 12:eocd_off + 20])
+    total, cd_size, cd_off = summ['total'], summ['cd_size'], summ['cd_off']
 
+    # ⚠️ 中央目录遍历走 zip-format.iter_central_directory（2026-12-13 合并）。
+    # 注意本文件的元组形状是 (method, csize, fsize, lfh_off)，**不含 crc**
+    # —— 与 partial-reuse 不同（那个要 crc 做条目比对）。形状差异保留，
+    # 因为下游用法不同；只统一"怎么从字节里读出这些字段"。
     entries = {}
-    p = cd_off
-    for _ in range(total):
-        if data[p:p + 4] != b'PK\x01\x02':
-            problems.append(f'中央目录条目非法 @ {p}')
-            break
-        method = struct.unpack('<H', data[p + 10:p + 12])[0]
-        csize = struct.unpack('<I', data[p + 20:p + 24])[0]
-        fsize = struct.unpack('<I', data[p + 24:p + 28])[0]
-        namelen = struct.unpack('<H', data[p + 28:p + 30])[0]
-        elen = struct.unpack('<H', data[p + 30:p + 32])[0]
-        clen = struct.unpack('<H', data[p + 32:p + 34])[0]
-        off = struct.unpack('<I', data[p + 42:p + 46])[0]
-        name = data[p + 46:p + 46 + namelen].decode('utf-8', 'replace')
-        entries[name] = (method, csize, fsize, off)
-        p += 46 + namelen + elen + clen
+    try:
+        for e in _ZF.iter_central_directory(data, cd_off=cd_off, total=total):
+            entries[e['name']] = (e['method'], e['csize'], e['fsize'],
+                                  e['lfh_off'])
+    except _ZF.ZipFormatError as ex:
+        problems.append(str(ex))
 
     if len(entries) != total:
         problems.append(f'解析到 {len(entries)} 条，EOCD 声明 {total} 条')

@@ -49,6 +49,8 @@ API
 """
 import struct
 
+from scripts.lib import zip_format as _zip_format
+
 # APK Signing Block 的尾部魔数（16 字节，位于中央目录前）
 SIG_BLOCK_MAGIC = b'APK Sig Block 42'
 
@@ -56,34 +58,18 @@ SIG_BLOCK_MAGIC = b'APK Sig Block 42'
 V2_BLOCK_ID = 0x7109871A
 V3_BLOCK_ID = 0xF05368C0
 
-EOCD_SIG = b'PK\x05\x06'
-EOCD_MIN_SIZE = 22
 
 
 class SigningBlockError(ValueError):
     """签名块结构异常。继承 ValueError，调用方可用旧写的 except 兼容。"""
 
 
-def find_eocd(data):
-    """定位 EOCD。与 zip-format.find_eocd 同算法（此处内联以免多一层依赖）。"""
-    n = len(data)
-    if n < EOCD_MIN_SIZE:
-        return None
-    lo = max(0, n - EOCD_MIN_SIZE - 0xFFFF)
-    pos = n - EOCD_MIN_SIZE
-    while pos >= lo:
-        pos = data.rfind(EOCD_SIG, lo, pos + 4)
-        if pos < 0:
-            return None
-        if pos + EOCD_MIN_SIZE > n:
-            pos -= 1
-            continue
-        comment_len = struct.unpack('<H', data[pos + 20:pos + 22])[0]
-        if pos + EOCD_MIN_SIZE + comment_len == n:
-            return pos
-        pos -= 1
-    return None
-
+# ⚠️ 2026-12-13：EOCD 定位走 scripts/lib/zip-format.py（单一真相）。
+#    我最初在这里内联了一份 `find_eocd`，理由是「少一层依赖」——
+#    那是错的：它和 zip-format 的实现**逐字相同**，正是我刚在
+#    AGENTS.md §2.9 立的判据要消灭的东西（换个调用方答案完全一样 → 该统一）。
+#    同一包内 import 不引入任何外部依赖，那个理由是站不住的。
+_find_eocd = _zip_format.find_eocd
 
 def find_signing_block(data):
     """定位 APK Signing Block。
@@ -99,7 +85,7 @@ def find_signing_block(data):
         block_start = cd_off - 8 - size_total
         pairs 区间 = [block_start+8, cd_off-24)
     """
-    eocd = find_eocd(data)
+    eocd = _find_eocd(data)
     if eocd is None:
         raise SigningBlockError('找不到 EOCD')
     cd_off = struct.unpack_from('<I', data, eocd + 16)[0]

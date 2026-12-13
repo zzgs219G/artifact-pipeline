@@ -130,6 +130,43 @@ try:
 except Exception as e:
     check('标准库能读回手工拼的 zip', False, f'{type(e).__name__}: {e}')
 
+print('\n═══ 7. 中央目录解析（2026-12-13 合并）与标准库一致 ═══')
+import io as _io
+buf = _io.BytesIO()
+with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as z:
+    z.writestr('a.txt', 'hello')
+    z.writestr('dir/b.bin', b'x' * 500)
+    z.writestr('empty.txt', '')
+data2 = buf.getvalue()
+
+summ = Z.read_eocd_summary(data2)
+check('EOCD total 正确', summ['total'] == 3, str(summ))
+check('EOCD cd_off 在文件内', 0 < summ['cd_off'] < len(data2), str(summ))
+
+entries = list(Z.iter_central_directory(data2))
+check('解析出 3 条目', len(entries) == 3, str(len(entries)))
+zf = zipfile.ZipFile(_io.BytesIO(data2))
+std = {i.filename: (i.compress_size, i.file_size) for i in zf.infolist()}
+got = {e['name']: (e['csize'], e['fsize']) for e in entries}
+check('★ 条目名/大小与 zipfile 完全一致', got == std, f'{got} vs {std}')
+
+# LFH 偏移正确性：指向的确实是 PK\x03\x04
+for e in entries:
+    check(f"{e['name']!r} 的 lfh_off 指向 LFH 签名",
+          data2[e['lfh_off']:e['lfh_off'] + 4] == Z.LFH_SIG,
+          f"off={e['lfh_off']}")
+
+print('\n═══ 8. 中央目录解析的边界 ═══')
+check('无 EOCD → read_eocd_summary 返回 None',
+      Z.read_eocd_summary(b'\x00' * 100) is None)
+try:
+    list(Z.iter_central_directory(data2, cd_off=0, total=1))
+    check('CD 偏移指向非 CD 签名 → 抛错', False, '没抛')
+except Z.ZipFormatError:
+    check('CD 偏移指向非 CD 签名 → 抛错', True)
+check('ZipFormatError 是 ValueError 子类',
+      issubclass(Z.ZipFormatError, ValueError))
+
 print('\n' + '─' * 50)
 print(f'通过 {_pass}，失败 {_fail}')
 sys.exit(0 if _fail == 0 else 1)
