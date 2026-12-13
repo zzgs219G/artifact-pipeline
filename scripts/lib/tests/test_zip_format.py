@@ -167,6 +167,59 @@ except Z.ZipFormatError:
 check('ZipFormatError 是 ValueError 子类',
       issubclass(Z.ZipFormatError, ValueError))
 
+print('\n═══ 9. ★ build_cd 字段顺序（2026-12-13 补 —— 此前完全没测）═══')
+# ⚠️ 这是真实缺口：我加了 build_cd 却忘了写测试。验证方式是
+#    「故意把 csize/fsize 对调」，34 条断言居然全过 —— 才发现没测。
+cd = Z.build_cd('x.txt', method=8, crc=0xDEADBEEF, csize=100, fsize=200,
+                lfh_off=42, mtime=0x1234, mdate=0x5678)
+check('签名在开头', cd[:4] == Z.CD_SIG)
+check('长度 = 46 + 名字长度', len(cd) == 46 + len('x.txt'), str(len(cd)))
+
+ver_made, ver_need, flags, method = struct.unpack_from('<HHHH', cd, 4)
+check('version made by = 20', ver_made == 20, str(ver_made))
+check('version needed = 20（deflate）', ver_need == 20, str(ver_need))
+check('flags = 0', flags == 0, str(flags))
+check('method = 8', method == 8, str(method))
+
+tm, dm = struct.unpack_from('<HH', cd, 12)
+check('mtime/mdate 顺序正确', (tm, dm) == (0x1234, 0x5678), f'{tm:#x} {dm:#x}')
+
+crc, csize, fsize = struct.unpack_from('<III', cd, 16)
+check('★ crc/csize/fsize 顺序正确（对调即解压失败）',
+      (crc, csize, fsize) == (0xDEADBEEF, 100, 200),
+      f'{crc:#x} {csize} {fsize}')
+check('★ csize 在前 fsize 在后（不是反的）',
+      csize == 100 and fsize == 200, f'csize={csize} fsize={fsize}')
+
+nlen, elen, clen = struct.unpack_from('<HHH', cd, 28)
+check('nlen/elen/clen 正确', (nlen, elen, clen) == (5, 0, 0), f'{nlen} {elen} {clen}')
+check('lfh 偏移在 +42', struct.unpack_from('<I', cd, 42)[0] == 42)
+check('文件名紧随其后', cd[46:51] == b'x.txt')
+
+# version needed 按压缩方法：stored(0) → 10
+cd0 = Z.build_cd('a', method=0, crc=0, csize=0, fsize=0, lfh_off=0)
+check('method=0(stored) → version needed 10',
+      struct.unpack_from('<H', cd0, 6)[0] == 10)
+
+print('\n═══ 10. ★ build_cd 能被标准库读回（端到端）═══')
+name = 'y.bin'
+payload = b'abcdef'
+crc_y = zipfile.crc32(payload) & 0xFFFFFFFF
+lfh_y = Z.build_lfh(name, method=0, crc=crc_y,
+                    csize=len(payload), fsize=len(payload))
+cd_y = Z.build_cd(name, method=0, crc=crc_y,
+                  csize=len(payload), fsize=len(payload), lfh_off=0)
+eocd_y = (Z.EOCD_SIG + struct.pack('<HHHH', 0, 0, 1, 1)
+          + struct.pack('<II', len(cd_y), len(lfh_y) + len(payload))
+          + struct.pack('<H', 0))
+blob_y = lfh_y + payload + cd_y + eocd_y
+try:
+    got = zipfile.ZipFile(io.BytesIO(blob_y)).read(name)
+    check('标准库读回手工拼的 zip（build_cd 字段全对）', got == payload, repr(got))
+except Exception as e:
+    check('标准库读回手工拼的 zip（build_cd 字段全对）', False,
+          f'{type(e).__name__}: {e}')
+
 print('\n' + '─' * 50)
 print(f'通过 {_pass}，失败 {_fail}')
 sys.exit(0 if _fail == 0 else 1)

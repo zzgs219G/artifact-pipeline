@@ -639,6 +639,13 @@ git diff                          # 自查: 只含预期改动
   ⚠️ **也别在调用方自己写一份**「读 dex 头 / 解析 AXML / 解 ZIP」——
   先查 `scripts/lib/` 有没有；没有就加进 lib 并在 `__init__.py` 的
   `_ALIASES` 登记一行。判断该不该加：见 §2.9 的判据。
+- ⚠️ **改完 lib 模块后清 `__pycache__` 再测**（2026-12-13 踩过）：
+
+      rm -rf scripts/lib/__pycache__ scripts/__pycache__
+
+  `scripts/lib/__init__.py` 会把各模块加载并缓存字节码。改了源码但
+  不删缓存，测试**跑的还是旧代码** —— 我故意对调 `build_cd` 的
+  `csize`/`fsize` 后测试仍全绿，一度以为"测试没覆盖"，实际是缓存。
 - so 名统一 `nc`;`ndk_write_mk` 是唯一 mk 模板来源(报错十一)。
 - 每个新模块必须带最小回归测试(若仓库恢复 `tests/` 目录则挂进运行入口)。
 - 文档 `docs/流程文档.md` 与代码同步更新；变更留痕写进 `docs/变更历史/`
