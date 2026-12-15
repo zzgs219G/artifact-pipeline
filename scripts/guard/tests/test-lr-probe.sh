@@ -93,6 +93,13 @@ for name, kind in (('g_lr_bounds', 'var'), ('lr_phdr_cb', 'func'), ('lr_probe', 
 header = """/* 本文件由 test-lr-probe.sh 从 env_probes.c 原样抽取（勿手改）。
  * 只保留 lr_probe 及其私有依赖（回调 + 静态变量），不带动其它探针对
  * env_check 基础设施的依赖 —— 这样宿主编译不需要 nox/NDK 环境。 */
+/* ⚠️ 2026-12-15：必须最先定义 _GNU_SOURCE ——
+ *    struct dl_phdr_info 在 glibc 的 link.h 里受 #ifdef __USE_GNU 守卫。
+ *    Termux/bionic 的 link.h 没这个守卫 → 本地编得过；
+ *    CI（Ubuntu glibc）没定义它 → "invalid use of undefined type
+ *    'struct dl_phdr_info'" → 整套 test-lr-probe.sh 在 CI 上红。
+ *    （本地能过、CI 不能过 = 最坏的一类环境差异） */
+#define _GNU_SOURCE 1
 #include <stdint.h>
 #include <stddef.h>
 #include <elf.h>
@@ -162,12 +169,12 @@ int helper_call_lr(void) {
 C
 
 echo "==> 编译主程序 + helper.so（$CC_BIN）"
-"$CC_BIN" -O2 -fPIC -o "$_T/lr.o" -c "$_T/lr.c" \
+"$CC_BIN" -O2 -fPIC -D_GNU_SOURCE -o "$_T/lr.o" -c "$_T/lr.c" \
     || { echo "❌ lr.c 编译失败" >&2; exit 1; }
-"$CC_BIN" -O2 -o "$_T/test_lr" "$_T/main.c" "$_T/lr.o" \
+"$CC_BIN" -O2 -D_GNU_SOURCE -o "$_T/test_lr" "$_T/main.c" "$_T/lr.o" \
           -Wl,--export-dynamic -ldl \
     || { echo "❌ 主程序链接失败（--export-dynamic 符号导出？）" >&2; exit 1; }
-"$CC_BIN" -O2 -shared -fPIC -o "$_T/helper.so" "$_T/helper_call.c" \
+"$CC_BIN" -O2 -shared -fPIC -D_GNU_SOURCE -o "$_T/helper.so" "$_T/helper_call.c" \
           -fno-optimize-sibling-calls -ldl \
     || { echo "❌ helper.so 编译失败" >&2; exit 1; }
 
@@ -195,7 +202,7 @@ s = s[:j] + "return 1;" + s[j + len("return 0;"):]
 open(dst, "w", encoding="utf-8").write(s)
 print("破坏完成：模块外判 0 / 模块内判 1（两项都翻面）")
 PY
-"$CC_BIN" -O2 -o "$_T/test_lr_bad" "$_T/main.c" "$_T/lr_bad.c" \
+"$CC_BIN" -O2 -D_GNU_SOURCE -o "$_T/test_lr_bad" "$_T/main.c" "$_T/lr_bad.c" \
           -Wl,--export-dynamic -ldl 2>"$_T/build_bad.log" \
     || { bad "反向验证中止：破坏版编译失败 $(tail -1 "$_T/build_bad.log")"; }
 if [ -x "$_T/test_lr_bad" ]; then
