@@ -179,6 +179,14 @@ jobs:
         if: steps.scope.outputs.docs == 'true'
         run: python3 scripts/actions/tests/test-docs-paths.py
 
+      # 防御清册自检（2026-12-15 立）：清册里写的每条判据必须
+      #   · 文件真实存在（否则是照抄来的假判据）
+      #   · **在 CI 里被 run**（没注册的测试连 skipped 都不显示 = 没这条防线）
+      # 这份断言就是「清册自己会不会过期」的机制。
+      - name: 防御清册自检（判据必须存在且已注册 CI）
+        if: steps.scope.outputs.docs == 'true' || steps.scope.outputs.code == 'true'
+        run: python3 scripts/actions/tests/test-defense-manifest.py
+
       - name: schema 结构自检（全部卡片）
         if: steps.scope.outputs.code == 'true'
         run: |
@@ -624,6 +632,15 @@ jobs:
       - name: 处置链第三层（exit_group，SIG_IGN 拦不住）
         if: steps.scope.outputs.code == 'true'
         run: bash scripts/guard/tests/test-die-layer3.sh
+
+      # 2026-12-15 补：这三套本地全绿但从没进 CI（与 2026-11-27 那批同型）。
+      # 没注册的测试连 skipped 都不显示 —— 等于没有这条防线。
+      - name: 此前未接入 CI 的三套（包名过滤 / 证书指纹 / LR 探针）
+        if: steps.scope.outputs.code == 'true'
+        run: |
+          python3 scripts/guard/tests/test-apk-locate-pkg-filter.py
+          python3 scripts/guard/tests/test-extract-cert-fp.py
+          bash    scripts/guard/tests/test-lr-probe.sh
 
       # ⚠️ test-sig-verify.sh 未接入：它需要一份【已签名的真实 APK】作为夹具，
       # 而 CI 干净树里没有。该脚本在没有 APK 时是 `skip + exit 0`——
