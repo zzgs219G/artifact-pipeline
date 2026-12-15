@@ -48,7 +48,12 @@ AGENTS = os.path.join(ROOT, 'AGENTS.md')
 # `scripts/.../tests/xxx.py`（**N 断言**
 PAT = re.compile(r'`(scripts/[a-z0-9_/.\-]+tests/[a-z0-9_.\-]+\.py)`（\*\*(\d+) 断言\*\*')
 # 「条件性数字」的记号（出现在 N 断言 之后的一小段里）
-COND = re.compile(r'^[^）]{0,80}?(时\s*\d+\s*条|缺它|取决于|因环境)')
+# 「条件性数字」：文档可以写「主值 + 条件值」（如「15 断言；CI 上 7 条」）。
+# 断言判据：实际值 == 主值 **或** == 任一条件值，都算过。
+# ⚠️ 第一版是「见到条件就跳过不查」—— 那等于给这些数开了后门
+#    （改了测试数也不会红）。改成双值比对：两条路都堵上。
+COND_NUM = re.compile(r'(?:时|CI\s*上|环境)\s*(\d+)\s*条')
+COND_ANY = re.compile(r'^[^）]{0,90}?(时\s*\d+\s*条|CI\s*上\s*\d+\s*条|缺它|取决于|因环境)')
 
 _pass = 0
 _fail = 0
@@ -95,11 +100,26 @@ def main():
     for m in hits:
         path, doc = m.group(1), int(m.group(2))
         tail = s[m.end():m.end() + 90]
-        if COND.search(tail):
+        # 条件性数字：抽出条件值（如「CI 上 7 条」→ 7），实际值等于主值
+        # 或任一条件值都算过。见 COND_NUM 注释。
+        alt = [int(x) for x in COND_NUM.findall(tail)] if COND_ANY.search(tail) else []
+        if alt:
             skipped += 1
-            print(f'  ⏭️  {os.path.basename(path):<30} 文档 {doc:<4}'
-                  f'（条件性数字，跳过 —— {tail[:36].strip()!r}）')
+        if not os.path.isfile(os.path.join(ROOT, path)):
+            bad(f'{path} 不存在（文档里抄了它）')
             continue
+        act = run_count(path)
+        if act is None:
+            bad(f'{os.path.basename(path)} 取不到断言数（输出格式变了？）')
+            continue
+        if act == doc or act in alt:
+            tag = f'（条件值 {alt} 之一）' if act != doc else ''
+            ok(f'{os.path.basename(path):<30} 文档 {doc:<4} 实际 {act}{tag}')
+        else:
+            bad(f'{os.path.basename(path):<30} 文档 {doc:<4} 实际 {act}',
+                f'文档的候选值 {doc}/{alt} 都对不上')
+        continue
+        # 以下不可达（保留原 skip 逻辑的注释作参考）
         if not os.path.isfile(os.path.join(ROOT, path)):
             bad(f'{path} 不存在（文档里抄了它）')
             continue
