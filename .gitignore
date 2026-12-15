@@ -68,3 +68,9 @@ scripts/uncheck/tools/*.class
 # / 开头锚定仓库根，避免误伤其它同名目录。
 /.tmp/
 simtest/
+
+# gen_plan.py 的默认输出（scripts/string-enc/tests/gen_plan.py 的 out 参数
+# 缺省值就是裸 'plan.json' → 在仓库根跑一次就落到这里）。
+# 它是**纯生成物**（536 例，可逐字节重算），没有任何代码/CI 按根路径读它
+# （测试都写 $WORK/plan.json）。2026-12-16 发现它被误提交（960 KB）。
+/plan.json

@@ -427,7 +427,7 @@ AMICE_VM_DESCRIPTOR_SALT  # → descriptor seed → 解释器「怎么还原」
 
 > **改 so 层的东西 = 去 `../nox` 改，本仓库里没有 `nc_guard_*.c`。**
 > 改完跑 `../nox/test.sh`（判据 0 失败）→ 打 `make-zip-lib.sh` → 换
-> `tools/nox.zip` + **删 `tools/nox/`** → 回来跑 `test-so-lock.sh`（52 项）。
+> `tools/nox.zip` → 跑 `test-so-lock.sh`（项数看输出末行）。
 >
 > 查段架构 → `../nox/docs/so防护架构.md` §15（唯一真相源）。
 > 查踩坑 → `../nox/docs/踩坑记录.md`。
