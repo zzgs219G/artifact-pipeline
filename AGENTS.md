@@ -592,6 +592,57 @@ git diff                          # 自查: 只含预期改动
 > - 确实无法在本机执行的项目（如 T4 跑 ARM so）要**明确 skip 并打印原因**，
 >   不能让它假红 —— 假红会让人逐渐无视红色。
 
+> ### 🔴 新增：`success` 也可能是「step 被 skipped」（2026-12-15）
+>
+> 上一轮我把 `test-lr-probe.sh` 接进 CI，本地全绿就以为没事。
+> 查 run 记录才发现：**上一次 push 的 CI 是 `failure`**（`909ba0b`）。
+> 而我在那之后看到的「success」（`3a55645`）**是假的** ——
+> 那次只改文档 → `code=false` → 那个 step 被 **skipped**。
+>
+> **教训：`gh run list` 的 conclusion 只能看整体；要看 step 级结论。**
+>
+> ```bash
+> # 看某次 run 哪些 step 是 failure / skipped
+> gh api repos/<owner>/<repo>/actions/runs/<id>/jobs \
+>   -q '.jobs[0].steps[]|select(.conclusion!="success")|.name+" "+.conclusion'
+> ```
+>
+> 只改文档的 push 会是 success —— 那**不代表代码测试跑过**。
+> 改完代码后必须确认相关 step 的 conclusion 是 `success` 而不是 `skipped`。
+
+> ### 🔴 新增：本地能编过 ≠ CI 能编过（2026-12-15）
+>
+> `test-lr-probe.sh` 在 CI 上：
+>
+>     lr.c:22:33: error: invalid use of undefined type 'struct dl_phdr_info'
+>     warning: 'struct dl_phdr_info' declared inside parameter list
+>
+> **根因**：`struct dl_phdr_info` 在 **glibc 的 link.h 里受 `#ifdef __USE_GNU` 守卫**，
+> 需要 `_GNU_SOURCE`。Termux 的 bionic 没有这个守卫 → 本地编得过、CI 编不过。
+>
+> **判据**：凡是从 glibc 头文件取 `dl_phdr_info` / `dl_iterate_phdr` 等 GNU 扩展的
+> 测试代码，**必须自己定义 `_GNU_SOURCE`**（在第一个 `#include` 之前）。
+> 不要指望环境给你。
+>
+> ⚠️ 这条是「接进 CI 才暴露」的：该测试此前从没在 CI 跑过。
+> **接新测试进 CI 的第一件事：看它第一次跑的结果。**（别假设本地过 = CI 过）
+
+> ### 🔴 新增：`mktemp -d` 的目录名会撞 `-path '*xxx*'`（2026-12-15）
+>
+> `test-cstrdec-e2e.sh` 在 CI 上偶发失败 3 项：
+>
+>     STUB="$(find "$W/dec" -name '*.smali' -path '*nc*' | head -1)"
+>
+> `mktemp -d` 的目录名是**随机的** —— 一旦它含 `nc`（如 `tmp.1ncXXX`），
+> `-path '*nc*'` 把**所有** smali 都算命中，`head -1` 取到业务类
+> → 三条断言连锁失败（桩缺 native 方法 / 桩缺 loadLibrary / 桩类名不匹配）。
+> **本地没撞上，CI 撞上了**。
+>
+> **纪律**：临时目录名是随机串，**不能拿它当路径判据的一部分**。
+> 找文件用**内容 marker**（`grep -rl`）或完整文件名，别用 `-path '*<短串>*'`。
+>
+> 反向验证手段：`TMPDIR=<含该串的目录> bash <测试>` —— 能复现 flaky。
+
 > **两条容易搞错的**（2026-11-05 核对）：
 > - **`sig-verify` 不在 CI**。workflow 里有显式注释：该脚本没有 APK 时是
 >   "skip + exit 0"，接进来等于"0 通过 0 失败"的**假绿**，比不接更糟。
