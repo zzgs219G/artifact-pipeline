@@ -514,6 +514,15 @@ jobs:
         if: steps.scope.outputs.code == 'true'
         run: bash scripts/packer/tests/test-packer.sh
 
+      # protect.sh 编排回归（2026-12-14 接入）：纯 dex 组合（--anti-diff /
+      # --packer，无 so 需求）必须能出包。此前它一直红着，注释写明
+      # 「红了是对的，它抓到了真 bug —— 修 protect.sh 之前不要加进 CI」。
+      # 修完（解包提到 so 条件外 + ③④ 层加 _core_needs_so 守卫）才接进来。
+      # ⚠️ 与 test-packer.sh **必须串行**（两者都要把 packer.sh 换成桩）。
+      - name: protect.sh 编排冒烟（纯 dex 组合能出包）
+        if: steps.scope.outputs.code == 'true'
+        run: bash scripts/packer/tests/test-protect-packer-wiring.sh
+
       - name: stringenc 冒烟（27 断言 + apktool 真汇编）
         if: steps.scope.outputs.code == 'true'
         run: bash scripts/string-enc/tests/test-encrypt-smoke.sh

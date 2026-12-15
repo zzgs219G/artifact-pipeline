@@ -11,17 +11,20 @@
 # ⚠️ 本测试与 test-packer.sh 都要把 scripts/packer/packer.sh 换成桩，
 #    **两个测试必须串行执行**。
 #
-# ═══ 已知失败（2026-12-12 定位，不是环境问题）═══════════════════════════
-# 当前 12 项断言里约 8 项红。**根因不在本测试，在 protect.sh 的块嵌套**：
-#   · STEP 5 的 repack_unpack（行 2228）被包在行 814 的
-#     `if [[ $WANT_SIGCHECK || $WANT_TRANSPILE || $WANT_ENVCHECK || $WANT_NATIVE_STUB ]]` 里
-#   · 而四层注入段（行 3207 起）在那个 if **外面**
+# ═══ 这段测试是为真 bug 写的，已于 2026-12-14 修复 ═══════════════════════
+# 曾经约 8 项红，**根因在 protect.sh 的块嵌套**：
+#   · STEP 5 的 repack_unpack 被包在「有 so 需求」的
+#     `if [[ $WANT_SIGCHECK || $WANT_TRANSPILE || $WANT_ENVCHECK || $WANT_NATIVE_STUB ]]`
+#     里（注释写的是「STEP 3/4」，但 STEP 5 一起被包进去了）
+#   · 而四层注入段在那个 if **外面**
 #   → 本测试用 `--anti-diff`（纯 dex 组合，无 so 需求）→ 条件为假 → 跳过解包
 #     → 后续注入/anti-diff 都对着一个不存在的目录操作。
-# 详见 docs/AI接手文档.md §9.5「纯 dex 组合流水线必失败」。
 #
-# 换句话说：**这个测试红了是对的，它抓到了真 bug**。修 protect.sh 之前不要
-# 把它加进 CI（会一直红），也不要为了让变绿而去改本测试的 stub。
+# 修复（2026-12-14）：拆开那个 if（解包提到条件外、之后 `if _core_needs_so`
+# 重新接上）+ 给 ③④ 层加 `&& _core_needs_so` 守卫。
+# 现在**全绿**，并且已挂进 CI —— 它是这个 bug 的回归锚点，不许再红。
+#
+# ⚠️ 反向验证（必须做）：把解包放回 if 内 → 本测试立刻重新变红。
 set -u
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 PROTECT="$ROOT/scripts/pipelines/protect.sh"

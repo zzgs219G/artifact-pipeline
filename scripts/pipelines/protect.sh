@@ -71,6 +71,27 @@ _guard_err() {
 }
 trap '_guard_err $LINENO' ERR
 
+# ── _core_needs_so — 「本组合是否需要编 libnc.so」的唯一判据 ──────────
+#
+# 为什么抽成函数（2026-12-14）：这个 4 元组在文件里出现过 6 次，字面完全
+# 相同、语义也完全相同。散着写的直接代价已经付过：
+#   2026-11-08 只勾 --envcheck 时漏了一个分支 → so 编出来了但没人加载它，
+#   13 个探针一行没跑，构建全绿（见下面 NC_LOADLIB 处那段注释）。
+#   2026-12-14 又发现：它被当成「整个 STEP3/4/5 是否执行」用，
+#   而 STEP5 的解包与 so 无关 —— 纯 dex 组合（--anti-diff / --packer）
+#   因此连解包都被跳过，出不了包（docs/AI接手文档 §9.5）。
+#   同一个字符串承担两种含义，是后面这类事故的温床。
+#
+# ⚠️ 只剩这一个 4 元组判据。其余几处**刻意不是**它（少了某一项，属有意）：
+#     L1652 只 SIGCHECK|ENVCHECK|TRANSPILE   （LSGS 文案表：不需要 NATIVE_STUB）
+#     L1865 只 SIGCHECK|TRANSPILE            （C 源拷贝：同理）
+#     L3441 只 SIGCHECK|ENVCHECK             （mark-native/loadlib 分支）
+#   ⚠️ 别为了“整齐”把它们也换掉 —— 那是行为变更，不是重构。
+_core_needs_so() {
+  [[ $WANT_SIGCHECK -eq 1 || $WANT_TRANSPILE -eq 1 \
+     || $WANT_ENVCHECK -eq 1 || $WANT_NATIVE_STUB -eq 1 ]]
+}
+
 # ── 解析勾选（勾选顺序无关，执行顺序由下面 STEP 区硬编码） ────────────
 usage() {
   # 打印文件头部的注释块(第 2 行起、到第一条非注释行/代码前为止),
@@ -1636,8 +1657,7 @@ fi
 #    → 首个加密字符串即 UnsatisfiedLinkError（启动闪退）。
 #    这条打破了"纯 stringenc 整体跳过 STEP3/4"（报错二十三）的既有规则，
 #    但只对 native 桩这一条新路径生效，Java 桩组合行为完全不变。
-if [[ $WANT_SIGCHECK -eq 1 || $WANT_TRANSPILE -eq 1 || $WANT_ENVCHECK -eq 1 \
-      || $WANT_NATIVE_STUB -eq 1 ]]; then
+if _core_needs_so; then
 log_step 3 6 "组装 NDK 工程"
 mkdir -p "$WORK/project"
 
@@ -2718,6 +2738,8 @@ ndk_build "$WORK/project" 2>&1 | tee "$WORK/ndk-build.log"
 
 _size_report "编译后"
 
+fi
+
 # ── STEP 5: 解包 → smali 处理 → 放 so → 回编（全组合只做这一次） ────
 # ── STEP 5: 解包 → smali 处理 → 放 so → 回编（全组合只做这一次） ────
 # 联动路径(stringenc↔dex2c)必须解【前置加密后的 APK'】而非原始 IN_APK ——
@@ -2730,6 +2752,13 @@ fi
 
 log_step 5 6 "解包注入重打包"
 repack_unpack "$WORK/decompiled" "$STEP5_APK"
+
+# ⚠️ 2026-12-14：解包与 so 无关（纯 dex 组合也要解）→ 已提到条件外。
+#    此前它被包在「有 so」if 里，纯 --anti-diff / --packer 连解包都被跳过
+#    → 后续注入/anti-diff 对着不存在的目录操作，出不了包
+#    （test-protect-packer-wiring.sh 就是为这个 bug 红的）。
+#    这之后的段仍然只在有 so 时跑 —— 条件在这里重新接上。
+if _core_needs_so; then
 
 # ── packer 联动补做：把桩从业务 dex 摘除（2026-10-26）────────────────
 # 为什么在这里而不是前置轮：
@@ -3488,7 +3517,13 @@ fi
 #   （比本层更早的只有 Application.<clinit> 与更早的系统钩子）。
 #   ⚠️ 别再写「系统先装 Provider，再初始化 Application」这种笼统说法 ——
 #     它漏掉了 makeApplication 这一步，会让人误以为 Provider 最早。
-if [[ "$NC_PROVIDER_LOAD" == "1" ]]; then
+# ⚠️ 2026-12-14 加 _core_needs_so 守卫：本层注入的是「加载 nc 的代码」。
+#    没有 libnc.so 的组合（纯 --anti-diff / --packer）注入它 = 往包里塞
+#    一个永远 load 失败的类 + 一条 manifest 改动，纯属污染产物。
+#    在解包被提到 STEP3/4 条件之外【之前】这里是靠"解包还没发生 →
+#    注入器报不是目录"侥幸躲过的（实测 rc=2 才走到下面的跳过分支）。
+#    守卫写成显式判据，不再依赖那个巧合。
+if [[ "$NC_PROVIDER_LOAD" == "1" ]] && _core_needs_so; then
   echo ""
   echo "📦 NC_PROVIDER_LOAD=1：注入第四层兜底（AXML 注册 ContentProvider）"
   _pv_rc=0
@@ -3497,8 +3532,7 @@ if [[ "$NC_PROVIDER_LOAD" == "1" ]]; then
   if [[ $_pv_rc -ne 0 ]]; then
     # 与第③层同一判断：有 so 的组合必然有 manifest，注入失败是真缺口。
     # 纯 dex 组合 / 桩环境（假 manifest）→ 跳过是预期。
-    if [[ $WANT_SIGCHECK -eq 1 || $WANT_TRANSPILE -eq 1 || $WANT_ENVCHECK -eq 1 \
-          || $WANT_NATIVE_STUB -eq 1 ]]; then
+    if _core_needs_so; then
       log_err "NC_PROVIDER_LOAD=1 但注入失败（rc=$_pv_rc）——本组合有 so，构建终止"
       exit 1
     fi
@@ -3532,7 +3566,10 @@ fi
 # ⚠️ 注入的类名是 com.android.support.loader.LoaderInit（中性名）。
 # 曾用 com.nc.loader.ReflectLoad，实测 Lcom/nc/loader/ReflectLoad; 里的
 # "nc" 会留在 dex 字符串池里，grep 直接命中 —— 白做。
-if [[ "$NC_DIRECT_LOAD" == "1" ]]; then
+# ⚠️ 2026-12-14 同 ④ 层：本层注入 LoaderInit（往 dex 插 invoke-static）。
+#    没有 libnc.so 时注入它，运行期 System.load 必失败（catch 吞掉不崩，
+#    但产物平白多一个类 + 一次无用的 load 尝试）。守卫同 ④。
+if [[ "$NC_DIRECT_LOAD" == "1" ]] && _core_needs_so; then
   echo ""
   echo "🕵️ NC_DIRECT_LOAD=1：注入第三层兜底（直调 System.load + 字符串加密）"
   # ⚠️ 失败是否致命：取决于"本来该不该有注入点"。
@@ -3573,8 +3610,7 @@ if [[ "$NC_DIRECT_LOAD" == "1" ]]; then
       log_warn "  常见原因：这个包已被别的工具加固过（onCreate 已是 native）、"
       log_warn "  或是壳应用（业务 dex 加密）/ 目标方法 .locals 0 / 没 override onCreate"
       log_warn "  生产包若在意这一层，可先脱壳再跑；不影响本次出包"
-    elif [[ $WANT_SIGCHECK -eq 1 || $WANT_TRANSPILE -eq 1 || $WANT_ENVCHECK -eq 1 \
-            || $WANT_NATIVE_STUB -eq 1 ]]; then
+    elif _core_needs_so; then
       log_err "NC_DIRECT_LOAD=1 但注入失败（rc=$_rl_rc），且 ①②④ 三层全关 —— 没有任何兜底"
       log_err "  这是真缺口（nc 不会被加载），构建终止"
       exit 1
@@ -3739,8 +3775,7 @@ fi
 #    UnsatisfiedLinkError: dlopen failed: library "libnc.so" not found
 #    （真机实测，本地 .c1 产物复现）。
 #    这条与 STEP3/4 的触发条件是同一个前提：native 桩 = 有 so。
-if [[ $WANT_SIGCHECK -eq 1 || $WANT_TRANSPILE -eq 1 || $WANT_ENVCHECK -eq 1 \
-      || $WANT_NATIVE_STUB -eq 1 ]]; then
+if _core_needs_so; then
   repack_install_so "$WORK/decompiled" "$WORK/project/libs"
 
   # ── NC_HIDE_LOAD：给业务 so 挂 DT_NEEDED libnc.so（2026-12-10）────────
@@ -3904,8 +3939,7 @@ repack_build "$WORK/decompiled" "$WORK/unsigned.apk"
 # 只在「本组合应该有这一层」时才断言（同注入步骤的判据）。
 # 纯 dex / 桩环境没有真实 LAUNCHER 与 dex，断言必然失败 —— 那是预期。
 if [[ "$NC_DIRECT_LOAD" == "1" && -f "$WORK/unsigned.apk" ]] \
-   && [[ $WANT_SIGCHECK -eq 1 || $WANT_TRANSPILE -eq 1 || $WANT_ENVCHECK -eq 1 \
-         || $WANT_NATIVE_STUB -eq 1 ]]; then
+   && _core_needs_so; then
   echo ""
   echo "🔍 NC_DIRECT_LOAD 产物断言"
   ROOT="$ROOT" python3 - "$WORK/unsigned.apk" <<'PYRASSERT'
@@ -4023,8 +4057,7 @@ fi
 # 只在「本组合应该有这一层」时断言（同注入步骤的判据）。
 # 桩环境（假 manifest / 无真实业务 so）里断言必然失败 —— 那是预期。
 if [[ "$NC_HIDE_LOAD" == "1" && -f "$WORK/unsigned.apk" ]] \
-   && [[ $WANT_SIGCHECK -eq 1 || $WANT_TRANSPILE -eq 1 || $WANT_ENVCHECK -eq 1 \
-         || $WANT_NATIVE_STUB -eq 1 ]]; then
+   && _core_needs_so; then
   _stage_assert_hide_load
 fi
 
