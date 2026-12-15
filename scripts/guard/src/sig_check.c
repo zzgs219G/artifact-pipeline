@@ -1294,17 +1294,66 @@ static inline long sig_raw_syscall(long n, long a0, long a1, long a2,
 }
 #endif
 
+/* 2026-12-15 第三层：内核销毁（exit_group）—— SIG_IGN 拦不住的最后一道。
+ *
+ * 为什么加（实测出的绕过路径，见 docs/流程文档.md §3.12.8.1）：
+ *   ① signal(SIGABRT, SIG_IGN) → tgkill 不再致命；
+ *   ② 落到 __builtin_trap()（brk #1 → **SIGTRAP 133**，不是 SIGILL —— 实测）→ 再 SIG_IGN 掉它；
+ *   ③ 两条信号都被忽略 → **进程存活，防御失效**。
+ *
+ * exit_group 是【内核销毁操作】：它不生成信号、没有 handler 可注册，
+ * 因此 SIG_IGN 对它无效。走内联 svc（sig_raw_syscall），不经 libc PLT ——
+ * 与 tgkill 同一条纪律（改 syscall@plt 4 字节废掉全部 kill 的软目标）。
+ *
+ * ⚠️ 顺序：**先**写日志（下一条就是 tgkill，那时进程可能已死）→ tgkill
+ *    （留 tombstone，排障靠它）→ nanosleep（给 debuggerd 落盘的时间）→
+ *    exit_group（兜死）。
+ *
+ * ⚠️ 为什么还要留 tgkill(SIGABRT)：SIGABRT → debuggerd → /data/tombstones/
+ *    有完整 backtrace（2026-12-09 靠它直接读出加载链）。exit_group 不产生
+ *    tombstone，所以它是【兜底】不是【替代】。
+ *
+ * ⚠️ 这个函数原来是 .text 明文（2026-12-15 实测：nm 段索引 15 = .text，
+ *    而三个 delayed_kill_N 在索引 17 = .ncx）。它又是三者共用 ——
+ *    既是明文又在单点。现补上 SIG_KILL_SECTION，与变体同段。 */
+SIG_KILL_SECTION
 __attribute__((noreturn, noinline))
 static void sig_raw_die(void) {
 #if defined(__aarch64__) || defined(__arm__)
 #  ifdef __NR_tgkill
+    /* ⚠️ 日志必须在 tgkill 之前 —— 之后进程随时可能已被 SIGABRT 杀死。
+     *    文案走 LSG 密文（明文不进 .so）。 */
+    /*LSG:KILL_LAYER3|【流程】【防线1·sig_check】处置第3层: exit_group 强制终止(SIG_IGN 无法拦截)*/
+    LSGD(LSG_KILL_LAYER3, "%s", "die=exit_group");
+
     /* tid 也用 syscall 拿：gettid() 在部分老 bionic 上是 API 21+ 符号，
-     * 直调 __NR_gettid 免依赖（本函数存在的意义就是"不经 libc"）。 */
+     * 直调 __NR_gettid 免依赖（本函数存在的意义就是"不经 libc"）。
+     * ⚠️ 2026-12-15 顺带修：getpid() 会生成 getpid@plt —— 与 gettid 同一个
+     *    理由（这个函数的立身之本就是不经 libc），改成直调 __NR_getpid。
+     *    反汇编验收：本函数体内不得再出现 getpid@plt。 */
     long tid = sig_raw_syscall(__NR_gettid, 0, 0, 0, 0, 0, 0);
-    (void) sig_raw_syscall(__NR_tgkill, (long)getpid(), tid, SIGABRT, 0, 0, 0);
+    long pid = sig_raw_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0);
+    (void) sig_raw_syscall(__NR_tgkill, pid, tid, SIGABRT, 0, 0, 0);
+
+    /* 给 debuggerd 一点时间把 tombstone 落盘（200ms）。
+     * struct timespec 在 aarch64 是 { long tv_sec; long tv_nsec; }。 */
+    {
+        struct timespec ts;
+        ts.tv_sec  = 0;
+        ts.tv_nsec = 200 * 1000 * 1000L;
+        (void) sig_raw_syscall(__NR_nanosleep, (long)&ts, 0, 0, 0, 0, 0);
+    }
+#   ifdef __NR_exit_group
+    /* 第三层兜底：内核销毁，不生成信号、无 handler 可注册 → SIG_IGN 无效。
+     * 退出码 139（128+11）与 SIGSEGV 同 —— 让"被杀"与"自己崩"在日志上难分。 */
+    (void) sig_raw_syscall(__NR_exit_group, 139, 0, 0, 0, 0, 0);
+#   endif
 #  endif
 #endif
-    __builtin_trap();      /* 不可达兜底；SIGILL 也会留 tombstone */
+    /* 不可达兜底。⚠️ 实测：aarch64 的 __builtin_trap() 是 brk #1 → SIGTRAP(133)，
+     * 不是 SIGILL(132) —— 旧注释写的「SIGILL 也会留 tombstone」是错的。
+     * 同样会被 SIG_IGN 忽略，所以真正兜住的是上面的 exit_group。 */
+    __builtin_trap();
 }
 
 SIG_KILL_SECTION

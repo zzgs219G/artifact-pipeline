@@ -618,6 +618,13 @@ jobs:
         if: steps.scope.outputs.code == 'true'
         run: bash scripts/guard/tests/test-lsgs-strings.sh
 
+      # 处置链第三层（2026-12-15 加）：sig_raw_die 的 exit_group。
+      # 防的是「signal(SIGABRT, SIG_IGN) + signal(SIGTRAP, SIG_IGN)」两行绕过。
+      # T4 是真跑一遍（本机 aarch64 才跑；非该架构自动跳过）。
+      - name: 处置链第三层（exit_group，SIG_IGN 拦不住）
+        if: steps.scope.outputs.code == 'true'
+        run: bash scripts/guard/tests/test-die-layer3.sh
+
       # ⚠️ test-sig-verify.sh 未接入：它需要一份【已签名的真实 APK】作为夹具，
       # 而 CI 干净树里没有。该脚本在没有 APK 时是 `skip + exit 0`——
       # 接进来等于"0 通过 0 失败"，是假绿，比不接更糟。
