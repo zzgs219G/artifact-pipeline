@@ -84,8 +84,15 @@ python3 "$SE/encrypt-strings.py" "$W/dec" "$W/rules.txt" \
 echo "   ✅ 通过"
 
 echo "══ 3. 产物结构断言 ══"
-STUB="$(find "$W/dec" -name '*.smali' -path '*nc*' | head -1)"
-[[ -z "$STUB" ]] && STUB="$(grep -rl 'nc-strdec-native' "$W/dec" | head -1)"
+# ⚠️ 2026-12-15 修 flaky：原来先按路径找（-path '*nc*'）——
+#    mktemp -d 的临时目录名是随机的，**一旦含 "nc"**（如 tmp.1ncXXX），
+#    -path '*nc*' 会把所有 smali 都算命中，head -1 可能取到业务类 A.smali
+#    → 三条断言连锁失败（"桩缺 native 解密方法声明" / "桩 <clinit> 缺少
+#    loadLibrary" / "调用点与桩类一致 期望(空)"）。
+#    CI 撞上过一次（run 49511129869，4728fa8 的 push run），本地没撞上。
+#    改为**先按内容 marker 找**（唯一、与路径无关），再回退路径。
+STUB="$(grep -rl 'nc-strdec-native' "$W/dec" 2>/dev/null | head -1)"
+[[ -z "$STUB" ]] && STUB="$(find "$W/dec" -name '*.smali' -path '*nc*' | head -1)"
 if [[ -z "$STUB" ]]; then
   bad "找不到 native 桩文件"
 else
