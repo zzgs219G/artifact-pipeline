@@ -317,14 +317,20 @@ cd ../nox
 export ANDROID_NDK_HOME=/path/to/android-ndk-r27d
 bash scripts/make-zip-lib.sh "$(git describe --tags --always)"
 
-# ③ 换到本仓库（注意：必须先删解压产物）
-cp dist/nox-<VER>.zip ../artifact-pipeline/tools/nox.zip
-rm -rf ../artifact-pipeline/tools/nox        # ← 不删会静默用旧版
+# ③ 换到本仓库 —— 🔴 跑一键脚本，别手工 cp + rm -rf
 cd ../artifact-pipeline
+bash scripts/tools/release-nox.sh --zip ../nox/dist/nox-<VER>-obf.zip [--auto]
+
+# ④ 脚本已跑过回归；想单独再跑就：
 python3 scripts/actions/tests/test-docs-paths.py
 bash scripts/lib/tests/test-so-lock.sh       # 需 ../nox 源码形态
 ```
 
+> **为什么必须走脚本**：手工 7 步（nox 状态 / test.sh / **混淆在位** /
+> 来源可追溯 / 换包+删 `tools/nox/` / 登记表同步 / 消费方回归 + commit+tag+push）
+> 每一步漏了都是**静默事故**（v0.9.48 丢混淆事故就是这么发生的）。
+> 见 `AGENTS.md` §1.1「换包只跑 release-nox.sh」。
+>
 > 版本号别再手写 `2026.11.05-final` 这种日期串（上一版这么教，实际发版用的
 > 是 `v0.9.47-noreport-obf` 这类 tag 名）。`make-zip-lib.sh` 收的参数会写进
 > 包内 `nox/VERSION`，`ensure_nox` 读它打进构建日志。

@@ -205,6 +205,14 @@ jobs:
         if: steps.scope.outputs.code == 'true'
         run: python3 scripts/actions/tests/test-no-undefined-name.py
 
+      # 「换 nox 包」的文档必须指向一键脚本（2026-12-16 用户点名）。
+      # 起因：scripts/tools/release-nox.sh 2026-12-05 就有了，但**四份文档
+      # 写的全是手工 cp + rm -rf，一处都没提它** → AI 照文档做就必然绕过
+      # （2026-12-15 我自己就绕过了）。这条断言钉住「文档不会再教手工」。
+      - name: 「换 nox 包」的文档指针（必须指向 release-nox.sh）
+        if: steps.scope.outputs.docs == 'true' || steps.scope.outputs.code == 'true'
+        run: python3 scripts/actions/tests/test-nox-swap-doc.py
+
       - name: schema 结构自检（全部卡片）
         if: steps.scope.outputs.code == 'true'
         run: |

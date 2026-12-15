@@ -100,14 +100,18 @@ Java 桩：SEED = JniBridge.gseed()      → 密钥来自壳 so，去掉壳就�
    ./test.sh                                   # V1–V10，零参数即可跑（判据 0 失败）
    ./nox protect mycode.c --apk app.apk -o libmy.so   # 一条命令编译+加密+strip
    ```
-3. **改完必须换 zip 并删解压产物**：
+3. **改完必须换 zip** —— 🔴 **跑一键脚本，别手工 cp**（2026-12-16 加）：
    ```bash
-   cd ../nox && ./test.sh                     # 23 通过 0 失败（2026-11-09 实测）
-   export ANDROID_NDK_HOME=/path/to/ndk-r27d
-   bash scripts/make-zip-lib.sh <版本号>       # 静态库形态（生产用）
-   cp dist/nox-<版本>.zip ../artifact-pipeline/tools/nox.zip
-   rm -rf ../artifact-pipeline/tools/nox      # ← 不删会静默用旧版
+   cd ../nox && ./test.sh                     # 判据 0 失败
+   # 出混淆包：推 tag 走 nox 的 release.yml（tag 名带 -obf）
+   git tag vX.Y.Z-xxx-obf && git push origin vX.Y.Z-xxx-obf
+   # 换到本仓库（它会删 tools/nox/、同步登记表、跑回归）：
+   cd ../artifact-pipeline
+   bash scripts/tools/release-nox.sh --zip <nox-vX.Y.Z-xxx-obf.zip> [--auto]
    ```
+   ⚠️ **不要手工 `cp tools/nox.zip` + `rm -rf tools/nox`** ——
+   那 7 步（混淆在位/来源可追溯/删解压产物/登记表/回归/commit/tag）脚本都写死了，
+   手工做总会漏。详见 `AGENTS.md` §1.1「换包只跑 release-nox.sh」。
 4. **两个 tag 陷阱**：tag 总数与最新值一直在涨，**别抄具体值**（取数：`cd ../nox && git tag --list --sort=-v:refname | head -3`）。`v0.4.2` 始终不存在；
    CI clone nox 用的是 `ref: main`，不是 tag。详见 `上游仓库-nox.md` §8。
 
@@ -471,8 +475,12 @@ cd ../nox && ./test.sh          # 必须 23 通过 0 失败（2026-11-09 实测 
 export ANDROID_NDK_HOME=/data/data/com.termux/files/home/android-ndk-r29-aarch64/android-ndk-r29
 cd ../nox && bash scripts/make-zip-lib.sh <版本号-obf>      # 静态库形态（生产用，版本名带 -obf）
 cd ../nox && bash scripts/make-zip-src.sh  <版本号>         # 源码形态（仅调试，不需混淆）
-cp ../nox/dist/nox-<版本-obf>.zip /path/to/artifact-pipeline/tools/nox.zip
-rm -rf /path/to/artifact-pipeline/tools/nox                 # 强制重新解压
+
+# 🔴 换到本仓库：跑一键脚本（别手工 cp + rm -rf）
+#    它做 7 步：nox 状态 / test.sh / 混淆在位 / 来源可追溯 / 换包+删 tools/nox/ /
+#    登记表同步 / 消费方回归（test-so-lock 53 项）/ commit+tag+push（--auto）
+cd /path/to/artifact-pipeline
+bash scripts/tools/release-nox.sh --zip ../nox/dist/nox-<版本-obf>.zip [--auto]
 
 # 回到本仓库：先跑不依赖 NDK 的
 cd artifact-pipeline

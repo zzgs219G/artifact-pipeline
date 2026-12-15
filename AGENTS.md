@@ -100,6 +100,7 @@ tools/nox.zip → tools/nox/so-guard/      ← 生产分发形态（静态库）
 
 - **改设施 = 去 nox 仓库改**，冻结契约见该仓库的 `AGENTS.md`。本仓库对它的
   改动方式只有一种：换 `tools/nox.zip`（换版纪律见 `docs/流程文档.md` §3.13.5）。
+  🔴 **换包不手工 —— 跑 `scripts/tools/release-nox.sh`**（见下条）。
   ⚠️ **换入的 .a 必须是混淆版**（`-obf` 通道 / 设 `AMICE_BUNDLE`）——
   Amice 混淆只能烧死在 nox 打包期，消费方无法事后补。2026-11-24
   v0.9.48-maps-fix 绕过该通道，nox 层 VMP 静默丢失两个月无人察觉
@@ -111,6 +112,40 @@ tools/nox.zip → tools/nox/so-guard/      ← 生产分发形态（静态库）
   `so-section-lock.py` 用 `_load_layout_contract()` 抽取，抽不到即抛错。
 - 改布局常量的验收在 nox 侧：`test-so-lock.sh` 的 T20(跨语言对拍)/T21(段名登记)/
   T22(二进制等价)。该测试通过 `ensure_nox_src` 读源码形态，**必须 clone nox 仓库**。
+
+#### 🔴 换包只跑 `scripts/tools/release-nox.sh`（2026-12-16 立 — 因为 AI 从不知道它）
+
+> **这是硬规则。** 换 `tools/nox.zip` **一律**走这个脚本，**不许手工 `cp` + `rm -rf`**。
+
+```bash
+# ① nox 侧：提交 + 推 tag 走 CI 出混淆包（或本地 AMICE_BUNDLE 打）
+# ② 消费方侧：
+bash scripts/tools/release-nox.sh --zip <nox-vX.Y.Z-xxx-obf.zip> [--auto]
+bash scripts/tools/release-nox.sh ../nox vX.Y.Z-xxx-obf        [--auto]
+```
+
+它把 7 件事串成一条命令，**少任何一步都是静默事故**（每条都有实证）：
+
+| 步骤 | 漏了会怎样 |
+|---|---|
+| ① nox 工作区干净 | tag 打在脏树上，包与代码对不上 |
+| ② nox `test.sh` 全绿 | 带病的包里出去 |
+| ③ 分发产物 + **混淆在位**（.ncq ≥10KB） | v0.9.48 事故：VMP 静默丢了两个月（T34 才揭穿） |
+| ③b 构建来源可追溯（BUILD_INFO commit ↔ tag） | 事后答不出「这个 zip 是哪个 commit 打的」 |
+| ④ 换包 + **删 `tools/nox/`** | `ensure_nox` 幂等靠文件存在判 → 静默用旧解压产物 |
+| ⑤ 登记表自动同步（`tools/工具包版本.md`） | 手工 sed 连错两次（2026-11-24）；漂过 25 个版本 |
+| ⑥ 消费方回归（`test-so-lock.sh` 53 项，判据用**退出码**） | 换坏包进 main |
+| ⑦ commit + tag `tools-nox-<VER>` + push（需 `--auto`） | 本地新的、CI 用的还是旧的 |
+
+⚠️ **不加 `--auto` 只做到「文件改到位」并打印收尾命令** —— push/tag 是不可撤销动作。
+⚠️ 2026-12-15 的教训：**我（AI）绕过了这个脚本，手工 `cp` + `rm -rf`** →
+`tools/工具包版本.md` 得手改、tag 要自己打、回归得自己跑。**不是不能做，是不该做**
+（脚本把 7 步的判定都写死了，手工做总会漏）。
+
+**怎么让 AI 一定看到它（本节的来历，2026-12-16 用户点名）**：
+`docs/` 多份文档（`发布与验证流程.md` §2.5 / `上游仓库-nox.md` §7.2 /
+`AI接手文档.md` §3、§9）里写的都是**手工 cp 流程**，**没有一处提到这个脚本**
+→ AI 照着文档做就必然绕过它。现已在这些位置加指针。
 
 ### 1.2 段名中性化对照表(2026-10-19 改名,2026-10-20 补表)
 
