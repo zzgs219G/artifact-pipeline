@@ -169,6 +169,79 @@ with tempfile.TemporaryDirectory() as td:
           r.package == 'com.demo.app' and r.launchers == ['Lcom/demo/app/MainActivity;'],
           f'{r.package} {r.launchers}')
 
+print('\n═══ 8. ★ activity-alias（换图标机制）+ 自闭合 activity 顺序 bug ═══')
+# ⚠️ 2026-12-15 修了两个 bug，这节是它们的回归锚点：
+#  ① `_ACTIVITY_RE` 的 `\b` 也匹配 `<activity-alias`（`-` 不是 word 字符）
+#     → alias 被当 activity，且拿 alias 自己的名字（它在 dex 里【不存在】）
+#     → 48 样本里 20 个 launchers 与 inject-loadlib 不一致，5 个指向不存在的类
+#  ② `<activity\b[^>]*>` 的 `[^>]*` 吃进 `/` → 第一个分支能匹配自闭合
+#     `<activity .../>` → `.*?` 吞到【下一个】`</activity>`
+#     （Nivii动漫 实测吞 2841 字符，launcher 变 CommunityHubActivity）
+_ALIAS_XML = """<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.demo.app">
+  <application>
+    <activity android:name=".FirstActivity" android:enabled="false">
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN"/>
+        <category android:name="android.intent.category.LAUNCHER"/>
+      </intent-filter>
+    </activity>
+    <activity-alias android:name=".AliasIcon1" android:targetActivity=".FirstActivity"
+                    android:enabled="true">
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN"/>
+        <category android:name="android.intent.category.LAUNCHER"/>
+      </intent-filter>
+    </activity-alias>
+  </application>
+</manifest>"""
+ra = M.parse_text(_ALIAS_XML)
+check('★ alias 的 launcher 是 targetActivity（不是 alias 自己的名字）',
+      ra.launchers == ['Lcom/demo/app/FirstActivity;'], str(ra.launchers))
+check('★ alias 不进 activities（它不是 activity）',
+      'Lcom/demo/app/AliasIcon1;' not in ra.activities, str(ra.activities))
+
+# 自闭合 activity 不能吞掉后面的元素
+_SELFCLOSE_XML = """<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.demo.app">
+  <application>
+    <activity android:name=".SelfClosed" android:exported="false"/>
+    <activity android:name=".RealLauncher">
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN"/>
+        <category android:name="android.intent.category.LAUNCHER"/>
+      </intent-filter>
+    </activity>
+  </application>
+</manifest>"""
+rs = M.parse_text(_SELFCLOSE_XML)
+check('★ 自闭合 activity 后，launcher 是 RealLauncher（不是 SelfClosed）',
+      rs.launchers == ['Lcom/demo/app/RealLauncher;'], str(rs.launchers))
+check('★ 自闭合 activity 也进 activities（不吞后面）',
+      'Lcom/demo/app/SelfClosed;' in rs.activities, str(rs.activities))
+
+# 重复去重（activity 与 alias 指向同一个 targetActivity）
+_DUP_XML = """<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.demo.app">
+  <application>
+    <activity android:name=".Main">
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN"/>
+        <category android:name="android.intent.category.LAUNCHER"/>
+      </intent-filter>
+    </activity>
+    <activity-alias android:name=".Alias" android:targetActivity=".Main">
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN"/>
+        <category android:name="android.intent.category.LAUNCHER"/>
+      </intent-filter>
+    </activity-alias>
+  </application>
+</manifest>"""
+rd = M.parse_text(_DUP_XML)
+check('★ activity 与 alias 同指一个类 → launchers 去重（只有 1 个）',
+      rd.launchers == ['Lcom/demo/app/Main;'], str(rd.launchers))
+
 print('\n' + '─' * 50)
 print(f'通过 {_pass}，失败 {_fail}')
 sys.exit(0 if _fail == 0 else 1)

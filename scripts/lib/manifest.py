@@ -42,8 +42,11 @@ ManifestInfo（dict 子类，同时支持属性和下标访问）：
   正则在真实样本（48 个 APK）上验证可用。但**不处理命名空间前缀变体**
   （如 `a:name` 而不是 `android:name`）—— 实测所有 aapt2 产物都是
   `android:` 前缀，AAPT 不允许自定义前缀。
-· `<activity-alias>` 目前**不解析** —— 它是 LAUNCHER 的另一种声明方式，
-  真实包里不常见，但存在。见 TODO。
+· ✅ `<activity-alias>` 已解析（2026-12-15）—— 换图标机制。它的
+  `android:name` 在 dex 里**不存在**（是转发壳），真入口是
+  `android:targetActivity`。修前 48 样本里 20 个 launchers 与
+  `inject-loadlib._find_launchers_in_text` 不一致（5 个指向不存在的类）。
+  现在两边一致（0/48 不一致）。
 · 属性名大小写敏感：AXML 里 `android:name` 被 aapt 规范化为全小写。
 """
 import re
@@ -65,9 +68,23 @@ _PKG_RE = re.compile(r'\bpackage="([^"]+)"')
 _APP_RE = re.compile(r'<application\b[^>]*>', re.S)
 _NAME_RE = re.compile(r'android:name="([^"]+)"')
 _ENABLED_FALSE_RE = re.compile(r'android:enabled="false"')
+# ⚠️ 2026-12-15 修：`\b` 也会匹配 `<activity-alias`（`-` 不是 word 字符）→
+#    alias 被当成 activity，且拿的是 alias 自己的名字（它在 dex 里【不存在】）
+#    —— 真入口是 android:targetActivity。
+#    实测 48 样本：20 个 launchers 与 inject-loadlib 不一致，其中 5 个
+#    指向「dex 里不存在的类」（如 InstallerX 的 LauncherAlias）。
+#    现在 activity 与 activity-alias 分开匹配，alias 用 targetActivity。
+# ⚠️ 2026-12-15 修交替顺序：`<activity\b[^>]*>` 的 `[^>]*` 会吃进 `/`，
+#    所以它能匹配自闭合的 `<activity .../>` → 第一个分支通吃 → 会一直
+#    `.*?` 吞到【下一个】`</activity>`（实测 Nivii动漫 吞了 2841 字符，
+#    launcher 变成 CommunityHubActivity，而真入口是 HomeActivity）。
+#    修法：自闭合分支写【前面】（且用 `[^>]*?` 不吃 `/`）。
 _ACTIVITY_RE = re.compile(
-    r'<activity\b[^>]*>(.*?)</activity>|<activity\b[^>]*/>', re.S)
-_ACTIVITY_TAG_RE = re.compile(r'<activity\b[^>]*>', re.S)
+    r'<activity\b(?![\w-])[^>]*?/>|<activity\b(?![\w-])[^>]*>(.*?)</activity>', re.S)
+_ACTIVITY_TAG_RE = re.compile(r'<activity\b(?![\w-])[^>]*>', re.S)
+_ALIAS_RE = re.compile(
+    r'<activity-alias\b[^>]*?/>|<activity-alias\b[^>]*>(.*?)</activity-alias>', re.S)
+_ALIAS_TAG_RE = re.compile(r'<activity-alias\b[^>]*>', re.S)
 
 
 def _to_desc(java_name, package=''):
@@ -118,7 +135,7 @@ def parse_text(text):
 
     for act in _ACTIVITY_RE.finditer(text):
         whole = act.group(0)
-        inner = act.group(1) or ''
+        inner = (act.group(1) if act.lastindex else None) or ''
 
         # activity 自身标签（自闭合时 whole 就是标签；成对时取开标签）
         tag_m = _ACTIVITY_TAG_RE.search(whole)
@@ -143,6 +160,44 @@ def parse_text(text):
         if ('android.intent.action.MAIN' in inner
                 and 'android.intent.category.LAUNCHER' in inner):
             info['launchers'].append(desc)
+
+    # ── activity-alias（换图标机制）────────────────────────────────
+    # alias 自身【没有代码】（dex 里查无此类），它是转发壳 ——
+    # LAUNCHER 描述符必须是 android:targetActivity 指向的那个类。
+    # 语义与 inject-loadlib._find_launchers_in_text 对齐（它 2026-11-02 修过）。
+    for al in _ALIAS_RE.finditer(text):
+        whole = al.group(0)
+        inner = (al.group(1) if al.lastindex else None) or ''
+        tm = _ALIAS_TAG_RE.search(whole)
+        tag = tm.group(0) if tm else whole
+
+        nm = _NAME_RE.search(tag)
+        if not nm:
+            continue
+        # enabled=false 的 alias 不算入口
+        if _ENABLED_FALSE_RE.search(tag):
+            continue
+        if not ('android.intent.action.MAIN' in inner
+                and 'android.intent.category.LAUNCHER' in inner):
+            continue
+        # alias 必须解析 targetActivity —— 它自己无代码
+        tg = re.search(r'android:targetActivity="([^"]+)"', tag)
+        if not tg:
+            continue
+        desc = _to_desc(tg.group(1), package)
+        if desc is None:
+            continue
+        info['launchers'].append(desc)
+
+    # 去重：activity 与 alias 可能指向同一个 targetActivity
+    # （MT管理器 实测：Main 既是 <activity> 又被 <activity-alias> 指向）
+    # 与 inject-loadlib 的 sorted(set(...)) 对齐。
+    seen = set()
+    uniq = []
+    for d in info['launchers']:
+        if d not in seen:
+            seen.add(d); uniq.append(d)
+    info['launchers'] = uniq
 
     return info
 
