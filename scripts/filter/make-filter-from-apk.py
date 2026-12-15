@@ -25,19 +25,23 @@ DCC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                        '..', '..', 'tools', 'Dex2C')
 
 
-# ── 依赖加载：统一走 scripts/lib/lib-loader.py（2026-12-13 接入）─────────
-# ⚠️ 加载器无法自举，这几行是**唯一允许的重复**（详见 lib-loader.py 文末）。
+# ── 依赖加载：走 scripts/lib 统一入口（2026-12-13 起）────────────────────
+# ⚠️ 这几行是**唯一允许的重复**（每个脚本都要把仓库根加进 sys.path，详见
+#    lib-loader.py 文末）。层数：scripts/filter → scripts → 仓库根 = 上 2 级。
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.dirname(os.path.dirname(_HERE))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
-from scripts.lib import apk, loader   # noqa: E402
+from scripts.lib import apk   # noqa: E402
 
-
-
-_LL = _load_by_path_bootstrap(os.path.join(_ROOT, 'scripts/lib/lib-loader.py'))
-_APK = _LL.import_by_path('apk_common',
-                          os.path.join(_ROOT, 'scripts/lib/apk-common.py'))
+# ⚠️ 2026-12-15 修：这里原来还是 `_LL = _load_by_path_bootstrap(...)` ——
+#    那个函数在 cf7dc2a（2026-12-13 消除 11 份 bootstrap）里被删了，
+#    别名却没跟着改 → `NameError: name '_load_by_path_bootstrap' is not defined`
+#    → **本脚本整个跑不起来**（`--help` 都进不去）。
+#    protect.sh 里被调 3 次，含「--dex2c 未提供规则 → 自动抽主类」那条路。
+#    同型 bug 已第二次出现（uncheck/run.py 的 `_LL`，见 64c2ff7）。
+#    本脚本只用 `_APK`（`ensure_dcc_dir`）—— 所以不再需要 `_LL` 别名。
+_APK = apk
 
 
 def _ensure_dcc_dir():

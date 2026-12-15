@@ -196,6 +196,15 @@ jobs:
         if: steps.scope.outputs.docs == 'true' || steps.scope.outputs.code == 'true'
         run: python3 scripts/actions/tests/test-doc-assert-counts.py
 
+      # 未定义全局名扫描（2026-12-15 立）。
+      # 起因：两天内两次「删重复 → 别名没跟着改」→ NameError → 整脚本跑不起来：
+      #   scripts/uncheck/run.py            (_LL，见 64c2ff7)
+      #   scripts/filter/make-filter-from-apk.py (_load_by_path_bootstrap)
+      # 两个都只在 `python3 <脚本>` 时才暴露，py_compile 查不出（语法是对的）。
+      - name: 未定义全局名扫描（防「删重复漏改」）
+        if: steps.scope.outputs.code == 'true'
+        run: python3 scripts/actions/tests/test-no-undefined-name.py
+
       - name: schema 结构自检（全部卡片）
         if: steps.scope.outputs.code == 'true'
         run: |
@@ -349,6 +358,14 @@ jobs:
       - name: manifest 解析（零依赖兜底 vs androguard 对拍）
         if: steps.scope.outputs.code == 'true'
         run: python3 scripts/lib/tests/test_manifest.py
+
+      # make-filter-from-apk.py（2026-12-15 立）：protect.sh 调它 3 次
+      # （含「--dex2c 未给规则 → 自动抽主类」），但它**从没被任何测试跑过**
+      # → cf7dc2a 删 `_load_by_path_bootstrap` 漏改 → NameError → 整脚本崩。
+      # 本测试真跑它 + 与 manifest.py 的 launchers 对拍（第 4 份实现）。
+      - name: 自动抽主类（真跑 + 与 manifest.py 对拍）
+        if: steps.scope.outputs.code == 'true'
+        run: python3 scripts/filter/tests/test-make-filter.py
 
       # APK 签名块（2026-12-13）：extract-cert-fp 与 uncheck/inject 各写一份
       # v2/v3 嵌套解析链（3 个重复块）。★ 核心验证是「新模块与两份历史实现

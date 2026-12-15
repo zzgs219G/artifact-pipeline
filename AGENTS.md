@@ -780,6 +780,17 @@ git diff                          # 自查: 只含预期改动
       **改完务必实际跑一次** `python3 <你的脚本> --help` 验证能导入。
 
   ⚠️ **别再写 `_load_by_path_bootstrap`（原 11 份）** —— 见 §2.9。
+  ⚠️ **「删重复」的固定失败模式：删了函数，别名没跟着改**（2026-12-15 两次）：
+
+      scripts/uncheck/run.py               `_LL` 从未定义          → NameError
+      scripts/filter/make-filter-from-apk.py `_load_by_path_bootstrap` → NameError
+
+     两次都是 2026-12-13 `cf7dc2a`（消除 11 份 bootstrap）漏改，共同点：
+     · 模块级/函数体里引用了**已删除的名字** —— 语法对、`py_compile` 过
+     · 两个脚本**从没被任何测试 import** → 只在 `python3 <脚本>` 时才炸
+     · 一个在 protect.sh 里被调 3 次（含 `--dex2c` 未给规则 → 自动抽主类）
+     → 由 `scripts/actions/tests/test-no-undefined-name.py`（AST 扫）守着，
+       已挂 CI。**改完任何脚本务必真跑一次** `python3 <脚本> --help`。
   ⚠️ **也别在调用方自己写一份**「读 dex 头 / 解析 AXML / 解 ZIP」——
   先查 `scripts/lib/` 有没有；没有就加进 lib 并在 `__init__.py` 的
   `_ALIASES` 登记一行。判断该不该加：见 §2.9 的判据。
