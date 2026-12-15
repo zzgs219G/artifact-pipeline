@@ -1315,16 +1315,32 @@ static inline long sig_raw_syscall(long n, long a0, long a1, long a2,
  *
  * ⚠️ 这个函数原来是 .text 明文（2026-12-15 实测：nm 段索引 15 = .text，
  *    而三个 delayed_kill_N 在索引 17 = .ncx）。它又是三者共用 ——
- *    既是明文又在单点。现补上 SIG_KILL_SECTION，与变体同段。 */
+ *    既是明文又在单点。现补上 SIG_KILL_SECTION，与变体同段。
+ *
+ * ⚠️⚠️ 2026-12-15 续修：**单点自己也被拆成三份**（见下方 sig_raw_die_0/1/2）。
+ *    上一段说的「三者共用」是一条没兑现的设计（3.12.11 说「三个独立出口」，
+ *    但三个 delayed_kill_N 最后都调同一个 sig_raw_die）→ patch 它一处，
+ *    三个变体一起废。现在每个变体有自己的终止体。
+ *
+ *    为什么必须【三份真的不一样】而不能三份一模一样：
+ *      -Oz 下 clang 的 machine outliner 会把相同片段抽成 OUTLINED_FUNCTION_N，
+ *      三个 die 都 `bl` 同一个块 —— 那是**换了个地方的单点**。
+ *      实测（宿主 aarch64 clang 21）：
+ *        三份完全相同 → 3 个 OUTLINED_FUNCTION_N，die0/1/2 全 116 B 且都调它们
+ *        三份有差异（日志 id / nanosleep 时长不同）→ 0 个 OUTLINED，各 180 B
+ *      所以三份的差异是【载荷】，不是修辞 —— 删了差异就退回单点。
+ *
+ *    为什么不用宏生成三份：宏生成出来的三份文本相同 → 正是上面那条的坑。
+ */
 SIG_KILL_SECTION
 __attribute__((noreturn, noinline))
-static void sig_raw_die(void) {
+static void sig_raw_die_0(void) {
 #if defined(__aarch64__) || defined(__arm__)
 #  ifdef __NR_tgkill
     /* ⚠️ 日志必须在 tgkill 之前 —— 之后进程随时可能已被 SIGABRT 杀死。
      *    文案走 LSG 密文（明文不进 .so）。 */
-    /*LSG:KILL_LAYER3|【流程】【防线1·sig_check】处置第3层: exit_group 强制终止(SIG_IGN 无法拦截)*/
-    LSGD(LSG_KILL_LAYER3, "%s", "die=exit_group");
+    /*LSG:KILL_LAYER3_V0|【流程】【防线1·sig_check】处置第3层(v0 环境异常): exit_group 强制终止(SIG_IGN 无法拦截)*/
+    LSGD(LSG_KILL_LAYER3_V0, "%s", "die=exit_group");
 
     /* tid 也用 syscall 拿：gettid() 在部分老 bionic 上是 API 21+ 符号，
      * 直调 __NR_gettid 免依赖（本函数存在的意义就是"不经 libc"）。
@@ -1357,6 +1373,61 @@ static void sig_raw_die(void) {
 }
 
 SIG_KILL_SECTION
+__attribute__((noreturn, noinline))
+static void sig_raw_die_1(void) {
+#if defined(__aarch64__) || defined(__arm__)
+#  ifdef __NR_tgkill
+    /*LSG:KILL_LAYER3_V1|【流程】【防线1·sig_check】处置第3层(v1 畸形输入): exit_group 强制终止(SIG_IGN 无法拦截)*/
+    LSGD(LSG_KILL_LAYER3_V1, "%s", "die=exit_group");
+
+    long tid = sig_raw_syscall(__NR_gettid, 0, 0, 0, 0, 0, 0);
+    long pid = sig_raw_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0);
+    (void) sig_raw_syscall(__NR_tgkill, pid, tid, SIGABRT, 0, 0, 0);
+
+    /* ⚠️ 时长与 v0/v2 都不同：这是**载荷**，不是随手改的 ——
+     *    三份一模一样会被 -Oz 的 outliner 抽成共享块（见上方长注）。
+     *    240ms = 给 debuggerd 落盘的时间，与 v0 的 200ms 同量级。 */
+    {
+        struct timespec ts;
+        ts.tv_sec  = 0;
+        ts.tv_nsec = 240 * 1000 * 1000L;
+        (void) sig_raw_syscall(__NR_nanosleep, (long)&ts, 0, 0, 0, 0, 0);
+    }
+#   ifdef __NR_exit_group
+    (void) sig_raw_syscall(__NR_exit_group, 139, 0, 0, 0, 0, 0);
+#   endif
+#  endif
+#endif
+    __builtin_trap();
+}
+
+SIG_KILL_SECTION
+__attribute__((noreturn, noinline))
+static void sig_raw_die_2(void) {
+#if defined(__aarch64__) || defined(__arm__)
+#  ifdef __NR_tgkill
+    /*LSG:KILL_LAYER3_V2|【流程】【防线1·sig_check】处置第3层(v2 重签攻击): exit_group 强制终止(SIG_IGN 无法拦截)*/
+    LSGD(LSG_KILL_LAYER3_V2, "%s", "die=exit_group");
+
+    long tid = sig_raw_syscall(__NR_gettid, 0, 0, 0, 0, 0, 0);
+    long pid = sig_raw_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0);
+    (void) sig_raw_syscall(__NR_tgkill, pid, tid, SIGABRT, 0, 0, 0);
+
+    /* ⚠️ 时长与 v0/v1 都不同（同 v1 的理由：差异是载荷）。 */
+    {
+        struct timespec ts;
+        ts.tv_sec  = 0;
+        ts.tv_nsec = 280 * 1000 * 1000L;
+        (void) sig_raw_syscall(__NR_nanosleep, (long)&ts, 0, 0, 0, 0, 0);
+    }
+#   ifdef __NR_exit_group
+    (void) sig_raw_syscall(__NR_exit_group, 139, 0, 0, 0, 0, 0);
+#   endif
+#  endif
+#endif
+    __builtin_trap();
+}
+
 /* ── 多出口 kill 链（2026-10-19，修报告 §10「13 分支 → 1 汇聚点」）────
  *
  * 报告实测：`0x23ae4` 是 13 个校验分支的【唯一】汇聚点，处理这一处，
@@ -1409,7 +1480,7 @@ static void *delayed_kill_0(void *arg) {
     }
     sleep(delay);
     /* 2026-10-19 方案2：不用 abort@plt（改 4 字节即废所有调用点） */
-    sig_raw_die();
+    sig_raw_die_0();
     return NULL;   /* 不可达 */
 }
 
@@ -1433,7 +1504,7 @@ static void *delayed_kill_1(void *arg) {
         }
     }
     sleep(delay);
-    sig_raw_die();
+    sig_raw_die_1();
     return NULL;
 }
 
@@ -1457,7 +1528,7 @@ static void *delayed_kill_2(void *arg) {
         }
     }
     sleep(delay);
-    sig_raw_die();
+    sig_raw_die_2();
     return NULL;
 }
 
@@ -1471,7 +1542,13 @@ static void sig_kill_via(int variant) {
                                          : delayed_kill_2;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    if (pthread_create(&t, &attr, fn, NULL) != 0) sig_raw_die();
+    if (pthread_create(&t, &attr, fn, NULL) != 0) {
+        /* 起线程失败也得死 —— 且按 variant 走各自的终止体（不共用一个函数，
+         * 理由见 sig_raw_die_0 上方长注：共用 = 一处 patch 三变体全废）。 */
+        if (variant == 0) sig_raw_die_0();
+        else if (variant == 1) sig_raw_die_1();
+        else sig_raw_die_2();
+    }
     pthread_attr_destroy(&attr);
 }
 
@@ -1841,8 +1918,15 @@ static int sig_collect_fp_route(int route, const char *apk_path,
 }
 
 /* 采集 APK 证书指纹：定位 → 打开 → 提取证书 → SHA256。
- * 成功返回 0 并把 32 字节指纹写进 actual；失败返回该走的 killvar 变体（≥0）
- * 或 -1 表示"环境异常类，走 variant 0"。 */
+ *
+ * 返回（**不是** killvar 编号，是失败类别码）：
+ *     0   成功，32 字节指纹已写进 actual
+ *    -1   环境异常类（四条定位路径全失败 / open 失败 / 无 v2v3 块）→ variant 0
+ *    -2   确认被重签（可信路线与基准不符）/ 多路指纹分裂（疑似劫持）→ variant 2
+ *
+ * ⚠️ 2026-12-15 更正：本头注原写「失败返回该走的 killvar 变体（≥0）或 -1」——
+ *    与代码不符（代码从来只返回 0/-1/-2，没有 ≥0 的失败码）。
+ *    调用方 sig_verify 之前也不看返回码，一刀切 killvar=0（已修，见那边注释）。 */
 SIG_SEC_MARKED_NOVMP
 static int sig_collect_fp(unsigned char actual[32]) {
     char apk_path[1024];
@@ -2172,9 +2256,29 @@ static void sig_verify(void) {
         return;
     }
 
-    if (sig_collect_fp(actual) != 0) {
-        killvar = 0;          /* 环境异常类 → variant 0 */
-        goto fail;
+    /* ⚠️⚠️ 2026-12-15 修：这里原来一律 `killvar = 0`（最轻处置）。
+     *
+     * 拆分 sig_verify 为三段（d7ecf11，2026-11-11）时，原来的三个分支：
+     *     killvar = 0  环境异常（定位失败 / open 失败）
+     *     killvar = 1  畸形输入（无 v2/v3 签名块）
+     *     killvar = 2  指纹比对不一致
+     * 被压成了一句 `if (sig_collect_fp(actual) != 0) killvar = 0`。
+     * 后果：**variant 1 从此再也走不到**，而 sig_collect_fp 返回 -2
+     * （可信路线不符基准 = 确认被重签 / 多路指纹分裂 = 被劫持）也掉进
+     * variant 0（最轻）。那是把最重的失败当最轻处置 —— 与 3.12.11
+     * "按失败原因走不同变体"的设计相反。
+     *
+     * sig_collect_fp 的返回码本来就是 killvar 语义（见它的头注）：
+     *     -1  环境异常类 → variant 0
+     *     -2  确认被重签 / 被劫持 → variant 2（最重）
+     * 所以按返回码映射，不再一刀切。
+     * （verdict -1 → 0，verdict -2 → 2） */
+    {
+        int verdict = sig_collect_fp(actual);
+        if (verdict != 0) {
+            killvar = (verdict == -1) ? 0 : 2;
+            goto fail;
+        }
     }
 
     if (sig_compare_fp(actual) == 0) {
