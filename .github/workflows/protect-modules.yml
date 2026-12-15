@@ -262,6 +262,13 @@ jobs:
                   -exec sh -c 'head -c4 "$1" | od -An -tx1 | grep -q "03 00 08 00" && echo "$1"' _ {} \; \
                 2>/dev/null | head -1 || true)
           if [ -z "$FIX" ]; then
+            # ⚠️ 2026-12-15 补：仓库里有 scripts/样本.apk（git 跟踪）——
+            #    它内含二进制 AndroidManifest.xml。原来这里没找它 →
+            #    **CI 上一直 skip**（34 条断言从没跑过）。
+            FIX="$(mktemp -d)/AndroidManifest.xml"
+            python3 -c "import zipfile,sys; open(sys.argv[1],'wb').write(zipfile.ZipFile('scripts/样本.apk').read('AndroidManifest.xml'))" "$FIX"
+          fi
+          if [ ! -f "$FIX" ]; then
             echo "⏭️ 跳过 AXML 夹具测试：本 runner 无二进制 AndroidManifest.xml 样本"
             echo "   （该测试需要真实 AXML；合成夹具测不出实际问题）"
             exit 0
@@ -430,10 +437,6 @@ jobs:
         if: steps.scope.outputs.code == 'true'
         run: python3 scripts/string-enc/tests/test-inject-excludes.py
 
-      - name: 签名块保留（7 断言，含跨模块对拍）
-        if: steps.scope.outputs.code == 'true'
-        run: python3 scripts/repack/tests/test-keep-sig-block.py
-
       # 部分数据复用（2026-11-25）：apktool b 把 origin.apk 从「共享字节」拆成
       # 实体副本 → 加固+去校验产物 119MB。本项钉住"手写 ZIP 补回共享布局"的正确性
       # （错 1 字节就装不上，装机失败无任何诊断信息）。
@@ -472,6 +475,13 @@ jobs:
       - name: uncheck 端到端（run.py 全链路产物断言）
         if: steps.scope.outputs.code == 'true'
         run: python3 scripts/uncheck/tests/test-e2e.py
+
+      # ⚠️ 2026-12-15 挪到这里：本测试的 T6 要 zipalign（它验证
+      #    「zipalign 确实会丢签名块」→ 证明注入必须在 zipalign 之后）。
+      #    原来它排在 build-tools 装之前 → T6 一直 skip（CI 是绿的）。
+      - name: 签名块保留（7 断言，含跨模块对拍）
+        if: steps.scope.outputs.code == 'true'
+        run: python3 scripts/repack/tests/test-keep-sig-block.py
 
       # 2026-11-27 新增的四套（此前只写了测试、没接入 CI = 等于没测试）。
       # 各自对应本轮踩过的真实事故，见各自文件头注：
