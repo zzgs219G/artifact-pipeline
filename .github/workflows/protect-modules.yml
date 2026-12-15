@@ -450,6 +450,25 @@ jobs:
         uses: android-actions/setup-android@v3
         with:
           packages: 'build-tools;34.0.0'
+
+      # ⚠️ 2026-12-15 加：setup-android 装的 build-tools 默认【不在 PATH】。
+      #    test-e2e.py 的 which_zipalign 查 `shutil.which("zipalign")` → 找不到
+      #    → **一直 skip**（skip 时 exit 0 → CI 显示 success → 没人发现）。
+      #    后果：uncheck/run.py 的 `_LL` NameError（整个 run.py 跑不起来）
+      #    从 2026-12-13 起潜伏到今天才暴露。
+      #    protect job 有同样的 PATH 段（L1380），test job 漏了。
+      - name: 把 build-tools 加进 PATH（zipalign，给 test-e2e）
+        if: steps.scope.outputs.code == 'true'
+        run: |
+          set -o pipefail
+          BT=""
+          for cand in "$ANDROID_HOME"/build-tools/*/; do
+            if [[ -x "${cand}zipalign" ]]; then BT="$cand"; break; fi
+          done
+          [[ -n "$BT" ]] || { echo "❌ build-tools 里没有 zipalign"; ls "$ANDROID_HOME"/build-tools/ || true; exit 1; }
+          echo "$BT" >> "$GITHUB_PATH"
+          echo "✅ build-tools → PATH: $BT"
+
       - name: uncheck 端到端（run.py 全链路产物断言）
         if: steps.scope.outputs.code == 'true'
         run: python3 scripts/uncheck/tests/test-e2e.py

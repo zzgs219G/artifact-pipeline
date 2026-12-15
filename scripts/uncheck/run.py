@@ -40,6 +40,13 @@ _ROOT = os.path.dirname(os.path.dirname(_HERE))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 from scripts.lib import loader   # noqa: E402
+# ⚠️ 2026-12-15 修：本文件后面用 `_LL.import_by_path` / `_LL.import_by_relpath`
+#    （L139 / L590），但 `_LL` 从未定义 → `NameError: name '_LL' is not defined`
+#    → **uncheck/run.py 整个跑不起来**。
+#    它是 2026-12-13「删重复」时漏的：把 `_LL = <lib-loader 模块>` 改成
+#    `from scripts.lib import loader`，别名没跟着改。
+#    ⚠️ 从没被 CI 发现 —— test-e2e.py 在 CI 上是 **skip**（缺 zipalign）。
+_LL = loader
 APKTOOL = os.path.join(_ROOT, 'tools', 'apktool.jar')
 
 # SMALI_DIR_RE 见文件后段（_LL 加载之后统一从 apk-common 取）

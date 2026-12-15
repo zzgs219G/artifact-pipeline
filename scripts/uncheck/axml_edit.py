@@ -489,7 +489,14 @@ def _rewrite(path, pool, elem_off, elem_hsize, elem_size, attr_start, attr_count
 # ───────────────────────── 高层读取（替代文本 Manifest 解析）─────────────────────────
 
 def _attr_value(pool, data, elem_off, hsize, attr_start, attr_count, attr_size, attr_name):
-    """读某个 START_ELEMENT 上指定名字的属性值。"""
+    """读某个 START_ELEMENT 上指定名字的属性值。
+
+    ⚠️ 2026-12-15 加 boolean 支持：`android:enabled` 在 AXML 里是
+    `TYPE_INT_BOOLEAN`（0x08，data=0 → false / 0xffffffff → true），
+    而本函数原先只认 `ATTR_TYPE_STRING` → `av("enabled")` 恒 None
+    → `av("enabled") != "false"` 恒 True → **enabled=false 的
+    activity/alias 也被算成 launcher**（豆包实测：多出 SuperChatActivity）。
+    """
     for (ns, name, raw, vtype, vdata) in read_attrs(
             data, elem_off, hsize, attr_start, attr_count, attr_size):
         try:
@@ -498,6 +505,9 @@ def _attr_value(pool, data, elem_off, hsize, attr_start, attr_count, attr_size, 
                     return pool.strings[raw]
                 if vtype == ATTR_TYPE_STRING and vdata < len(pool.strings):
                     return pool.strings[vdata]
+                # TYPE_INT_BOOLEAN (0x08): 0 = false, 非 0 = true
+                if vtype == 0x08:
+                    return "true" if vdata else "false"
         except Exception:
             continue
     return None
@@ -550,6 +560,15 @@ def parse_manifest(path):
                 current_activity = av("name")
                 current_activity_ok = (av("enabled") != "false")
                 has_main = has_launcher = False
+            elif name == "activity-alias":
+                # ⚠️ 2026-12-15 加：换图标机制的 alias。
+                # alias 的 name 在 dex 里【不存在】（是转发壳）→
+                # launcher 必须是 android:targetActivity。
+                # 不加这一支的话：6/48 真实样本的 launchers 为空
+                # （InstallerX / MT管理器 / Telegram / 绿茶VPN / 豆包）。
+                current_activity = av("targetActivity") or av("name")
+                current_activity_ok = (av("enabled") != "false")
+                has_main = has_launcher = False
             elif name == "intent-filter":
                 pass
             elif name == "action":
@@ -562,7 +581,7 @@ def parse_manifest(path):
         elif ctype == 0x0103:  # END_ELEMENT
             if stack:
                 top = stack.pop()
-                if top == "activity":
+                if top in ("activity", "activity-alias"):
                     if current_activity and current_activity_ok and has_main and has_launcher:
                         launchers.append(current_activity)
                     current_activity = None
@@ -584,7 +603,10 @@ def parse_manifest(path):
     return {
         "package": package or "",
         "app_class": app_desc,
-        "launchers": ["L" + complete(x).replace(".", "/") + ";" for x in launchers],
+        # 去重：activity 与 alias 可能指向同一个 targetActivity
+        # （与 manifest.py 的 launchers 去重对齐）
+        "launchers": list(dict.fromkeys(
+            "L" + complete(x).replace(".", "/") + ";" for x in launchers)),
     }
 
 
