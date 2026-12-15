@@ -592,6 +592,34 @@ git diff                          # 自查: 只含预期改动
 > - 确实无法在本机执行的项目（如 T4 跑 ARM so）要**明确 skip 并打印原因**，
 >   不能让它假红 —— 假红会让人逐渐无视红色。
 
+> ### 🔴 新增：**测试自己 skip 了 → step 是 success**（2026-12-15 续）
+>
+> 比「step 被 skipped」更隐蔽：**step 跑了、success，但里面打印 `⏭️ 跳过`**。
+>
+> 实例（同一天抓到两套）：
+>
+>     test-e2e.py             ⚠️ 跳过：缺 zipalign（CI 的 test job 已配置 build-tools）
+>     test-keep-sig-block.py  ⚠️ 跳过：T6 无 zipalign
+>     test-axml.py            ⏭️ 跳过 AXML 夹具测试：本 runner 无二进制 AndroidManifest.xml 样本
+>
+> 三套都是「缺依赖 → skip → exit 0」→ **CI 绿** → 从来没跑过。
+> 后果：`uncheck/run.py` 的 `_LL` NameError（整个 run.py 跑不起来）从
+> 2026-12-13 潜伏到 12-15。
+>
+> **根因都是环境没给够**，不是测试的错：
+> · CI test job 装了 build-tools 但**没加进 PATH**（protect job 有那段）
+> · test-keep-sig-block 排在 build-tools 装**之前**
+> · test-axml 找 AXML 夹具，但**没找 `scripts/样本.apk`**（它内含二进制 manifest）
+>
+> **查法**（每次看 CI 都要）：
+>
+> ```bash
+> gh run view <id> --log | grep -E '⏭️ 跳过|⚠️ 跳过|=== 跳过'
+> ```
+>
+> 看到「跳过」就要问：**这个跳过是预期的，还是我们又有一条防线从没跑过？**
+> 判据：**skip 的测试 = 没有这个测试**（同「被 if 跳过」那条）。
+
 > ### 🔴 新增：`success` 也可能是「step 被 skipped」（2026-12-15）
 >
 > 上一轮我把 `test-lr-probe.sh` 接进 CI，本地全绿就以为没事。
