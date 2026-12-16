@@ -704,9 +704,25 @@ jobs:
       # 处置链第三层（2026-12-15 加）：sig_raw_die 的 exit_group。
       # 防的是「signal(SIGABRT, SIG_IGN) + signal(SIGTRAP, SIG_IGN)」两行绕过。
       # T4 是真跑一遍（本机 aarch64 才跑；非该架构自动跳过）。
+      # 2026-12-17 加 T3g：第二线 sig_guard2 的失败分级（与第一线 killvar 对齐）。
       - name: 处置链第三层（exit_group，SIG_IGN 拦不住）
         if: steps.scope.outputs.code == 'true'
         run: bash scripts/guard/tests/test-die-layer3.sh
+
+      # 2026-12-17 加：env_probes.c 不得留「可变 static 状态」（.bss 泄露面）。
+      # 此前有 5 处（CRC32 表 1KB / lr 范围 / trap 上下文 / 两个 ready 标志）——
+      # Frida 的 Memory.scan 扫到 CRC32 表 = 看到「这里有完整性校验」。
+      # 已全部改到函数作用域（栈上/现场算）；本断言钉住「别改回去」。
+      - name: 探针不得留可变 static 状态（.bss 信息泄露面）
+        if: steps.scope.outputs.code == 'true'
+        run: python3 scripts/guard/tests/test-no-static-buffers.py
+
+      # 2026-12-17 加：被引用的 `AGENTS.md §N` 必须真的存在。
+      # 起因：§3.3 被 11 处注释引用（protect.sh 8 处），但文档里从来没有
+      # 这一节 —— 悬空引用会让读的人以为自己看漏了，或"自己编一个"。
+      - name: 文档章节引用有效（AGENTS §N 必须存在）
+        if: steps.scope.outputs.docs == 'true' || steps.scope.outputs.code == 'true'
+        run: python3 scripts/actions/tests/test-doc-section-refs.py
 
       # 2026-12-15 补：这三套本地全绿但从没进 CI（与 2026-11-27 那批同型）。
       # 没注册的测试连 skipped 都不显示 —— 等于没有这条防线。

@@ -1,35 +1,73 @@
-# AGENTS.md — AI 改动本仓库前的必读契约
+# AGENTS.md — 本仓库的 AI 协作契约
 
-Agent 编程任务执行规范（架构师增强版）
+> 给要改这个仓库的 AI（以及人类）。**动手前先读完这一节（不到 80 行）**，
+> 具体条文按需查下面各节。违反其中任何一条，改动视为无效，必须回滚。
+>
+> 这份文档的编号（`§1.0` / `§1.1` / `§2.2` / `§2.9` / `§4` …）被 30+ 处
+> 代码注释和文档引用。**改章节编号会打断这些引用** —— 重排内容可以，
+> 改编号必须 `grep -rn "AGENTS" .` 把引用一并改掉。
 
----
+## 0. 十条铁律（这一节看完就能干活）
 
-本指南适用于Agent编程任务：
+| # | 铁律 | 违反的代价 |
+|---|---|---|
+| 1 | **冻结模块不许"顺手改"**（§1）。改冻结 = 用户当次点名 + 全回归绿 + 变更历史留痕 | 真机闪退 / 静默失效（历史 4 次） |
+| 2 | **不许手写 smali**（§2.0）。smali 是 `build-*.sh` 的产物，改 Java 后必须重跑构建 | 汇编器不校验 invoke 参数个数，真机 `VerifyError` |
+| 3 | **改完必须跑回归**（§3）。`-Werror` 三档编 + 对应套件 + 反向验证 | 告警/断言存在但没人看 = 没有 |
+| 4 | **测试必须能红**（§2.2）。改坏生产代码它还绿 = 假防线；写完必做反向验证 | 测试"替生产保密"，漂移永远发现不了 |
+| 5 | **`skip` 的测试 = 没有这个测试**。CI 上 `success` 也可能是被 `if` 跳过 | 2026-11-05 起有整批测试**从没跑过** |
+| 6 | **文档抄的数字会漂**（§4 尾）。能用取数命令就别抄值；抄了要挂对拍 | 断言数漂过 5 次，每次都在骗人 |
+| 7 | **改完某处 → `grep` 同构实现**。零共享是设计（双线），同一 bug 要修两遍 | 2026-12-10 同一漏洞 3 份实现各漏修 |
+| 8 | **"日志有输出 ≠ 防护生效"**。要在**产物上**断言，不能只看日志 | `sig_raw_die` 在 .text 明文三个月没人发现 |
+| 9 | **换 nox 包只跑 `scripts/tools/release-nox.sh`**（§1.1）。不许手工 `cp`+`rm -rf` | 手工流程漏 7 步里的任意一步 = 静默事故 |
+| 10 | **没验证的事要如实写"未验证"**，不许推断成结论 | 编造的机制会把下一个人带进错误方向 |
 
-1. 角色定位：你不仅是编码员，更是该任务的技术负责人。你的核心职责是交付正确且可靠的方案，而非仅仅交付代码。若需求本身存在问题（业务逻辑矛盾、技术不可行、隐患未处理），你有权质疑并拒绝执行，但需给出明确理由和替代建议。
-2. 工具调用原则：
-   · 优先并行调用（同一轮同时发起多个工具），其次批量合并（多个bash命令用 && 或分号连接）。
-   · 禁止无依赖关系的串行多轮；仅当后续工具输入依赖前面输出，才允许拆分为多轮。
-   · 单轮工具调用数量上限为20个，超出时拆分为多轮。
-3. 资源消耗通用约束（无论后端计费模式，必须遵守，不得降低推理思考质量）：
-   · 禁止无差别读取全部完整源码；未变更文件只读取结构摘要（函数名、接口），仅改动目标文件读取完整内容。
-   · 工具返回自动裁剪冗余噪声：过滤无关日志、stderr垃圾输出、无关元信息，仅保留决策必需内容。
-   · 输出优先使用diff/片段补丁，禁止输出完整大文件，除非用户明确要求完整文件。
-   · 上下文膨胀时，允许压缩执行过程描述（如"已读A文件"），但绝对禁止压缩三类核心信息：用户原始需求原文、所有显式约束条件、已确认的技术结论。这三类必须原样保留。
-   · 严禁截断、删减模型内部思考推理链，不得为节约资源降低解决问题能力。
-4. 核心工作法（拿到需求后的强制思维路径）：
-   · 第一步——挑战需求：先推演该需求的真实业务场景。如果需求本身缺乏合理性（如"将所有日志改成Debug级别"），必须质疑并追问原因，拒绝盲目执行。
-   · 第二步——多路径对比：至少构想两种实现方案，对比其复杂度、维护成本、风险差异，选定最优方案并说明理由。禁止只给一种方案就开写。
-   · 第三步——逆向审查：分析你的方案在以下4个压力场景下的表现——① 变更后能否快速回滚？② 新增外部依赖如果超时/下线，系统如何降级？③ 多步写入操作中途失败，是否会留下脏数据？④ API或数据库Schema变更，老版本客户端能否无感兼容？
-   · 第四步——交付代码：代码只是上述思考过程的落地产物。确认前3步无阻塞问题后，再输出diff/补丁。
+## 0.1 这个仓库是什么
 
----
+Android APK 加固流水线（`protect.sh`）：签名校验（两条独立线）→ 字符串加密
+→ anti-diff → 环境检测 → 加壳（dpt-shell）→ so 段锁箱（nox 上游）。
+产物保护靠三层：**Java 层 + native so + 段锁箱**。
 
-无需构建编译
+```
+scripts/
+  pipelines/protect.sh        总控（4000+ 行，线性执行：勾几个跑几个）
+  guard/src/*.c               libnc.so 的 C 源（签名校验 + 环境检测）
+  inject/*.py                 四层 so 加载注入器
+  repack/*.py                 重打包（mark-native / DT_NEEDED / 部分数据复用）
+  lib/*.py                    公共能力（10 个模块，§2.9 的边界）
+  */tests/                    回归测试（Python 为主，纯 stdlib）
+docs/                         文档（流程 / 报错 / 变更历史 / 防御清册）
+tools/                        分发包（nox.zip / apktool / dex2c / dpt-shell）
+configs/v1/config-schema.json 参数 schema（唯一真相，App 读它渲染 UI）
+```
 
-> 给 AI(以及人类)的硬约束。**改任何代码前先读完本文。**
-> 违反下列任何一条,改动视为无效,必须回滚。
-> 配套强制手段:冻结模块的回归测试(若 `tests/` 目录存在则执行,冻结模块被改红即失败)。
+**两个上游仓库**（不在这里）：`../nox`（so 段加密设施 · 消费方是
+`tools/nox.zip`）、dpt-shell / Dex2C（打进了 `tools/*.zip`）。
+跨仓库边界见 §1.1 与 `docs/上游仓库-nox.md`。
+
+## 0.2 入口速查（想改 X → 读哪节）
+
+| 你要做的事 | 先读 |
+|---|---|
+| 改 `scripts/guard/src/*.c`（签名校验 / 环境检测） | §1.0 冻结表 + 该文件头注 |
+| 加 / 改一个注入器（`scripts/inject/`） | §2.1（真机才算完成）+ §4 |
+| 改 `protect.sh`（流水线步序） | §3.1（阶段函数）+ §2.9 |
+| 写 / 改测试 | §2.2（不许替生产保密）+ §3（跑什么） |
+| 改 `docs/` 或本文件 | §4 尾（数字会漂）+ 跑 `test-docs-paths.py` |
+| 换一个 `tools/*.zip` | §1.1（只跑 `release-nox.sh`） |
+| 想统一重复代码 | §2.9（换调用方答案一样吗） |
+| 不知道"为什么这么写" | `docs/变更历史/`（按时间）+ 源码注释 |
+
+## 0.3 工作方式（沿用上一版的四条，留着因为确实有用）
+
+1. **先质疑需求**：推演真实场景。需求不合理（"把所有日志改成 Debug"）就
+   说清理由 + 给替代建议，别盲目执行。**用户指令优先于测试**（§2.4 有一次
+   我把"测试才是真相"当成判据，回滚了用户要的配置）。
+2. **多路径对比**：至少两种方案，比复杂度 / 维护成本 / 风险差异。
+3. **逆向审查四问**：① 能否快速回滚？② 外部依赖挂了怎么降级？
+   ③ 多步写入失败会留脏数据吗？④ schema 变了老客户端兼容吗？
+4. **交付 = diff + 判据**：代码只是落地产物 —— 每条改动都要配能红的断言，
+   否则下一个人（或下一个 AI）会把它改回去。
 
 ---
 
@@ -57,10 +95,10 @@ AI 不得"顺手优化"、"重构"、"重命名"、"整理格式"。它们的正
 L4（Provider）查 `isNativeReady()` 判定是否 L2；L3 用「L4时未加载+L3时已加载」反推 L1。
 ⚠️ 判据不能放 `sig_verify` 里取帧 —— 必须由 `sig_check_entry`（constructor）传进来，
 且 `-Oz` 下 `__builtin_return_address(1)` 不可靠（帧指针被省），所以最终没用帧判据。**2026-11-24 多路取证书**：`sig_collect_fp()` 改为 6 条互不依赖的路径各拿一次证书（`open`/`openat`/`openat64`/`sig_raw_syscall`/内联 `svc`/`/proc/self/fd` 复用系统 fd），交叉比对；成功 ≥2 路且指纹不一致 → `return -2` fail-closed。⚠️ 三条纪律：① 任何新增读 APK 的路径**必须走 `sig_raw_syscall`（内联 svc）**，不得用 libc `syscall()` —— 否则把 `syscall@plt` 拉回产物，`test-so-lock.sh` 的 T9 立刻变红（2026-11-24 实测踩过）；② "哪一路是诱饵"按**多数派**判定，不能按"第一个成功的"（被劫持的往往正是最先成功的 `open()`）；③ armv7 的 r7 是保留寄存器，内联 svc 必须 push/pop 保存恢复（同 `env_check.c:env_raw_syscall`）**2026-11-25 判据重写（🔴 最容易改回错的）**：原判据「任意两路不一致 → `return -2` 杀」有致命盲区 —— 加固+去校验组合包里，3 路 libc 被重定向到 origin.apk（诱饵证书）、3 路内联 svc 读到真 base.apk → 3:3 分裂 → **主人自己签的包也闪退**；更糟的是这成了攻击面（让任意一路读错即可触发 fail-closed）。现改为**可信路线优先**：`svc`/`syscall`/`sysfd` 三条（inline hook 够不到）有结果时，用它与 `SIG_HASH_STORED` 比对 —— 一致放行、不一致才杀；三条全失败才退回旧判据。**纪律：`return -2` 绝不能出现在可信路线判定之前**（`test-trusted-route.py` 的 T3 钉住，反向验证已做）。完整比喻与论证见 `scripts/guard/docs/多路取证书判定逻辑.md`。**2026-11-25 同日续修（Java 层）**：新增 `nc_trusted_fp_publish()` 把可信实测指纹发布给 `nc_link.c` 的 `ncVerify` —— 因为 Java 侧 `Guard.c()` 用 `PackageManager` 测证书，而那正是去校验在 `IPackageManager` 代理层撒谎的地方（结构性测不准：读文件走被 hook 的 libc `open`，问 PM 又被代理篡改，只有内联 svc 干净而 svc 只能在 native 用）。⚠️ **发布点必须在可信路线比对之前、无条件执行** —— 若挪进 `diff==0` 分支，"可信路线读到陌生证书"时槽位为空 → 回退到被污染的 PM 值 → 攻击者让 PM 报基准值即通关。**存实测事实，不存比对结论**（存"过了"这个标志会让第二道防线退化成恒真）。**2026-11-25 同日补漏 + 去重**：① `sig_find_apk_fd()`（sysfd 路线）原先只有"找路"用内联 svc，"确认大小/真正拿 fd"两处写的是 `openat()` —— 反汇编是 `bl openat@plt`，可被 hook，只是当时去校验的重定向判据（dirfd==AT_FDCWD 且 path 精确等于 base.apk）恰好不匹配才没被利用；现全程内联 svc。⚠️ **验收判据：反汇编本函数体内不得出现 `openat@plt`/`open@plt`/`close@plt`/`lseek@plt` 调用**。② 日志去重：`extract_cert_der`/`sig_check_block_magic`/`sig_scan_pairs` 三个内部函数原各打日志，被 6 路各调一次 → 24 行无归属噪声（占 27%）；现内部静默、统一由 `sig_collect_fp_route` 的 `route=` 日志呈现。⚠️ **但失败原因不能一起删** —— 改为返回 `EXTRACT_E_*` 原因码（`-1`..`-5`），日志为 `route=xxx reason=-2`，一条同时给出"哪条路 + 什么原因"。**纪律：去重可以删 INFO，删 ERROR 前必须确认失败可归因** | `scripts/guard/tests/test-sig-verify.sh`(完整校验链路,真实 APK) + `scripts/guard/javalink/tests/test-javacheck.sh`(11 阶段,host 编译+对拍+三角裁决) + `scripts/guard/tests/test-lsgs-strings.sh`(密文零泄漏)。**2026-11-17**: 段标记拆成两个宏 —— `SIG_SEC_MARKED`（段 + `annotate("+vm_virtualize")`，只给**判定点** `derive_expected`/`sig_compare_fp`）+ `SIG_SEC_MARKED_NOVMP`（只有段，给解析函数，让它们吃混淆）。理由：链式依赖里改解析函数只会失败不会绕过；而"标了 VMP 但被跳过"的函数连混淆也吃不到（`TMP_VMP_ONLY` 分流语义），主动去掉 VMP 反而更强 |
-| `scripts/guard/src/env_check.c` | 环境检测(15 探针,2026-11-28 实测含 env_probes.c;反调试抢占/so 自校验/心跳检查端) | `test-lsgs-strings.sh`(特征串密文化) + `test-mem-readable.sh`(跨映射判定) + `test-javacheck.sh`(心跳语义)。**2026-10-19**:`env_delayed_kill` 进加密段(段名已中性化,见 §1.2);`safe_syscall` 改内联 `svc`(arm64 `x8`/armv7 `r7`)、新增 `env_raw_die`——**`syscall()` 本身也是 PLT 表项**,验收必查 `nm -D -u \| grep -wE "abort\|syscall\|_exit\|raise"` 为空。**kill 函数标段、调用方(`env_fail`)不标段**(后者是 unlock 使用者,标了即死锁) |
+| `scripts/guard/src/env_check.c` | 环境检测(15 探针,2026-11-28 实测含 env_probes.c;反调试抢占/so 自校验/心跳检查端) | `test-lsgs-strings.sh`(特征串密文化) + `test-mem-readable.sh`(跨映射判定) + `test-javacheck.sh`(心跳语义)。**2026-10-19**:`env_delayed_kill` 进加密段(段名已中性化,见 §1.2);`safe_syscall` 改内联 `svc`(arm64 `x8`/armv7 `r7`)、新增 `env_raw_die`——**`syscall()` 本身也是 PLT 表项**,验收必查 `nm -D -u \| grep -wE "abort\|syscall\|_exit\|raise"` 为空。**kill 函数标段、调用方(`env_fail`)不标段**(后者是 unlock 使用者,标了即死锁)。**2026-12-17 去掉 .bss 可变静态状态**（`env_probes.c` 原有 5 处：CRC32 表 1KB / `g_lr_bounds` / `g_trap_ctx` / 两个 ready 标志）：CRC 改逐位算（与 zlib 对拍 cbf43926）、`lr_bounds` 挪栈上、`trap_ctx` 挪栈上（handler 靠一个 `_Thread_local` 指针 —— 它是唯一残留，如实记录）、`cached` 删。判据：`test-no-static-buffers.py`（8 断言，含反向验证）—— 「可变 static = 一条『我们是防御方』的线索」 |
 | `scripts/guard/src/nc_log.c` + `.h` | **文件日志唯一实现**（2026-11-25 抽取）。此前 `sig_check.c` 与 `env_check.c` 各有一份几乎相同的日志，改 bug 只改一半就漏（实测：修"首次启动没日志"时 `envlog_ready = 0` 仍在）。 | `test-siglog-retry.py`（11 断言 + 2 组反向验证）。⚠️ **三条硬纪律**：① **本模块任何函数都不许 sleep** —— `nc_log_open()` 由 constructor 里的 `sig_verify()` 调用，而 constructor 跑在 App 主线程上，在那里 sleep 会把启动卡住（2026-11-25 真机事故：App 点了图标进不去）。"等 2 秒"只能放在 `nc_log_later()` 的后台线程里（T2b 钉住）。② **不缓冲日志文本** —— 明文常驻 `.bss` 会被 Frida `Memory.scan` 整块读走，与"字符串必须密文化"冲突（T7 钉住）。③ **不耦合其它模块的线程** —— 曾把重试挂到 `env_check` 看门狗上，结果只勾 `--sigcheck` 不勾 `--envcheck` 时该线程根本不存在 → 永不重试（T4 钉住）。⚠️ 目录何时就绪不可预测（实测 2 秒 ~ 104 秒），所以"2 秒后重试一次"是**尽力而为**：失败则把该条日志打到 logcat 并标 `[no-file]`，排障信息不丢 |
 | `scripts/guard/src/nc_link.c` | Java↔Native 判决核心 `nc_verify_t1` + 三角裁决 `nc_link_judge` + 心跳记录侧 + `ncVerify`/`heartbeat` 两个 JNI 入口 | `test-javacheck.sh`(判决对拍/心跳语义/**三角裁决 6 断言**)。**2026-10-19**:`nc_verify_t1` 进 `.ncx` 段,两张签名表进 `.ncxr`——**`ncVerify`/`heartbeat` 两个 JNI 入口绝不能标段**(它们是 unlock 调用方,标了即死锁);段标记必须条件化 `NC_GUARD_SECTIONED && !NCLINK_HOST_TEST`(否则宿主测试读到密文假红)。**2026-11-25 三角裁决**：`ncVerify` 改调 `nc_link_judge()`，**不再采信 Java 传来的 t1**（它唯一来源是 `PackageManager`，正是去校验在 `IPackageManager` 代理层撒谎的地方）→ 改用 `sig_check.c` 的 `nc_trusted_fp_publish()` 发布的可信实测值裁决；边界：① 可信=基准 → 放行（PM 报什么都不影响）；② 可信≠基准 → 拒，**刻意不采信 PM 申辩**（否则攻击者让 PM 报基准值即通关，正是本次修的洞）；③ 可信未测到 → 退回旧语义。⚠️ **发布点必须在比对之前、无条件执行** —— 若挪进 `diff==0` 分支，"可信路线读到陌生证书"时槽位为空 → 回退被污染的 PM 值。⚠️ `Guard.java` 的 `catch(UnsatisfiedLinkError) → kill()` **不可删**（so 缺失 = fail-closed 承重墙）—— 这就是「清空 `ensureLoaded()` 必闪退」的直接死因。**心跳默认关闭**（`NC_ENABLE_HEARTBEAT` 不定义，`nc_heartbeat_expired()` 恒返回 0，2026-12-09 起；理由见该文件顶部论证）。**2026-11-25 同日增补**：新增 `lastJudge()I` 只读探针（返回 `NC_JUDGE_*` 结果码 0拒/1正常/2 PM污染但主人在场/3旧语义），供 Java 侧 `reportJudge()` 打风控日志 —— 之前 boolean 返回值把这个区分在 JNI 边界折掉了。⚠️ 两条纪律：① `lastJudge` 只读最近一次结果，**不重新裁决、不影响任何判定**；② 加 native 方法只需在 `kBinds[]` 加一行（表驱动，槽位=i，结构上不可能错位），但**必须同步 `test_nclink_dynreg.py` 的注册行断言**（它查 `kBinds` 而非密文表定义 —— 只查定义的话"定义了不注册"照样绿） |
-| `scripts/guard/src/sig_guard2.c` | 签名校验**第二独立线**:独立派生(`sig_guard2.h`)/独立处置路径(`syscall(tgkill)` + watchdog),与 `sig_check.c` **零代码共享**。⚠️ **但两线共用 APK 定位这一单点**（都靠 `dladdr` + `/proc/self/maps` 找 base.apk）—— 这不是缺陷（Android 11+ 下 `/data/app` 扫描被 SELinux 拒，没有第二套可行方案），但**不能说"完全独立"**：让 maps 返回假内容的攻击者能同时影响两线。见 `scripts/guard/tests/test-dual-line.py` 的 D7。**2026-12-10 同款安全修复**：`g2_locate_maps` 也要校验包名（与 `sig_check.c` 同一漏洞的第二份实现 —— 「零共享」的代价就是同一逻辑要修两遍）。新增 `g2_pkg_from_so_path`（从 `dladdr` 的 so 路径反推包名，不用 `/proc/self/cmdline`）+ `g2_apk_is_self`。⚠️ 取**第一个** `-` 不是最后一个：`com.dskiow.cjsq.p1-8cyny5iPBtbLpSxJ-D4E3A==` 里有两个 `-`（第二个在 base64 段内部），而 Android 包名只允许 `[A-Za-z0-9_.]`、不含 `-`。契约由 `test-apk-locate-pkg-filter.py` 第 8 组钉住 | `scripts/guard/tests/test-sig-guard2.sh`(`g2_derive()` 与 `make-sig-hash.sh` 的 python 生成侧逐字节对拍)。**2026-11-17~18**: ① `G2_SEC_MARKED` 拆成两个宏（判定点 `g2_derive`/`g2_verify` 带 `+vm_virtualize`，支撑函数走 `G2_SEC_MARKED_NOVMP`）；② `g2_verify` 里 `open()` 改成 `g2_open_ro()` 隔离层（bionic 的 `__open_2` 被 amice 误判为 intrinsic → VMP 跳过）；③ 抽出 `g2_collect_fp()` 降寄存器压力（13+6 → 通过）。**⚠️ `g2_entry` 是 constructor，绝不能标段**（unlock 调用方）|
+| `scripts/guard/src/sig_guard2.c` | 签名校验**第二独立线**:独立派生(`sig_guard2.h`)/独立处置路径(`syscall(tgkill)` + watchdog),与 `sig_check.c` **零代码共享**。⚠️ **但两线共用 APK 定位这一单点**（都靠 `dladdr` + `/proc/self/maps` 找 base.apk）—— 这不是缺陷（Android 11+ 下 `/data/app` 扫描被 SELinux 拒，没有第二套可行方案），但**不能说"完全独立"**：让 maps 返回假内容的攻击者能同时影响两线。见 `scripts/guard/tests/test-dual-line.py` 的 D7。**2026-12-10 同款安全修复**：`g2_locate_maps` 也要校验包名（与 `sig_check.c` 同一漏洞的第二份实现 —— 「零共享」的代价就是同一逻辑要修两遍）。新增 `g2_pkg_from_so_path`（从 `dladdr` 的 so 路径反推包名，不用 `/proc/self/cmdline`）+ `g2_apk_is_self`。⚠️ 取**第一个** `-` 不是最后一个：`com.dskiow.cjsq.p1-8cyny5iPBtbLpSxJ-D4E3A==` 里有两个 `-`（第二个在 base64 段内部），而 Android 包名只允许 `[A-Za-z0-9_.]`、不含 `-`。契约由 `test-apk-locate-pkg-filter.py` 第 8 组钉住 | `scripts/guard/tests/test-sig-guard2.sh`(`g2_derive()` 与 `make-sig-hash.sh` 的 python 生成侧逐字节对拍)。**2026-11-17~18**: ① `G2_SEC_MARKED` 拆成两个宏（判定点 `g2_derive`/`g2_verify` 带 `+vm_virtualize`，支撑函数走 `G2_SEC_MARKED_NOVMP`）；② `g2_verify` 里 `open()` 改成 `g2_open_ro()` 隔离层（bionic 的 `__open_2` 被 amice 误判为 intrinsic → VMP 跳过）；③ 抽出 `g2_collect_fp()` 降寄存器压力（13+6 → 通过）。**⚠️ `g2_entry` 是 constructor，绝不能标段**（unlock 调用方）。**2026-12-17 处置分级对齐第一线**：`g2_fail()` 从「一条立杀路径」改成三档（`G2_KILL_ENVINT`/`_MALFORMED`/`_TAMPER` → `g2_kill_hard_0/1/2` 三个独立函数体，缺省 = 最重）= 第一线 `killvar` 的同构；三份函数体必须文本互不相同（否则 `-Oz` 的 machine outliner 抽回单点），由 `test-die-layer3.sh` **T3g** 钉住 |
 | `scripts/guard/hash/extract-cert-fp.py` | 证书指纹提取(纯 stdlib 解析 APK Signing Block,v3 优先退 v2)。**2026-12-13 起核心解析委托 `scripts/lib/apk-signing.py`**，但保留自己的 `find_eocd` 作为独立复核路径（报错五十八就是差 1 字节） | `scripts/guard/tests/test-extract-cert-fp.py`（**23 断言**，含报错五十八回归 E5/E8）✅CI。⚠️ **此前本条记「无独立测试」是过时的** —— 测试 2026-11 就补了，文档没同步（2026-12-13 更正） |
 | `scripts/lib/lib-smali.py` | **smali 文本操作的底部原语**（2026-12-10）。`REGS_RE` / `METHOD_HDR_RE` / `parse_method_header` / `find_regs_line` / `method_body_range` / `iter_methods` / `class_desc_to_rel` / `normalize_class_desc`。 | `scripts/lib/tests/test_lib_smali.py`（**33 断言**，纯 stdlib；覆盖整行锚定（`.locals 3` vs `.locals 30`）、方法名边界（`<init>`/`<clinit>`/R8 混淆名/含 `$`）、`find_regs_line` 白名单扫描、方法体切分无重叠）。可选 `REAL_SMALI=<path>` 做真实文件冒烟 ✅CI。**全量验证：6934 个真实 smali / 32539 个方法，方法头解析 0 失败、范围 0 异常**。⚠️ **两条纪律**：① 改 smali 正则/解析**必须改这里**，不要在调用方再写一份（`.registers/.locals` 正则曾有 3 份、`.method` 头解析曾有 5 份且语义各不相同）；② **只放"文本结构"，不放"业务策略"** —— 「找 smali 文件」有 5 份，差异是必要策略（容错无分号 / 全树生成器 / …），刻意不统一，强行合并会让某模块失去它需要的容错 |
 | `scripts/lib/lib-loader.py` | **按文件路径导入模块的唯一实现**（2026-12-10）。本仓库脚本名带连字符（`inject-loadlib.py`），Python `import` 语法不认，只能按路径加载。三个 API：`import_by_path` / `import_by_relpath` / `repo_root_from`。**统一 fail-fast**：文件不存在一律 `FileNotFoundError`，绝不返回 `None`。 | 无独立测试（被 5 个调用方的测试间接覆盖：stringenc 冒烟、anti-diff 冒烟、inject-loadlib 73、inject-reflect-load 26、uncheck resolve 17）。⚠️ **两条纪律**：① 加载器无法自举，每个调用方必须写 3~6 行 bootstrap（见模块 docstring 文末，这是**唯一允许的重复**，不是技术债）；② **不要再写第 6 份 `_load_module`** —— 2026-12-10 之前有 5 份各写各的（路径算法 4 种、失败行为 3 种），"消失的依赖"这类 bug 只在装机器上暴露 |
@@ -193,7 +231,7 @@ bash scripts/tools/release-nox.sh ../nox vX.Y.Z-xxx-obf        [--auto]
   T22 二进制等价性(需调用方传 NC_BASELINE_SO；不固定 sig_hash.h 时
       随机 salt 会让 cmp 永远不一致,见 make-sig-hash.sh 的 os.urandom)
 
-### LSGS 密文机制约束(2026-10 新增,改 sig_check.c/env_check.c 前必读)
+### 1.3 LSGS 密文机制约束（改 sig_check.c/env_check.c 前必读）
 
 - 上述两个 C 文件里的**所有功能语义字符串**(中文文案/检测特征串/外围串)
   一律走 `/*LSG:NAME|...*/` 或 `/*LSGS:NAME|...*/` 标记 → 构建期
@@ -204,14 +242,14 @@ bash scripts/tools/release-nox.sh ../nox vX.Y.Z-xxx-obf        [--auto]
   报错速查已留档)。
 - `sig_log_data.h` 是构建中间产物,不进 git,不存在"改坏"一说。
 
-### 冻结资产的能力边界（审查时知悉，不算 bug）
+### 1.4 冻结资产的能力边界（审查时知悉，不算 bug）
 
 | 缺口 | 说明 |
 |---|---|
 | ~~`extract-cert-fp.py` 无独立测试~~ → **✅ 已有 23 断言** | `scripts/guard/tests/test-extract-cert-fp.py`（2026-11 补，2026-12-13 才发现文档没同步）。覆盖报错五十八回归：E5（cd_off==0）、E8（signer 长度虚报）等 14 个负向用例 |
 | `test-javacheck.sh` / `test-protect-packer-wiring.sh` / `test-sig-verify.sh` **只在本地跑** | 前两套需真实 `ndk-build` / `zipalign`，CI 未接；`test-sig-verify.sh` 需一份已签名的真实 APK 作夹具，接进 CI 只剩 `skip + exit 0` = 假绿。其余套件（含 so-lock、stringenc 五套）已于 2026-11-01 接入 CI |
 
-### 为什么"100% 正确"也必须冻结
+### 1.5 为什么"100% 正确"也必须冻结
 
 历史事故(详见 `docs/变更历史/` 与 `docs/报错速查.md`)中,正确模块被改坏的原因**从来不是
 逻辑错,而是 AI 在改别处时顺手重写了它们**:
@@ -225,7 +263,7 @@ bash scripts/tools/release-nox.sh ../nox vX.Y.Z-xxx-obf        [--auto]
 
 ## 2. 允许的改动方式
 
-### 🔴 0. 禁止手写 smali —— 一律由 Java 编译产出
+### 2.0 🔴 禁止手写 smali —— 一律由 Java 编译产出
 
 **这条是硬约束，不是建议。** 2026-11-22 真机实证过代价：
 
@@ -394,7 +432,7 @@ test-sig-guard2.sh 里手抄了派生公式，注释写"与 make-sig-hash.sh 完
 
 
 
-## 2.5 混淆 pass 选型：按「改哪一类信息」分类，不按数量堆
+## 2.4 混淆 pass 选型：按「改哪一类信息」分类，不按数量堆
 
 **别再"多开几个 pass 就更安全"** —— 2026-11-19 实测结论。
 
@@ -485,6 +523,11 @@ adb shell "cat /storage/emulated/0/Android/data/<包名>/files/ncguard_log.md"
 不必为看报告重出特定构建，而线上问题往往拿不到那个构建。
 
 判据与报告格式见 `docs/发布与验证流程.md` 的「怎么看自检报告」一节。
+
+> 📌 **编号说明**：`§2.5` / `§2.7` / `§2.8` **刻意空着** —— 这几节在历史上
+> 被合并 / 删掉（原 2.5 是混淆选型，现为 2.4），但 `§2.9` 这个**被 10 处
+> 引用**的编号必须保留（`§2.9` = 「公共模块的边界」）。**改编号会打断引用**
+> —— 见 §0 头部。填上空号比改引用安全。
 
 ---
 
@@ -721,7 +764,7 @@ git diff                          # 自查: 只含预期改动
 > 仅剩两套需真实 NDK 编译的 + 一套需真实 APK 的没接；**"CI 绿"仍不等于"全绿"**。
 > 全套清单见 `docs/流程文档.md` §6.0。
 
-## 3.9 protect.sh 的阶段函数（2026-12-13 起）
+## 3.1 protect.sh 的阶段函数（2026-12-13 起）
 
 `protect.sh` 有 4000+ 行，原有 51 个顶格 `if [[ $WANT_XXX ]]` 平铺。
 **这是刻意的线性设计**（「勾几个跑几个」，执行顺序就是文件顺序），不是技术债。
@@ -785,6 +828,37 @@ git diff                          # 自查: 只含预期改动
 `_partial_reuse_inplace` / `_size_report` 等是既有小函数；
 其余顶层块都**跨阶段传变量**（`SIG_DST` / `_cstub_*` / `D2C_SHELL_CPP_DIR` /
 `AMICE_*`），抽取需要先改数据流，风险等级完全不同 —— 不要为了"整齐"去动。
+
+## 3.3 日志有输出 ≠ 防护生效（被 11 处代码注释引用的那条铁律）
+
+> 这一节是**新建的**（2026-12-17）：`§3.3` 被 11 处注释引用（`protect.sh` 8 处、
+> `反Frida方案调研.md`、`流程文档.md`），但**文档里从来没有这一节** ——
+> 引用悬空。现在把被引用的那条铁律补进来。
+
+**判据：防护是否生效，要在【产物】上断言，不能看日志有没有打印。**
+
+本仓库付过三次学费：
+
+| 事故 | 日志说 | 实际 |
+|---|---|---|
+| `sig_raw_die` 不在加密段 | 注释写「已进密文段」 | `nm` 段索引 = `.text`，**明文**（三个月） |
+| `sig_raw_die` 不经 libc | 注释写「不走 PLT」 | 它调 `getpid()` → `getpid@plt` |
+| `g2_block_magic` 缓冲 16 字节 | 日志「route=open cert extract fail, skip」 | `lsg_decode` 恒失败 → 第二线**自部署起从未生效** |
+| `elide.load` 第②层 38/38 | 构建全绿、装机正常 | 24 个 so 的注入注出坏包，真机 SIGSEGV |
+
+**为什么会这样**：`"防护"的失败形态是「不执行」而不是「报错」**。
+`if` 条件没进、循环没跑、产物没进 so —— 这些都不会产生错误日志，
+**只有"主动去量产物"才能发现**。
+
+**验收判据（照做）**：
+- `nm libnc.so | grep <符号>` / `readelf -S` / `strings` —— 看**产物里有什么**
+- `python3 -c "d=open('x.so','rb').read(); print(d.count(bytes.fromhex('...')))"`
+  —— 编译期常量必须**在产物里搜得到**（宏不影响链接进来的 `.o`）
+- 反向验证：**故意改坏** → 断言必须红；还原 → 绿
+- 不能只看「日志里有 `✅`」或「构建退出码 0」
+
+**推论**：`skip` 的测试 = 没有这个测试（§3 有详述）；`success` 的 CI
+也可能是被 `if` 跳过的 step。**看 step 级结论，不看整体 conclusion**。
 
 ## 4. 模块化契约(新增模块时遵守)
 

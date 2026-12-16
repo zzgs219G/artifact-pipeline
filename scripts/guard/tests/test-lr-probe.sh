@@ -18,7 +18,7 @@
 #
 # ==== 抽取纪律（AGENTS.md §2.2 镜像）====
 # 从 env_probes.c 按【函数名锚点 + 大括号配平】原样抽出 lr_probe /
-# lr_phdr_cb / g_lr_bounds —— 是"取生产代码"不是"抄生产逻辑"，反向
+# lr_phdr_cb / lr_bounds_t —— 是"取生产代码"不是"抄生产逻辑"，反向
 # 验证（R1）证明抽取体跟生产侧联动：改生产判定式 → 本测试红。
 #
 # 依赖: cc/clang（宿主编译器，aarch64 Linux/Termux 均可；不需要 NDK）。
@@ -48,7 +48,7 @@ if ! "$CC_BIN" -o "$_T/h" "$_T/h.c" 2>/dev/null || ! "$_T/h" 2>/dev/null; then
     echo "⚠️ 跳过：宿主编译器 $CC_BIN 不可执行（可能是交叉编译器转发）"; exit 0
 fi
 
-echo "==> 从 env_probes.c 抽取 lr_probe / lr_phdr_cb / g_lr_bounds"
+echo "==> 从 env_probes.c 抽取 lr_probe / lr_phdr_cb / lr_bounds_t"
 python3 - "$SRC" "$_T/lr.c" <<'PY'
 import re, sys
 src_path, out = sys.argv[1], sys.argv[2]
@@ -59,6 +59,13 @@ def extract_block(name, kind='func'):
     if kind == 'var':
         # 声明行（可能带 /* 注释 */ 尾巴，故用整行而非 ";\n" 收尾）
         pat = re.compile(r'\nstatic [^\n]*\b' + name + r'\b[^\n]*\n')
+        m = pat.search(src)
+        return m.group(0) if m else None
+    if kind == 'typedef':
+        # typedef struct { ... } NAME;  —— 名字要精确匹配（前面还有个 trap_ctx_t 也
+        # 是这个形状 —— 2026-12-17 实测：只按「第一个 typedef struct」匹配会抽错）
+        pat = re.compile(r'\ntypedef\s+struct\s*\{(?:[^{}]|\{[^{}]*\})*\}\s*'
+                         + name + r'\s*;')
         m = pat.search(src)
         return m.group(0) if m else None
     # 函数定义：属性行（可无）+ 返回类型 + 名字 + 任意参数 + 函数体（大括号配平）。
@@ -82,8 +89,9 @@ def extract_block(name, kind='func'):
     return src[m.start():k+1]
 
 blocks = []
-# 顺序：g_lr_bounds 变量 → lr_phdr_cb（被 lr_probe 用）→ lr_probe
-for name, kind in (('g_lr_bounds', 'var'), ('lr_phdr_cb', 'func'), ('lr_probe', 'func')):
+# 顺序：lr_bounds_t（结构体，不是变量 —— 2026-12-17 起 g_lr_bounds 已挪到栈上）
+#       → lr_phdr_cb（被 lr_probe 用）→ lr_probe
+for name, kind in (('lr_bounds_t', 'typedef'), ('lr_phdr_cb', 'func'), ('lr_probe', 'func')):
     b = extract_block(name, kind)
     if not b:
         print(f"❌ 抽取失败: {name}（env_probes.c 的结构变了？测试要跟着改）")
@@ -127,7 +135,7 @@ cleaned = '\n'.join(
 )
 open(out, 'w', encoding='utf-8').write(header + '\n' + cleaned + '\n')
 print("抽取完成:",
-      " / ".join(n for n, _ in (('g_lr_bounds','var'),('lr_phdr_cb','func'),('lr_probe','func'))))
+      " / ".join(n for n, _ in (('lr_bounds_t','typedef'),('lr_phdr_cb','func'),('lr_probe','func'))))
 PY
 
 grep -q 'int lr_probe(void)' "$_T/lr.c" || { echo "❌ 抽体缺 lr_probe" >&2; exit 1; }

@@ -67,12 +67,25 @@ inline hook 把 `open(base.apk)` 重定向到诱饵包（内含官方证书）�
 不一致 → 走第二线自己的处置 `g2_fail()`。测试：`test-sig-guard2.sh`
 第 4 项（宿主多路不误伤 + 指纹与 extract-cert-fp.py 对拍）。
 
-⚠️ **与第一线的已知不对称**（2026-12-16 审查记）：第一线的 `sig_verify`
-已按失败原因映射 kill 变体（`-1`→variant 0 / `-2`→variant 2，2026-12-15 修），
-而第二线的 `g2_verify` 里 `-2` 分支与「基线不符」**都走同一个 `g2_fail()`**
-（`g2_fail` 只有一条立杀路径 + watchdog）。这是**残余的不对称**，
-不等于 bug（第二线本来就只有一条处置路径），但改第二线时要记得：
-不要以为它也有 `killvar` 的分级。
+✅ **与第一线的处置分级已对齐**（2026-12-17）：此前第二线的 `g2_verify`
+里 `-2`（多路指纹分裂）与「基线不符」都走同一个 `g2_fail()`（一条立杀
+路径），而第一线的 `sig_verify` 早就按失败原因分成三档。现在第二线也分了：
+
+| 类别 | 常量 | 处置 |
+|---|---|---|
+| 环境异常 | `G2_KILL_ENVINT` | `g2_kill_hard_0`（立即 SIGKILL） |
+| 畸形输入 | `G2_KILL_MALFORMED` | `g2_kill_hard_1`（立即 SIGKILL） |
+| 确认被重签 / 劫持 | `G2_KILL_TAMPER` | `g2_kill_hard_2`（立即 SIGKILL） |
+
+- 三个处置体**各自独立**（不共用函数；函数体有差异 —— 日志 id + volatile 变体字节，否则 `-Oz` 的 machine outliner 会把它们抽回一个共享块 = 换了个地方的单点）
+- **行为不变**：仍是**立即 SIGKILL**（原 `g2_kill_hard` 的语义）。**不加 nanosleep** —— 那会开一个 200ms 的可利用窗口（第一线有延迟是因为 `delayed_kill` 的本意就是随机延迟隐藏崩溃原因；第二线不是）
+- 缺省 = 最重（`g2_fail()` → `G2_KILL_TAMPER`），与第一线 `killvar` 缺省 2 同一条纪律
+- 第二线的处置仍是**独立实现**（不复用第一线的 `delayed_kill_N`/`sig_raw_die_N`
+  —— 零代码共享是硬约束）
+- 由 `test-die-layer3.sh` 的 **T3g** 钉住（含"三份文本互不相同"与"缺省最重"）
+
+⚠️ 仍要记得：`g2_fail_variant()` 是**第二线自己**的处置链，与第一线的
+`sig_kill_via()` 形态相似但互不调用。改一处不影响另一处 —— 这是设计意图。
 
 ### 日志（排障用）
 
