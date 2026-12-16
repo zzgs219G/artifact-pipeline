@@ -50,9 +50,12 @@ nox/
 ├── README.md
 ├── .github/workflows/release.yml  两关：verify（自测+例子）→ build（打包+校验+冒烟）
 │                                  + vmp-diag（诊断 job，手动触发）
-├── docs/                         ★ 上游自己的文档树（7 份，见下）
+├── docs/                         ★ 上游自己的文档树（8 份，见下）
 │   ├── so防护架构.md             ★★ 段架构的唯一真相源（§15 是"最终版"）
-│   ├── 交接文档.md / 流程文档.md / 踩坑记录.md / 版本记录.md / 变更历史.md
+│   ├── 交接文档.md / 流程文档.md / 踩坑记录.md
+│   ├── 版本记录.md               当前版本 + 各版本改了什么（2026-12-16 起含原 变更历史.md）
+│   ├── VMP覆盖清单.md            VMP 覆盖 + 附录 A（含原 VMP后续维护建议.md）
+│   ├── 诱饵机制.md / 锁箱rc对照.md
 │   ├── SOURCE.txt               独立化时的来源与 sha256
 │   └── archive/                 历史稿
 ├── scripts/
