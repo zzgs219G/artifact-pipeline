@@ -242,8 +242,9 @@ def main():
     jh = read(JNI_H)
     check("nc_link_jni.h 有 extern \"C\" 守卫（C++ 调用方必需）",
           'extern "C"' in jh and '__cplusplus' in jh)
+    _c_guard = jh.count('extern "C"')
     check("守卫成对（open/close 各一处）",
-          jh.count('extern "C"') >= 2, f"实得 {jh.count('extern \"C\"')} 处")
+          _c_guard >= 2, f"实得 {_c_guard} 处")
 
     # 默认开启 OWN_ONLOAD（没勾 dex2c 的常态组合要能自洽）
     check("默认识别 NC_LINK_JNI_NO_ONLOAD 并给出 OWN_ONLOAD",
