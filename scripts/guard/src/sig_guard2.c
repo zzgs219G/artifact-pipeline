@@ -732,20 +732,99 @@ fail:
 
 /* ═══════════════════════ 处置 ═══════════════════════ */
 
-/* 路径 A:SIGKILL 直投(SIGKILL 不可捕获、不可忽略) */
-static void g2_kill_hard(void) {
+/* ── 2026-12-17：按失败类别分级（与第一线 killvar 对齐）───────────────
+ *
+ * 此前：g2_fail() 只有一条路径 —— 两个失败类别（-2 = 多路指纹分裂 /
+ *       疑似劫持，基线不符 = 确认重签）共用它。
+ * 第一线 sig_verify 早就分了三档（2026-12-15 修）：
+ *     killvar 0  环境异常类（定位失败 / open 失败）       → delayed_kill_0
+ *     killvar 1  畸形输入类（无 v2/v3 签名块）           → delayed_kill_1
+ *     killvar 2  真正的重签攻击 / 确认被劫持             → delayed_kill_2
+ * 第二线只剩一档 → 两线处置不等价：同一个"确认被重签"的事件，第一线
+ * 走最重的 variant 2，第二线走最轻的通用路径。更实际的问题：
+ * 没有分级 = 第二线的"环境异常"与"确认被重签"在处置上不可区分，
+ * 以后想按类别做不同事情（比如环境异常不杀）时，无从下手。
+ *
+ * 修法（与第一线同构）：
+ *   - 定义 G2_KILL_ENVINT / G2_KILL_MALFORMED / G2_KILL_TAMPER 三个类别
+ *   - g2_fail(variant) 接受类别 → 选对应的处置变体
+ *   - 三个变体各自独立函数体（与第一线 delayed_kill_0/1/2 同一条理由：
+ *     参数化只改变量不改控制流，共用函数 = 一处 patch 全废）
+ *   - 缺省 = 最重（G2_KILL_TAMPER），与第一线 killvar 缺省 2 同一条纪律
+ *
+ * ⚠️ 与第一线【零代码共享】（AGENTS §1.0 硬约束）：本段全部函数
+ *    在本文件内独立实现，不复用 sig_check.c 的 delayed_kill_N /
+ *    sig_raw_die_N。处置路径相同 = 一个 patch 断两条=双线形同虚设
+ *    （test-dual-line.py D4 钉住）。
+ * ⚠️ 三个变体的函数体【必须有差异】（日志 id / 时长）：
+ *    完全相同会被 -Oz 的 machine outliner 抽成 OUTLINED_FUNCTION_N
+ *    → 换了个地方的单点（第一线 2026-12-15 实测踩过，见 sig_check.c
+ *    sig_raw_die_0 上方长注）。
+ * ⚠️ 三个变体都进 .ncx 段（G2_SEC_MARKED）—— 未解锁时是密文。
+ *    g2_fail / g2_watchdog 是调用方（unlock 使用者），【绝不能标段】。 */
+
+#define G2_KILL_ENVINT     0   /* 环境异常类（定位失败 / 开放失败） */
+#define G2_KILL_MALFORMED  1   /* 畸形输入类（没有可解析的 v2/v3 块） */
+#define G2_KILL_TAMPER     2   /* 确认被重签 / 多路指纹分裂（劫持） */
+
+/* 路径 A 的三个变体:SIGKILL 直投(SIGKILL 不可捕获、不可忽略)。
+ *
+ * ⚠️ 变体差异 = 载荷,不是修辞(见上方长注):
+ *    - 日志 id 不同(LSGS 密文表各一条)
+ *    - 一个 volatile 变体字节不同(0x51 / 0xA3 / 0x7C)
+ *    删掉差异 → 被 outliner 抽回单点。
+ * ⚠️ 为什么不是「nanosleep 时长不同」（第一线的做法）:
+ *    这条线原实现是【立即 SIGKILL】—— 加 sleep 会开一个 200ms 的
+ *    可利用窗口。差异的载体要「进产物但不改语义」→ 用 volatile 字节
+ *    (实测 -O2 下 `movb $0x51,0xf(%rsp)` 真的在产物里,不是死的)。
+ * ⚠️ 行为与旧版一致:立即 SIGKILL / 兜底 raise(SIGKILL) + _exit(127)。 */
+
+G2_SEC_MARKED
+__attribute__((noreturn, noinline))
+static void g2_kill_hard_0(void) {
+    /*LSGS:G2_KILL_V0|【防线2·sig_guard2】处置第3层(v0 环境异常): SIGKILL 直投*/
+    volatile unsigned char pad = 0x51;
+    (void)pad;
+    G2LOGS(ANDROID_LOG_INFO, LSGS_G2_KILL_V0);
 #ifdef __NR_tgkill
     syscall(__NR_tgkill, (long)getpid(), (long)syscall(__NR_gettid), SIGKILL);
 #endif
-    /* 兜底:raise(SIGKILL) 与 _exit */
     raise(SIGKILL);
     _exit(127);
 }
 
-/* 路径 B:反制"杀路径被 patch"
+G2_SEC_MARKED
+__attribute__((noreturn, noinline))
+static void g2_kill_hard_1(void) {
+    /*LSGS:G2_KILL_V1|【防线2·sig_guard2】处置第3层(v1 畸形输入): SIGKILL 直投*/
+    volatile unsigned char pad = 0xA3;
+    (void)pad;
+    G2LOGS(ANDROID_LOG_INFO, LSGS_G2_KILL_V1);
+#ifdef __NR_tgkill
+    syscall(__NR_tgkill, (long)getpid(), (long)syscall(__NR_gettid), SIGKILL);
+#endif
+    raise(SIGKILL);
+    _exit(127);
+}
+
+G2_SEC_MARKED
+__attribute__((noreturn, noinline))
+static void g2_kill_hard_2(void) {
+    /*LSGS:G2_KILL_V2|【防线2·sig_guard2】处置第3层(v2 重签/劫持): SIGKILL 直投*/
+    volatile unsigned char pad = 0x7C;
+    (void)pad;
+    G2LOGS(ANDROID_LOG_INFO, LSGS_G2_KILL_V2);
+#ifdef __NR_tgkill
+    syscall(__NR_tgkill, (long)getpid(), (long)syscall(__NR_gettid), SIGKILL);
+#endif
+    raise(SIGKILL);
+    _exit(127);
+}
+
+/* 路径 B：反制"杀路径被 patch"
  * 校验失败 → 记录时间戳 → 起 watchdog
- * watchdog 每 3 秒检查:若"应该已死"却还活着 → 换另一条路径(exit_group)
- * 意义:攻击者 patch 掉 g2_kill_hard 后,进程仍会死于此路径。 */
+ * watchdog 每 3 秒检查：若"应该已死"却还活着 → 换另一条路径(exit_group)
+ * 意义：攻击者 patch 掉 g2_kill_hard_N 后，进程仍会死于此路径。 */
 static volatile long g2_fail_ts = 0;
 
 static void *g2_watchdog(void *arg) {
@@ -763,24 +842,37 @@ static void *g2_watchdog(void *arg) {
     return NULL;
 }
 
-static void g2_fail(void) {
+/* 起线程失败也得死 —— 按变体走各自的 terminating body（不共用一个
+ * 函数，理由同第一线 sig_kill_via：共用 = 一处 patch 三变体全废）。 */
+static void g2_fail_via(int variant) {
     pthread_t t;
     pthread_attr_t attr;
-    /* 先记录失败时刻,watchdog 据此判定"本该已死" */
-    g2_fail_ts = (long)time(NULL);
-
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     if (pthread_create(&t, &attr, g2_watchdog, NULL) != 0) {
         pthread_attr_destroy(&attr);
-        g2_kill_hard();
+        if (variant == 0) g2_kill_hard_0();
+        else if (variant == 1) g2_kill_hard_1();
+        else g2_kill_hard_2();
         return;
     }
     pthread_attr_destroy(&attr);
-
-    /* 路径 A 立即执行 */
-    g2_kill_hard();
+    if (variant == 0) g2_kill_hard_0();
+    else if (variant == 1) g2_kill_hard_1();
+    else g2_kill_hard_2();
 }
+
+/* 统一入口：缺省 = 最重（与第一线 killvar 缺省 2 同一条纪律）。
+ * ⚠️ 不得把三个变体合并成"参数化的一个函数" —— 那会把分级退化成单点。 */
+static void g2_fail_variant(int variant) {
+    /* 先记录失败时刻,watchdog 据此判定"本该已死" */
+    g2_fail_ts = (long)time(NULL);
+    g2_fail_via(variant);
+    /* 不可达（g2_kill_hard_N 是 noreturn） */
+}
+
+/* 兼容旧调用点：默认按最重类别处置。 */
+static void g2_fail(void) { g2_fail_variant(G2_KILL_TAMPER); }
 
 /* ═══════════════════════ 校验主逻辑 ═══════════════════════ */
 
@@ -1288,7 +1380,7 @@ static void g2_verify(void) {
          * ⚠️ 2026-12-03：日志本身挪进 noinline 辅助函数，
          *    否则 __android_log_print 的 intrinsic 会让本函数被 VMP 跳过。 */
         g2_log_died_mismatch();
-        g2_fail();
+        g2_fail_variant(G2_KILL_TAMPER);   /* 多路指纹分裂 = 确认劫持（最重） */
         return;
     }
     if (rc != 0) return;   /* 环境异常 → 未检出，绝不误伤 */
@@ -1298,7 +1390,7 @@ static void g2_verify(void) {
 
     if (mismatch != 0) {
         g2_log_died_baseline();
-        g2_fail();
+        g2_fail_variant(G2_KILL_TAMPER);   /* 基线不符 = 确认重签（最重） */
     }
 }
 

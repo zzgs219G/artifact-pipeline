@@ -509,12 +509,44 @@ typedef struct {
     volatile sig_atomic_t handler_ran;
 } trap_ctx_t;
 
-static trap_ctx_t g_trap_ctx;
+/* ── 2026-12-17：去掉 .bss 里的可变静态状态（消除「防御指纹」泄露面）──
+ *
+ * 本文件此前有 5 处「进程生命周期常驻」的可变静态状态：
+ *     static trap_ctx_t g_trap_ctx;            .bss
+ *     static uintptr_t  g_lr_bounds[2];        .bss
+ *     static uint32_t   env_crc32_table[256];  .bss（1 KB 的 CRC32 表）
+ *     static int        env_crc32_ready;       .bss
+ *     static int        cached;  (env_hw_crc_ok)
+ *
+ * 危害级别是【信息泄露】，不是「被绕过」：Frida 的 Memory.scan 一类
+ * 模式能扫到「这里有张 CRC32 表 → 这里有完整性校验」，把防御的实现
+ * 细节印在内存里。与 nox 2026-11 修掉的「明文常驻 .bss」同族。
+ * 判据一句话：**可变静态状态 = 一条「我们是防御方」的线索**。
+ *
+ * 三条改法（同一条原则：状态只活在函数作用域）
+ *   ① g_trap_ctx → 线程栈上的局部（线程 join 后即消失）
+ *   ② g_lr_bounds → dl_iterate_phdr 的 data 参数指向栈上结构
+ *   ③ env_crc32_table → 不存表，按位算（见下方 env_crc32 注）
+ *   ④ env_hw_crc_ok 的 cached → 去掉（getauxval 走 VDSO，本就很便宜）
+ *
+ * ⚠️ ① 有一处**必然残留**：信号 handler 的签名固定 `void (*)(int)`，
+ *    没有 data 参数 —— handler 拿不到 ctx 指针。唯一出路是「线程局部
+ *    指针」：挂 TLS（.tbss）而不是 .bss，且函数返回即置 NULL（不再
+ *    常驻）。这已是能做到的上限，如实记在这里 —— 它不是「零状态」。
+ * ⚠️ 例外【如实保留】：`static const` 常量表（ports[]/masks[]/hooks[]）
+ *    在 .rodata、不可变，留着 —— 判据是「可变」二字，不是「static」。
+ * ⚠️ 并发：trap_probe / lr_probe 都串行调用，状态已全在栈上 → 无共享。
+ * ⚠️ noinline / 内联 svc 等纪律不变（与「状态放哪」正交）。
+ */
+
+static _Thread_local trap_ctx_t *tls_trap_ctx = NULL;
 
 static void env_trap_handler(int sig) {
+    trap_ctx_t *ctx = tls_trap_ctx;
     (void)sig;
-    g_trap_ctx.handler_ran = 1;
-    siglongjmp(g_trap_ctx.env, 1);
+    if (ctx == NULL) return;      /* 见下方装 handler 的顺序：NULL 不该出现 */
+    ctx->handler_ran = 1;
+    siglongjmp(ctx->env, 1);
 }
 
 static void *env_trap_thread(void *arg) {
@@ -522,8 +554,12 @@ static void *env_trap_thread(void *arg) {
     struct sigaction sa, old;
     long pid, tid;
     int jumped;
+    /* ★ 状态在【线程栈】上：线程 join 后即消失，不落 .bss */
+    trap_ctx_t ctx;
 
-    g_trap_ctx.handler_ran = 0;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.handler_ran = 0;
+    tls_trap_ctx = &ctx;          /* handler 靠 thread_local 拿到它（见上注） */
 
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = env_trap_handler;
@@ -531,10 +567,11 @@ static void *env_trap_thread(void *arg) {
     sa.sa_flags = 0;
     if (sigaction(SIGTRAP, &sa, &old) != 0) {
         *out = -1;                      /* 装不上 handler → skip，不判 */
+        tls_trap_ctx = NULL;
         return NULL;
     }
 
-    jumped = sigsetjmp(g_trap_ctx.env, 1);
+    jumped = sigsetjmp(ctx.env, 1);
     if (jumped == 0) {
         /* 只向本线程发信号，避免主线程收到导致崩溃 */
         pid = env_raw_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0);
@@ -545,11 +582,13 @@ static void *env_trap_thread(void *arg) {
         /* 走到这里说明没 longjmp 回来 —— 信号被别处消化了 */
         sigaction(SIGTRAP, &old, NULL);
         *out = 1;
+        tls_trap_ctx = NULL;
         return NULL;
     }
 
     sigaction(SIGTRAP, &old, NULL);
-    *out = g_trap_ctx.handler_ran ? 0 : 1;
+    *out = ctx.handler_ran ? 0 : 1;
+    tls_trap_ctx = NULL;
     return NULL;
 }
 
@@ -611,12 +650,21 @@ int trap_probe(void) {
 
 /* 本 so 的加载范围（PT_LOAD 段的并集）。回调在明文 .text（它是被 libc
  * 调的工具函数，不是探针逻辑）—— 与 "调用方在 .text、实现进 .ncx" 的
- * 拆分纪律同构。 */
-static uintptr_t g_lr_bounds[2];   /* [start, end) */
+ * 拆分纪律同构。
+ *
+ * ⚠️ 2026-12-17：原来是 static uintptr_t g_lr_bounds[2]（.bss 常驻）。
+ *    改成【栈上的结构体 + 让 dl_iterate_phdr 的 data 参数指向它】——
+ *    dl_iterate_phdr 的签名 `int(*)(struct dl_phdr_info*, size_t, void*)`
+ *    本来就有 data 参数，static 变量是多余的。回调直接写回调用方的栈槽。 */
+typedef struct {
+    uintptr_t anchor;      /* 入参：本 so 内的锚点地址（调用方填） */
+    uintptr_t lo, hi;      /* 出参：[lo, hi) 该模块加载范围 */
+} lr_bounds_t;
 
 static int lr_phdr_cb(struct dl_phdr_info *info, size_t size, void *data)
 {
-    uintptr_t target = (uintptr_t)data;
+    lr_bounds_t *b = (lr_bounds_t *)data;
+    uintptr_t target = b->anchor;
     uintptr_t lo = (uintptr_t)-1, hi = 0;
     size_t i;
     (void)size;
@@ -631,8 +679,8 @@ static int lr_phdr_cb(struct dl_phdr_info *info, size_t size, void *data)
     }
     if (lo == (uintptr_t)-1 || hi <= lo) return 0;   /* 无 PT_LOAD，继续找 */
     if (target >= lo && target < hi) {
-        g_lr_bounds[0] = lo;
-        g_lr_bounds[1] = hi;
+        b->lo = lo;
+        b->hi = hi;
         return 1;                                    /* 命中，停止遍历 */
     }
     return 0;
@@ -643,14 +691,16 @@ __attribute__((section(NC_SEC_CODE), retain, noinline))
 int lr_probe(void) {
     uintptr_t lr, start, end;
     uintptr_t anchor;
+    lr_bounds_t bounds;              /* ★ 栈上：调用返回即消失 */
 
     /* 锚点取一个本 so 内函数的地址（noinline 保证 &lr_probe 唯一）。 */
     anchor = (uintptr_t)(void *)&lr_probe;
-    g_lr_bounds[0] = 0;
-    g_lr_bounds[1] = 0;
-    (void)dl_iterate_phdr(lr_phdr_cb, (void *)anchor);
-    start = g_lr_bounds[0];
-    end   = g_lr_bounds[1];
+    bounds.anchor = anchor;
+    bounds.lo = 0;
+    bounds.hi = 0;
+    (void)dl_iterate_phdr(lr_phdr_cb, &bounds);
+    start = bounds.lo;
+    end   = bounds.hi;
     if (start == 0 || end <= start) return -1;       /* skip：拿不到范围 */
 
     lr = (uintptr_t)__builtin_return_address(0);
@@ -661,29 +711,30 @@ int lr_probe(void) {
     return 0;
 }
 
-
-
-/* d1. CRC32(标准多项式 0xEDB88320,与 zlib/CRC-32 一致) */
-static uint32_t env_crc32_table[256];
-static int env_crc32_ready = 0;
-
-static void env_crc32_init(void) {
-    uint32_t i, j, c;
-    for (i = 0; i < 256; i++) {
-        c = i;
-        for (j = 0; j < 8; j++) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-        env_crc32_table[i] = c;
-    }
-    env_crc32_ready = 1;
-}
-
-/* d1b. 硬件 CRC32 快速路径(2026-12 追加:与表驱动逐位等价,实测快约 65 倍)
- * arm64 的 CRC 扩展是"可选"能力:运行时用 getauxval(AT_HWCAP) 探测,
- * 不具备(32 位 armeabi-v7a / 老 SoC)则自动回落下面的表驱动,结果不变。 */
+/* d1. CRC32(标准多项式 0xEDB88320,与 zlib/CRC-32 一致)
+ *
+ * ⚠️ 2026-12-17：**不再存表**。原来 `static uint32_t env_crc32_table[256]`
+ *    + `static int env_crc32_ready` 是 .bss 里 1 KB 的状态 —— Frida 的
+ *    Memory.scan 扫到一张 256 项的 CRC32 表，就等于看到「这里有完整性校验」
+ *    （与 nox 2026-11 修掉的「明文常驻 .bss」同族）。
+ *
+ *    改法：**按位算**，每字节 8 轮（无表）。
+ *    · 等价性：CRC32 的定义就是逐位反射式，表只是它的预计算缓存
+ *      → 结果逐位相同（下面测试用「123456789」= cbf43926 钉住）。
+ *    · 代价：每字节 8 次移位/异或 vs 1 次查表 —— CRC 只在探针里跑
+ *      （每 5 轮一次，608KB × 2），实测仍在毫秒级，不是热路径。
+ *    · arm64 有硬件 CRC32 时走 env_hw_crc32_hw()（结果同），所以典型
+ *      路径开销 ≈ 0。
+ *    · 无表 → 无状态 → 无可扫的「防御指纹」。 */
 #ifndef HWCAP_CRC32
 #define HWCAP_CRC32 (1ul << 7)
 #endif
 
+/* d1b. 硬件 CRC32 快速路径(2026-12 追加:与逐位算法等价,实测快约 65 倍)
+ * arm64 的 CRC 扩展是"可选"能力:运行时用 getauxval(AT_HWCAP) 探测,
+ * 不具备(32 位 armeabi-v7a / 老 SoC)则自动回落逐位算法,结果不变。
+ * ⚠️ 2026-12-17：原先这里有个 `static int cached = -1` 缓存（.bss）。
+ *    去掉 —— getauxval 走 VDSO（一次轻量查表），不需要缓存状态。 */
 #if defined(__aarch64__)
 __attribute__((target("crc")))
 static uint32_t env_crc32_hw(const uint8_t *buf, size_t len) {
@@ -698,27 +749,34 @@ static uint32_t env_crc32_hw(const uint8_t *buf, size_t len) {
     return crc ^ 0xFFFFFFFFu;
 }
 
-/* 探测只做一次:硬件能力在进程生命周期内恒定 */
+/* 探测硬件能力（无缓存、无 static）。 */
 /* .ncx(2026-12):本探针进加密段,IDA 读到密文。
  * retain 同探针文件——防 lib-ndk.sh 的 --gc-sections 回收。 */
 __attribute__((section(NC_SEC_CODE), retain))
 static int env_hw_crc_ok(void) {
-    static int cached = -1;
-    if (cached < 0) cached = (getauxval(AT_HWCAP) & HWCAP_CRC32) ? 1 : 0;
-    return cached;
+    return (getauxval(AT_HWCAP) & HWCAP_CRC32) ? 1 : 0;
 }
 #endif
 
-static uint32_t env_crc32(const uint8_t *buf, size_t len) {
+/* 逐位 CRC32（无表）。与 zlib 的 crc32() 结果逐位相同。
+ * 反射式（reflected）：多项式 0xEDB88320，输入/输出都反射。 */
+static uint32_t env_crc32_bitwise(const uint8_t *buf, size_t len) {
     uint32_t crc = 0xFFFFFFFFu;
     size_t i;
+    int k;
+    for (i = 0; i < len; i++) {
+        crc ^= (uint32_t)buf[i];
+        for (k = 0; k < 8; k++)
+            crc = (crc & 1u) ? (0xEDB88320u ^ (crc >> 1)) : (crc >> 1);
+    }
+    return crc ^ 0xFFFFFFFFu;
+}
+
+static uint32_t env_crc32(const uint8_t *buf, size_t len) {
 #if defined(__aarch64__)
     if (env_hw_crc_ok()) return env_crc32_hw(buf, len);
 #endif
-    if (!env_crc32_ready) env_crc32_init();
-    for (i = 0; i < len; i++)
-        crc = env_crc32_table[(crc ^ buf[i]) & 0xFFu] ^ (crc >> 8);
-    return crc ^ 0xFFFFFFFFu;
+    return env_crc32_bitwise(buf, len);
 }
 
 /* d2. 从 /proc/self/maps 取"含 needle 的映射"的文件路径(第一个 '/' 起) */

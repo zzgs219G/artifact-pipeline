@@ -203,6 +203,95 @@ else
 fi
 
 echo
+echo "═══ T3g：★ 第二线 sig_guard2 的失败分级（与第一线 killvar 对齐，2026-12-17）═══"
+# 背景：第一线 2026-12-15 就把 killvar 做成三档（环境异常 0 / 畸形输入 1 /
+# 确认被重签 2），而第二线的 g2_fail() 只有【一条路径】—— 两个失败类别
+# （-2 多路指纹分裂 / 基线不符）共用它。本轮补成三档，与第一线等价。
+# 钉四件事：
+#   T3g-1 三个类别常量定义 + 三个【独立函数体】g2_kill_hard_0/1/2
+#   T3g-2 三个函数体文本互不相同（同第一线 T3b：否则 -Oz outline 回单点）
+#   T3g-3 g2_verify 的两个失败点都走 g2_fail_variant(G2_KILL_TAMPER)（最重）
+#   T3g-4 缺省（g2_fail）走最重（与第一线 killvar 缺省 2 同一条纪律）
+G2SRC="$ROOT/scripts/guard/src/sig_guard2.c"
+
+if [[ -f "$G2SRC" ]]; then
+    for _k in G2_KILL_ENVINT G2_KILL_MALFORMED G2_KILL_TAMPER; do
+        if grep -qE "^#define $_k" "$G2SRC"; then
+            ok "T3g-1a 第二线有失败类别常量 $_k"
+        else
+            bad "T3g-1a 第二线缺 $_k"
+        fi
+    done
+    for _i in 0 1 2; do
+        if grep -qE "^static void g2_kill_hard_$_i\(void\)" "$G2SRC"; then
+            ok "T3g-1b 第二线有独立处置函数 g2_kill_hard_$_i"
+        else
+            bad "T3g-1b 第二线缺 g2_kill_hard_$_i（三个变体必须各自独立）"
+        fi
+    done
+
+    # 三个函数体文本互不相同（否则 outliner 会抽回一个共享块 = 单点）
+    _gb() {
+        awk -v fn="$1" '
+            index($0, "static void " fn "(void)") { on = 1 }
+            on { print; depth += gsub(/\{/, "{") - gsub(/\}/, "}") }
+            on && depth == 0 && /\}/ { exit }
+        ' "$G2SRC"
+    }
+    _g0="$(_gb g2_kill_hard_0)"; _g1="$(_gb g2_kill_hard_1)"; _g2="$(_gb g2_kill_hard_2)"
+    if [[ -n "$_g0" && -n "$_g1" && -n "$_g2" ]]; then
+        if [[ "$_g0" != "$_g1" && "$_g1" != "$_g2" && "$_g0" != "$_g2" ]]; then
+            ok "T3g-2 第二线三份处置体文本互不相同（不会被 -Oz outline 回单点）"
+        else
+            bad "T3g-2 第二线有两份处置体文本相同 —— outliner 会把它们合并回单点"
+        fi
+        # 差异的实体来源：volatile 变体字节必须互不相同（第一线用 nanosleep
+        # 时长，第二线不能加 sleep（立即 SIGKILL 是原语义，sleep 会开窗口）→
+        # 用 volatile 字节 —— 实测 -O2 下 `movb $0x51,0xf(%rsp)` 在产物里）。
+        _gd0=$(grep -oE 'volatile unsigned char pad = 0x[0-9A-Fa-f]+' <<<"$_g0" | head -1)
+        _gd1=$(grep -oE 'volatile unsigned char pad = 0x[0-9A-Fa-f]+' <<<"$_g1" | head -1)
+        _gd2=$(grep -oE 'volatile unsigned char pad = 0x[0-9A-Fa-f]+' <<<"$_g2" | head -1)
+        if [[ -n "$_gd0" && "$_gd0" != "$_gd1" && "$_gd1" != "$_gd2" && "$_gd0" != "$_gd2" ]]; then
+            ok "T3g-2b 第二线三份 volatile 变体字节互不相同"
+        else
+            bad "T3g-2b 第二线变体字节有重复或缺失（$_gd0 / $_gd1 / $_gd2）"
+        fi
+    else
+        bad "T3g-2 抽不到第二线的 g2_kill_hard_N 函数体" ""
+    fi
+
+    # 两个失败调用点都必须走最重的 G2_KILL_TAMPER，不能退回通用 g2_fail()
+    _nv=$(grep -c 'g2_fail_variant(G2_KILL_TAMPER)' "$G2SRC")
+    if [[ "$_nv" -ge 2 ]]; then
+        ok "T3g-3 第二线两个失败点都走 G2_KILL_TAMPER（$_nv 处）"
+    else
+        bad "T3g-3 第二线失败点仍走未分级的 g2_fail()（只 $_nv 处显式分级）"
+    fi
+    if grep -qE 'g2_fail\(\);' "$G2SRC"; then
+        bad "T3g-3b sig_guard2.c 里仍有 g2_fail() 调用 —— 分级没接到调用点"
+    else
+        ok "T3g-3b 第二线的失败调用点都已改用 g2_fail_variant"
+    fi
+    # 缺省 = 最重（第一线 killvar 缺省 2 同一条纪律）
+    if grep -qE 'static void g2_fail\(void\) \{ g2_fail_variant\(G2_KILL_TAMPER\)' "$G2SRC"; then
+        ok "T3g-4 g2_fail 缺省走最重（G2_KILL_TAMPER）"
+    else
+        bad "T3g-4 g2_fail 缺省不是最重类别"
+    fi
+    # 第二线不得复用第一线的处置函数（零代码共享）。
+    # ⚠️ 只看【代码行】：注释里写"不复用 delayed_kill_N"不算违规
+    #    （本仓库的注释大量引用第一线的名字做对照 —— 直接 grep 必假红）。
+    _g2code=$(grep -vE '^\s*(\*|/\*|//)' "$G2SRC")
+    if grep -qE '\b(delayed_kill|sig_raw_die)[_a-z0-9]*\(' <<<"$_g2code"; then
+        bad "T3g-5 第二线复用了第一线的处置函数 —— 违反零代码共享"
+    else
+        ok "T3g-5 第二线处置独立实现（未复用 delayed_kill / sig_raw_die）"
+    fi
+else
+    bad "T3g 找不到 sig_guard2.c" "$G2SRC"
+fi
+
+echo
 echo "═══ T4：行为验证 —— SIG_IGN ×3 之后，exit_group 仍必须杀死进程 ═══"
 # ⚠️ 这是本测试的核心。T1-T3 都是「源码里写着」，T4 才证明「真的有效」。
 HOST_CC="${HOST_CC:-clang}"

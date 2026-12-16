@@ -242,8 +242,9 @@ def main():
     jh = read(JNI_H)
     check("nc_link_jni.h 有 extern \"C\" 守卫（C++ 调用方必需）",
           'extern "C"' in jh and '__cplusplus' in jh)
+    _c_guard = jh.count('extern "C"')
     check("守卫成对（open/close 各一处）",
-          jh.count('extern "C"') >= 2, f"实得 {jh.count('extern \"C\"')} 处")
+          _c_guard >= 2, f"实得 {_c_guard} 处")
 
     # 默认开启 OWN_ONLOAD（没勾 dex2c 的常态组合要能自洽）
     check("默认识别 NC_LINK_JNI_NO_ONLOAD 并给出 OWN_ONLOAD",
@@ -333,8 +334,21 @@ def main():
     # 唯一有效的修法是在定义侧加 used+retain（属性对 extern 声明无效）。
     nox_jni = os.path.join(os.path.dirname(ROOT), 'nox', 'scripts', 'so-guard',
                            'nc_guard_jni.c')
+    # ⚠️ 2026-12-16：这一段以前「找不到就静默 print + 照样 exit 0」——
+    #    结果在 CI 上**也是绿的**（CI 的 test job 早就 nox-source: 'true'，
+    #    ../nox 是在的）。所以"跳过"与"通过"在 exit code 上毫无区别，
+    #    而 AGENTS §3 自己写着「skip 的测试 = 没有这个测试」。
+    #
+    #    现在改成：**只有本机没有 ../nox 时才跳过，且用 env 显式放行**；
+    #    CI 设 NC_REQUIRE_NOX=1（见 workflow），此时没有 ../nox → 直接判红。
+    #    这样「CI 上真的跑过」变成可验证的事实，而不是靠人去看日志。
     if not os.path.isfile(nox_jni):
-        print(f"  ⚠️ 跳过：找不到上游 {nox_jni}（CI 未 clone ../nox 时正常）")
+        if os.environ.get('NC_REQUIRE_NOX') == '1':
+            bad(f"[6/6] 要求跑 nox 侧的断言，但找不到 {nox_jni}"
+                f" —— CI 的 nox-source 没就位？")
+        else:
+            print(f"  ⚠️ 跳过 [6/6]：找不到上游 {nox_jni}"
+                  f"（本机没有 ../nox；设 NC_REQUIRE_NOX=1 可要求必须跑）")
     else:
         ns = read(nox_jni)
         m = re.search(r'(__attribute__\(\([^)]*\)\)\s*)?\n?jint\s+nc_link_jni_selftest',

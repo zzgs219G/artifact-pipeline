@@ -192,7 +192,12 @@ jobs:
       # 且**漂过 5 次**（inject_needed 26→64 / inject_loadlib 73→74 /
       # zip_format 34→48 / lib_smali 32→33 / manifest 30→26）。
       # 与其删掉那 10 个数字，不如让「漂移」自己变红。
-      - name: 文档里的断言数 vs 实测
+      #
+      # 2026-12-16 扩：也扫 docs/流程文档.md 的套件表（`| <path> | **N 项** |`）
+      # —— 2026-12-16 审查抓到 4 处漂移（dynreg 42→40 / dex_capacity 33→37
+      # / apk-locate-split 36→56 / inject_loadlib 73→74），第 6 次了。
+      # 该文件缺 `../nox` 或缺 shell 依赖时会「⏭ 跳过」并明说（不静默）。
+      - name: 文档里的断言数 vs 实测（AGENTS.md + 流程文档套件表）
         if: steps.scope.outputs.docs == 'true' || steps.scope.outputs.code == 'true'
         run: python3 scripts/actions/tests/test-doc-assert-counts.py
 
@@ -444,7 +449,7 @@ jobs:
 
       # 签名块保留（2026-11-25）：加固产物曾「未签名」→ 去校验提不到证书。
       # 本项含与 uncheck 实现的逐字节对拍 + zipalign 丢块行为钉住。
-      - name: 多路取证书判据（可信路线优先，6 断言 + 反向验证回归）
+      - name: 多路取证书判据（可信路线优先 + README 口径同步）
         if: steps.scope.outputs.code == 'true'
         run: python3 scripts/guard/tests/test-trusted-route.py
 
@@ -543,8 +548,15 @@ jobs:
       # ⚠️ step 名称不写断言数：这个数字历史上写过 20 → 23，实际已是 42。
       #    凡"断言数/行数/套数"这类可枚举事实抄进名字，就必然随时间失真
       #    （AGENTS.md §3 同类教训）。看实际断言数以测试输出为准。
+      # ⚠️ NC_REQUIRE_NOX=1（2026-12-16）：该测试的 [6/6] 段落要读
+      #    `../nox` 上游源码。此前缺它时是「print 跳过 + exit 0」——
+      #    CI 上虽然已经 nox-source: 'true'（../nox 在的），但那个
+      #    "跳过"与"通过"在 exit code 上没区别，看不出到底跑没跑。
+      #    现在设了它：找不到 ../nox 直接判红（宁可红，不要假绿）。
       - name: NcLink 动态注册（XOR 表一致性 + 槽位派生 + 注册前自检）
         if: steps.scope.outputs.code == 'true'
+        env:
+          NC_REQUIRE_NOX: '1'
         run: python3 scripts/guard/javalink/tests/test_nclink_dynreg.py
 
       - name: protect.sh 变量定义/使用顺序（set -u 防崩，bash -n 查不出）
@@ -692,9 +704,25 @@ jobs:
       # 处置链第三层（2026-12-15 加）：sig_raw_die 的 exit_group。
       # 防的是「signal(SIGABRT, SIG_IGN) + signal(SIGTRAP, SIG_IGN)」两行绕过。
       # T4 是真跑一遍（本机 aarch64 才跑；非该架构自动跳过）。
+      # 2026-12-17 加 T3g：第二线 sig_guard2 的失败分级（与第一线 killvar 对齐）。
       - name: 处置链第三层（exit_group，SIG_IGN 拦不住）
         if: steps.scope.outputs.code == 'true'
         run: bash scripts/guard/tests/test-die-layer3.sh
+
+      # 2026-12-17 加：env_probes.c 不得留「可变 static 状态」（.bss 泄露面）。
+      # 此前有 5 处（CRC32 表 1KB / lr 范围 / trap 上下文 / 两个 ready 标志）——
+      # Frida 的 Memory.scan 扫到 CRC32 表 = 看到「这里有完整性校验」。
+      # 已全部改到函数作用域（栈上/现场算）；本断言钉住「别改回去」。
+      - name: 探针不得留可变 static 状态（.bss 信息泄露面）
+        if: steps.scope.outputs.code == 'true'
+        run: python3 scripts/guard/tests/test-no-static-buffers.py
+
+      # 2026-12-17 加：被引用的 `AGENTS.md §N` 必须真的存在。
+      # 起因：§3.3 被 11 处注释引用（protect.sh 8 处），但文档里从来没有
+      # 这一节 —— 悬空引用会让读的人以为自己看漏了，或"自己编一个"。
+      - name: 文档章节引用有效（AGENTS §N 必须存在）
+        if: steps.scope.outputs.docs == 'true' || steps.scope.outputs.code == 'true'
+        run: python3 scripts/actions/tests/test-doc-section-refs.py
 
       # 2026-12-15 补：这三套本地全绿但从没进 CI（与 2026-11-27 那批同型）。
       # 没注册的测试连 skipped 都不显示 —— 等于没有这条防线。

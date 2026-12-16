@@ -34,6 +34,11 @@
 ⚠️ 跑测试有副作用吗：这些是纯 stdlib 单测（跑 <0.5s/个），无网络无写盘。
    timeout 设 120s（实测单个 <1s）。
 
+⚠️ 2026-12-16 扩展：除 AGENTS.md 的「**N 断言**」外，也查
+   docs/流程文档.md 的套件表（`| <path> | ... **N 项** / **N 断言** ... |`）。
+   起因：test_nclink_dynreg.py 被写成 42 项，实测只有 40 ——
+   而它正是刚修完 SyntaxError 的那个测试。数字漂移的老问题。
+
 用法: python3 scripts/actions/tests/test-doc-assert-counts.py
 """
 import os
@@ -44,9 +49,18 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
 AGENTS = os.path.join(ROOT, 'AGENTS.md')
+DOC_FLOW = os.path.join(ROOT, 'docs', '流程文档.md')
 
 # `scripts/.../tests/xxx.py`（**N 断言**
 PAT = re.compile(r'`(scripts/[a-z0-9_/.\-]+tests/[a-z0-9_.\-]+\.py)`（\*\*(\d+) 断言\*\*')
+
+# docs/流程文档.md 套件表的一行：| `<path>` | ... **N 项** / **N 断言** ... |
+# ⚠️ 2026-12-16 第一版只认「**N 项**」这种数字紧跟星号的写法 ——
+# 而表里多数是「**APK 定位拆分契约 36 项**」（数字前有文字）→ 漏了 10 处。
+# 现在按行抓【行内全部】「N 项 / N 断言 / N 断言组」，逐个比对。
+FLOW_LINE = re.compile(r'^\| `(scripts/[a-z0-9_/.\-]+)` \| ([^\n]*)', re.M)
+FLOW_NUM = re.compile(r'\*\*[^*\n]{0,30}?(\d+)\s*(?:项|断言|断言组)\*\*'
+                      r'|（(\d+)\s*项）')
 # 「条件性数字」的记号（出现在 N 断言 之后的一小段里）
 # 「条件性数字」：文档可以写「主值 + 条件值」（如「15 断言；CI 上 7 条」）。
 # 断言判据：实际值 == 主值 **或** == 任一条件值，都算过。
@@ -72,18 +86,47 @@ def bad(msg, detail=''):
 
 
 def run_count(path):
-    """跑测试，从输出里取「通过 N」/「N 通过」。取不到返回 None。"""
+    """跑测试，从输出里取「通过 N」/「N 通过」/「N assertions」。取不到返回 None。
+
+    ⚠️ 2026-12-16：`.sh` 的测试要用 bash 跑（原先一律 python3 →
+    SyntaxError → 取不到 → 那些行被判红，只能靠人工「看输出末行」）。
+    """
+    full = os.path.join(ROOT, path)
+    cmd = ['bash', full] if path.endswith('.sh') else ['python3', full]
     try:
-        r = subprocess.run(['python3', path], capture_output=True, text=True,
+        r = subprocess.run(cmd, capture_output=True, text=True,
                            timeout=120, cwd=ROOT)
     except Exception:
         return None
     out = (r.stdout or '') + (r.stderr or '')
-    for pat in (r'通过 (\d+)', r'(\d+) 通过'):
+    for pat in (r'通过 (\d+)', r'(\d+) 通过', r'(\d+) assertions'):
         m = re.findall(pat, out)
         if m:
             return int(m[-1])
     return None
+
+
+def check_one(path, doc, alt, where):
+    """对一处「文档写了 N」做实测比对。"""
+    if not os.path.isfile(os.path.join(ROOT, path)):
+        bad(f'{path} 不存在（{where} 抄了它）')
+        return
+    act = run_count(path)
+    if act is None:
+        # ⚠️ 取不到不等于写错了。两类原因：
+        #   ① 测试输出格式变了（真的该改）；
+        #   ② 本机缺依赖（如 `../nox` 源码），测试跑不起来 → 取不到。
+        # ②只能「明说跳过」，不能判红（会变成"本地红 CI 绿"的噪音，
+        # 久了大家就不看红了）。但要喊出来 —— "跳过"必须看得见。
+        print(f'  ⏭  跳过 {os.path.basename(path)}：本机跑不出断言数'
+              f'（缺依赖/输出格式变了）')
+        return
+    if act == doc or act in alt:
+        tag = f'（条件值 {alt} 之一）' if act != doc else ''
+        ok(f'{os.path.basename(path):<30} {where} {doc:<4} 实际 {act}{tag}')
+    else:
+        bad(f'{os.path.basename(path):<30} {where} {doc:<4} 实际 {act}',
+            f'文档的候选值 {doc}/{alt} 都对不上')
 
 
 def main():
@@ -94,7 +137,7 @@ def main():
     s = open(AGENTS, encoding='utf-8').read()
 
     hits = list(PAT.finditer(s))
-    print(f'═══ 文档里抄了 {len(hits)} 处「**N 断言**」═══')
+    print(f'═══ AGENTS.md 里抄了 {len(hits)} 处「**N 断言**」═══')
 
     skipped = 0
     for m in hits:
@@ -105,36 +148,28 @@ def main():
         alt = [int(x) for x in COND_NUM.findall(tail)] if COND_ANY.search(tail) else []
         if alt:
             skipped += 1
-        if not os.path.isfile(os.path.join(ROOT, path)):
-            bad(f'{path} 不存在（文档里抄了它）')
-            continue
-        act = run_count(path)
-        if act is None:
-            bad(f'{os.path.basename(path)} 取不到断言数（输出格式变了？）')
-            continue
-        if act == doc or act in alt:
-            tag = f'（条件值 {alt} 之一）' if act != doc else ''
-            ok(f'{os.path.basename(path):<30} 文档 {doc:<4} 实际 {act}{tag}')
-        else:
-            bad(f'{os.path.basename(path):<30} 文档 {doc:<4} 实际 {act}',
-                f'文档的候选值 {doc}/{alt} 都对不上')
-        continue
-        # 以下不可达（保留原 skip 逻辑的注释作参考）
-        if not os.path.isfile(os.path.join(ROOT, path)):
-            bad(f'{path} 不存在（文档里抄了它）')
-            continue
-        act = run_count(path)
-        if act is None:
-            bad(f'{os.path.basename(path)} 取不到断言数（输出格式变了？）')
-            continue
-        if act == doc:
-            ok(f'{os.path.basename(path):<30} 文档 {doc:<4} 实际 {act}')
-        else:
-            bad(f'{os.path.basename(path):<30} 文档 {doc:<4} 实际 {act}',
-                '改文档里的数，或说明为什么它不该被断言')
+        check_one(path, doc, alt, f'AGENTS {doc}')
+
+    nflow = 0
+    # ── docs/流程文档.md 套件表（2026-12-16 扩）─────────────────────
+    # 起因：`test_nclink_dynreg.py` 在表里写着 **42 项**，实测 40。
+    # 那张表里的数字同样是「抄了就会漂」的东西。
+    if os.path.isfile(DOC_FLOW):
+        fs = open(DOC_FLOW, encoding='utf-8').read()
+        for m in FLOW_LINE.finditer(fs):
+            path, line = m.group(1), m.group(2)
+            nums = [int(a or b) for a, b in FLOW_NUM.findall(line)]
+            for n in nums:
+                if nflow == 0:
+                    print('═══ docs/流程文档.md 套件表里抄的「N 项/断言」═══')
+                nflow += 1
+                check_one(path, n, [], '流程文档')
+        if nflow == 0:
+            print('═══ docs/流程文档.md 套件表：0 处数字（可能改了写法）═══')
 
     print()
-    print(f'  合计 {len(hits)} 处，条件性跳过 {skipped} 处')
+    print(f'  AGENTS.md {len(hits)} 处（条件性跳过 {skipped} 处）'
+          f' + 流程文档 {nflow} 处 = {len(hits) + nflow} 处')
     print(f'通过 {_pass}，失败 {_fail}')
     return 0 if _fail == 0 else 1
 

@@ -238,6 +238,35 @@ def main(argv):
     else:
         bad(f'{nbad} 个文件有未定义名 —— 运行时 NameError（脚本整个跑不起来）')
 
+    # ── T1：语法可解析（2026-12-16 立）─────────────────────────────
+    #
+    # 为什么单独一条：`test_nclink_dynreg.py` 从 2026-11-05（17340e1）起
+    # 就是一个 **SyntaxError**（f-string 表达式里带反斜杠）——
+    # Python 3.11 直接 `ast.parse` 失败 → 它对应的 CI step 每次都红，
+    # 而那次 CI **在 11-05 之后再没有任何一次是绿的**（没有人在看）。
+    #
+    # 上面 scan_source 其实也会把它打成 `('syntax', ...)` 命中（所以
+    # 本扫描器当时要是跑过就能发现），但那条命中长得和 NameError 一样，
+    # 报错文本里看不出「这是语法错误、文件根本 import 不了」。
+    # 单独一条把它说清楚，并统计"有多少文件语法就不对"。
+    n_syntax = 0
+    for f in files:
+        rel = os.path.relpath(f, ROOT)
+        if os.sep + 'tools' + os.sep in os.sep + rel:
+            continue
+        try:
+            src = open(f, encoding='utf-8').read()
+            ast.parse(src)
+        except SyntaxError as e:
+            n_syntax += 1
+            bad(f'{rel} 语法错误 → 整个文件不可 import: L{e.lineno} {e.msg}')
+        except UnicodeDecodeError:
+            continue
+    if n_syntax == 0:
+        ok(f'全部 {len(files)} 个脚本：语法可解析（无 SyntaxError）')
+    else:
+        bad(f'{n_syntax} 个文件有语法错误 —— 该脚本一跑就崩，CI 那一步永远红')
+
     print()
     print(f'通过 {_pass}，失败 {_fail}')
     return 0 if _fail == 0 else 1
