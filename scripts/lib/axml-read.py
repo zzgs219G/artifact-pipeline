@@ -40,8 +40,43 @@ API
                    结构损坏必须让调用方知道，否则会静默读到半截）
     strict=False → 静默停止迭代（两个 patch 脚本的行为：它们只需要找
                    一个属性，遇到不认识的结构跳过即可，不该因此失败）
+
+═══════════════════════════════════════════════════════════════════════
+Rust 核心（2026-12-19，候选①）
+═══════════════════════════════════════════════════════════════════════
+结构**读取**层接 `scripts/uncheck/axmlcore/`（复用 axml_edit 那份，零新增 Rust）。
+`_AC.ENABLED` 为真走 Rust，否则回落本文件的纯 Python 实现（逐字节一致）。
+
+⚠️ 两边的属性元组**语义不同**，别接错：
+      本文件 iter_start_elements 的 attrs[3] = **dataType**（0x12=BOOLEAN）
+      axml_edit.read_attrs 的 vtype              = data[p+12] = size 低字节（恒 8）
+   → 所以用 `axmlcore.read_attrs_full()`（第 6 列 dtype），不是 `read_attrs()`。
+     `set_boolean_attr` 校验 `type == 0x12`，用错列会把所有属性判成「类型异常」。
 """
+import os as _os
 import struct
+
+# ── Rust 核心（2026-12-19，候选①）────────────────────────────────────
+# `scripts/uncheck/axmlcore/`（axml_edit 那份）+ ctypes 包装 axmlcore.py。
+# ⚠️ 没有 libaxmlcore.so → `_AC.ENABLED=False` → 回落本文件纯 Python
+#    （逐字节一致，由 test_axml_read.py 的 Rust↔Python 对拍钉住）。
+# ⚠️ 判据是 `ENABLED` 不是 `_AC is not None` —— 没 .so 时模块仍能 import。
+_HERE = _os.path.dirname(_os.path.abspath(__file__))
+_AC = None
+try:
+    import importlib.util as _ilu
+    _p = _os.path.join(_os.path.dirname(_HERE), 'uncheck', 'axmlcore.py')
+    if _os.path.isfile(_p):
+        _sp = _ilu.spec_from_file_location('_axmlcore', _p)
+        _mm = _ilu.module_from_spec(_sp)
+        _sp.loader.exec_module(_mm)
+        _AC = _mm
+except Exception:                 # noqa: BLE001
+    _AC = None
+
+BACKEND = ('rust' if (_AC is not None and getattr(_AC, 'ENABLED', False))
+           else 'python')
+ENABLED = BACKEND == 'rust'
 
 # chunk 类型（AXML 规范）
 RES_STRING_POOL_TYPE = 0x0001
@@ -70,7 +105,21 @@ def iter_chunks(data, strict=True, start=8):
 
     strict=True  → 尺寸异常抛 AxmlError（结构损坏不可静默）
     strict=False → 静默停止（调用方只是找一个属性，容忍未知结构）
+
+    ⚠️ 2026-12-19：只有 `strict=True` 才走 Rust —— Rust 的 `axn_iter_chunks`
+      是「先全量解析成 Vec，任一 chunk 坏就整体 Err」，而 `strict=False`
+      要的语义是「**边给边停**」（前面好的 chunk 要照给）。两者不同，
+      所以 strict=False 保留纯 Python 路径（不能把它的调用方改成 fail-closed）。
     """
+    if ENABLED and strict:
+        try:
+            for c in _AC.iter_chunks(data, start):
+                yield c
+        except AxmlError:
+            raise
+        except Exception as e:                       # _AC.AxmlErr 等
+            raise AxmlError(str(e)) from e
+        return
     off = start
     n = len(data)
     while off + 8 <= n:
@@ -90,6 +139,13 @@ def read_string_pool(data, off):
     返回字符串列表（按索引顺序）。AXML 的字符串池是「长度前缀 + UTF-8」
     或「UTF-16」两种编码，由 chunk 头的 flags 决定（0x100 = UTF-8）。
     """
+    if ENABLED:
+        try:
+            return list(_AC.StringPool(data, off).strings)
+        except AxmlError:
+            raise
+        except Exception as e:                       # _AC.AxmlErr
+            raise AxmlError(str(e)) from e
     _ctype, hsize, size = struct.unpack_from('<HHI', data, off)
     if _ctype != RES_STRING_POOL_TYPE:
         raise AxmlError(f'@0x{off:x} 不是字符串池 (type=0x{_ctype:04x})')
@@ -168,18 +224,30 @@ def iter_start_elements(data, pool, strict=False):
 
         name = pool[name_i] if name_i < len(pool) else ''
         attrs = []
-        # ⚠️ 属性基址是 elem_off + hsize + attr_start，不是 elem_off + attr_start
-        #    （实测：chunk@5064 hsize=16 attrStart=20 →
-        #      5064+20=5084 读到 ns=58 是错的，5064+16+20=5100 才对）
-        base = off + hsize + attr_start
-        for k in range(attr_count):
-            a = base + k * attr_size
-            if a + 20 > len(data):
-                break
-            a_ns, a_name, a_raw = struct.unpack_from('<III', data, a)
-            _vsize, _res0, a_type = struct.unpack_from('<HBB', data, a + 12)
-            a_data = struct.unpack_from('<I', data, a + 16)[0]
-            attrs.append((a_ns, a_name, a_raw, a_type, a_data))
+        if ENABLED:
+            # ⚠️ 必须用 read_attrs_full（第 6 列 = 真正的 dataType），不是
+            #    read_attrs（那个第 4 列是 size 低字节=恒 8，语义不同）。
+            try:
+                full = _AC.read_attrs_full(data, off, hsize, attr_start,
+                                           attr_count, attr_size)
+            except AxmlError:
+                raise
+            except Exception as e:                   # _AC.AxmlErr
+                raise AxmlError(str(e)) from e
+            attrs = [(a[0], a[1], a[2], a[5], a[4]) for a in full]
+        else:
+            # ⚠️ 属性基址是 elem_off + hsize + attr_start，不是 elem_off + attr_start
+            #    （实测：chunk@5064 hsize=16 attrStart=20 →
+            #      5064+20=5084 读到 ns=58 是错的，5064+16+20=5100 才对）
+            base = off + hsize + attr_start
+            for k in range(attr_count):
+                a = base + k * attr_size
+                if a + 20 > len(data):
+                    break
+                a_ns, a_name, a_raw = struct.unpack_from('<III', data, a)
+                _vsize, _res0, a_type = struct.unpack_from('<HBB', data, a + 12)
+                a_data = struct.unpack_from('<I', data, a + 16)[0]
+                attrs.append((a_ns, a_name, a_raw, a_type, a_data))
         yield (off, hsize, size, name, attrs)
 
 # ── boolean 属性的原位改写（2026-12-13 合并）────────────────────────────

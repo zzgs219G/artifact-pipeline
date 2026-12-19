@@ -368,8 +368,12 @@ pub struct Attr {
     pub ns: u32,
     pub name: u32,
     pub raw: u32,
+    /// `data[p+12]` = `Res_value.size` 的低字节（恒 8）—— axml_edit 的历史读法
     pub vtype: u8,
     pub vdata: u32,
+    /// `data[p+15]` = **真正的 dataType**（0x12=BOOLEAN / 0x03=STRING / …）
+    /// —— axml-read.py 的 `iter_start_elements` attrs[3] 就是这个
+    pub dtype: u8,
 }
 
 /// 读一个 START_ELEMENT 的所有属性（与 Python `read_attrs` 同规则）。
@@ -403,7 +407,9 @@ pub fn read_attrs(
         //    此处**不留 Python 的 bug 名**，只注明「与 Python 一致」。
         let vtype = *data.get(p + 12).ok_or(AxmlErr::OutOfBounds("attr.type"))?;
         let vdata = u32le(data, p + 16)?;
-        out.push(Attr { ns, name, raw, vtype, vdata });
+        // 真正的 dataType（Res_value.dataType，在 size(2)+res0(1) 之后的那个字节）
+        let dtype = *data.get(p + 15).ok_or(AxmlErr::OutOfBounds("attr.dtype"))?;
+        out.push(Attr { ns, name, raw, vtype, vdata, dtype });
     }
     Ok(out)
 }
@@ -823,8 +829,17 @@ pub unsafe extern "C" fn axn_iter_chunks(
 }
 
 /// 读一个 START_ELEMENT 的属性数组：
-/// 每项 5 个 u64 → [ns, name, raw, vtype, vdata]。
+/// 每项 6 个 u64 → [ns, name, raw, vtype, vdata, dtype]。
 /// 返回属性数 / -1（错误）/ -2（cap 不够）。
+///
+/// ⚠️ 2026-12-19（候选① `axml-read.py` 要接进来时发现的语义分歧）：
+///   `vtype` = `data[p+12]`（`Res_value.size` 的低字节，**恒为 8**）——
+///            这是 `axml_edit.py` 的历史读法，本仓库两个模块都在按它用。
+///   `dtype` = `data[p+15]`（**真正的 dataType**：0x12=BOOLEAN / 0x03=STRING）
+///            —— `axml-read.py` 的 `iter_start_elements` 返回的 attrs[3] 就是它，
+///            而 `set_boolean_attr()` 会**校验 attr type == 0x12**。
+///   两者不同（实测样本 apk 70 个元素里 61 个不一致）→ 所以不能改 `vtype`
+///   （会打断 axml_edit 的全部读法），只能**加一列** dtype。
 #[no_mangle]
 pub unsafe extern "C" fn axn_read_attrs(
     data: *const u8,
@@ -850,13 +865,14 @@ pub unsafe extern "C" fn axn_read_attrs(
     if attrs.is_empty() {
         return 0;
     }
-    let o = std::slice::from_raw_parts_mut(out, attrs.len() * 5);
+    let o = std::slice::from_raw_parts_mut(out, attrs.len() * 6);
     for (i, a) in attrs.iter().enumerate() {
-        o[i * 5] = a.ns as u64;
-        o[i * 5 + 1] = a.name as u64;
-        o[i * 5 + 2] = a.raw as u64;
-        o[i * 5 + 3] = a.vtype as u64;
-        o[i * 5 + 4] = a.vdata as u64;
+        o[i * 6] = a.ns as u64;
+        o[i * 6 + 1] = a.name as u64;
+        o[i * 6 + 2] = a.raw as u64;
+        o[i * 6 + 3] = a.vtype as u64;
+        o[i * 6 + 4] = a.vdata as u64;
+        o[i * 6 + 5] = a.dtype as u64;
     }
     attrs.len() as i64
 }

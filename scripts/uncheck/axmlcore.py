@@ -222,9 +222,13 @@ def iter_chunks(data, start=8):
 
 
 def read_attrs(data, elem_off, hsize, attr_start, attr_count, attr_size):
-    """读出一个 START_ELEMENT 的所有属性：[(ns, name, raw, vtype, vdata)]。"""
+    """读出一个 START_ELEMENT 的所有属性：[(ns, name, raw, vtype, vdata)]。
+
+    ⚠️ `vtype` 是 `data[p+12]`（Res_value.size，恒 8）——axml_edit 的读法。
+       要真正的 dataType 用 `read_attrs_full()`（第 6 列 dtype，0x12=BOOLEAN）。
+    """
     cap = max(int(attr_count), 1) + 8
-    out = (ctypes.c_uint64 * (cap * 5))()
+    out = (ctypes.c_uint64 * (cap * 6))()
     n = int(_LIB.axn_read_attrs(_buf(data), len(data), elem_off, hsize,
                                 attr_start, attr_count, attr_size, out, cap))
     if n == -2:
@@ -232,8 +236,29 @@ def read_attrs(data, elem_off, hsize, attr_start, attr_count, attr_size):
                           attr_size)
     if n < 0:
         raise AxmlErr('属性读取失败')
-    return [(int(out[i * 5]), int(out[i * 5 + 1]), int(out[i * 5 + 2]),
-             int(out[i * 5 + 3]), int(out[i * 5 + 4])) for i in range(n)]
+    return [(int(out[i * 6]), int(out[i * 6 + 1]), int(out[i * 6 + 2]),
+             int(out[i * 6 + 3]), int(out[i * 6 + 4])) for i in range(n)]
+
+
+def read_attrs_full(data, elem_off, hsize, attr_start, attr_count, attr_size):
+    """同 read_attrs，但多一列 dtype（真正的 dataType, data[p+15]）。
+
+    `axml-read.py` 的 `iter_start_elements` 要的就是这个语义：
+    它的 attrs[3] 是 dataType（0x12=BOOLEAN），而 `set_boolean_attr`
+    会校验 attr type == 0x12 —— 用 vtype（恒 8）会全部判成「类型异常」。
+    """
+    cap = max(int(attr_count), 1) + 8
+    out = (ctypes.c_uint64 * (cap * 6))()
+    n = int(_LIB.axn_read_attrs(_buf(data), len(data), elem_off, hsize,
+                                attr_start, attr_count, attr_size, out, cap))
+    if n == -2:
+        return read_attrs_full(data, elem_off, hsize, attr_start, attr_count,
+                               attr_size)
+    if n < 0:
+        raise AxmlErr('属性读取失败')
+    return [(int(out[i * 6]), int(out[i * 6 + 1]), int(out[i * 6 + 2]),
+             int(out[i * 6 + 3]), int(out[i * 6 + 4]), int(out[i * 6 + 5]))
+            for i in range(n)]
 
 
 def find_application_element(data, pool):

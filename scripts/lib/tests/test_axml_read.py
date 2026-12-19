@@ -148,6 +148,63 @@ print('\n═══ 5. find_string_index ═══')
 check('找到返回索引', A.find_string_index(['a', 'b'], 'b') == 1)
 check('找不到返回 None（不是 -1）', A.find_string_index(['a'], 'z') is None)
 
+print('\n═══ 6. Rust 核心（2026-12-19，候选①）═══')
+# 判据（沿用 noxlock 那套）：
+#   a) Rust 后端真的在用（BACKEND == 'rust'）—— 没编出来不算失败，但必须说出来
+#   b) 两条路径**逐元素一致**（iter_chunks / read_string_pool / attrs）
+# ⚠️ 一定要有这条对拍的原因（实测）：Rust 的 axn_read_attrs 第 4 列是
+#    `data[p+12]`（Res_value.size，恒 8），而本模块 attrs[3] 是**真正的
+#    dataType**（0x12=BOOLEAN）—— 语义不同，样本 apk 70 个元素里 61 个不一致。
+#    接错列 → set_boolean_attr 全判「类型异常」。所以必须用 read_attrs_full()。
+if A.BACKEND != 'rust':
+    print('  ⏭️ 跳过 T17：libaxmlcore.so 未编出（走纯 Python）—— '
+          '跑 bash scripts/uncheck/build-axmlcore.sh')
+else:
+    if not os.path.isfile(os.path.join(ROOT, 'scripts', '样本.apk')):
+        print('  ⏭️ 跳过 T17：缺 scripts/样本.apk（无真实 AXML 夹具）')
+    else:
+        _raw = zipfile.ZipFile(os.path.join(ROOT, 'scripts', '样本.apk')
+                               ).read('AndroidManifest.xml')
+
+        def _py_only(fn, *args):
+            """把 ENABLED 关掉跑一遍 → 纯 Python 路径的结果。"""
+            keep = A.ENABLED
+            A.ENABLED = False
+            try:
+                return fn(*args)
+            finally:
+                A.ENABLED = keep
+
+        check('T17a iter_chunks(strict=True) Rust↔Python 一致',
+              list(A.iter_chunks(_raw)) == list(_py_only(
+                  lambda d: list(A.iter_chunks(d)), _raw)))
+        check('T17b iter_chunks(strict=False) 单独走 Python（语义不同，不走 Rust）',
+              list(A.iter_chunks(_raw, strict=False)) ==
+              list(_py_only(lambda d: list(A.iter_chunks(d, strict=False)), _raw)))
+        _rpool = None
+        for (_ct, _o, _h, _s) in A.iter_chunks(_raw):
+            if _ct == A.RES_STRING_POOL_TYPE:
+                _rpool = A.read_string_pool(_raw, _o)
+                _poff = _o
+                break
+        _ppool = _py_only(lambda: A.read_string_pool(_raw, _poff))
+        check('T17c read_string_pool Rust↔Python 一致',
+              _rpool == _ppool and len(_rpool) > 50,
+              f'{len(_rpool)} vs {len(_ppool)}')
+        _relems = list(A.iter_start_elements(_raw, _rpool))
+        _pelems = _py_only(lambda: list(A.iter_start_elements(_raw, _ppool)))
+        check('T17d iter_start_elements Rust↔Python 逐元素一致'
+              '（attrs 含 dataType 列）',
+              _relems == _pelems,
+              f'{len(_relems)} vs {len(_pelems)}')
+        # 关键：dataType 必须是 0x12（BOOLEAN）—— 用错列会全是 8
+        _btypes = set()
+        for (_o, _h, _s, _nm, _at) in _relems:
+            for (_ns, _n, _rw, _tp, _dt) in _at:
+                _btypes.add(_tp)
+        check('T17e attrs[3] 是 dataType（出现 0x12/0x10，不是恒 8）',
+              0x12 in _btypes and 8 not in _btypes, sorted(_btypes)[:8])
+
 print('\n' + '─' * 50)
 print(f'通过 {_pass}，失败 {_fail}')
 sys.exit(0 if _fail == 0 else 1)

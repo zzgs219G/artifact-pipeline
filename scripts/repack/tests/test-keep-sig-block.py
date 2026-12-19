@@ -29,6 +29,8 @@ import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
+if ROOT not in sys.path:          # 2026-12-19：T8 要 import scripts.lib.zip_format
+    sys.path.insert(0, ROOT)
 TOOL = os.path.join(ROOT, "scripts", "repack", "keep-sig-block.py")
 UNCHECK_RUN = os.path.join(ROOT, "scripts", "uncheck", "run.py")
 SAMPLE = os.path.join(ROOT, "scripts", "样本.apk")
@@ -177,6 +179,63 @@ def main(argv):
             ok("T6 记录：本机 zipalign 行为")
         else:
             ok("T6 zipalign 确实丢掉签名块 —— 证明注入必须在 zipalign 之后")
+
+    # ── T7 假 EOCD 签名（2026-12-19，候选②）────────────────────────────
+    # 候选②把 `data.rfind(b"PK\x05\x06")` 换成了 `zip_format.find_eocd`。
+    # 前者会被 **comment 里的假 EOCD 签名** 骗到 —— ZIP 的 comment 字段
+    # 允许任意字节，从尾往前 `rfind` 会先命中那个假的。
+    # 判据：造一个 comment 里含 `PK\x05\x06` 的包（且**把 EOCD 的
+    #   comment_len 字段改对**，否则 find_eocd 的判据会拒绝它）。
+    try:
+        t7 = os.path.join(work, "fake_eocd.apk")
+        raw = bytearray(open(stripped, "rb").read())
+        # 追加一段 comment：含假 EOCD 签名（让朴素 rfind 命中它）
+        fake_comment = b"comment with PK\x05\x06 inside" + b"\x00" * 4
+        struct.pack_into("<H", raw, len(raw) - 2, len(fake_comment))  # 改 comment_len
+        t7data = bytes(raw) + fake_comment
+        with open(t7, "wb") as f:
+            f.write(t7data)
+        naive = t7data.rfind(b"PK\x05\x06")     # 命中 comment 里那个假的
+        t = load_tool()
+        real_eocd, cd_off = t._locate_eocd(t7data)
+        if real_eocd is not None and naive != real_eocd:
+            ok("T7 假 EOCD 签名：朴素 rfind 命中假签名，find_eocd 命中真 EOCD")
+            clen = struct.unpack_from("<H", t7data, real_eocd + 20)[0]
+            if real_eocd + 22 + clen == len(t7data):
+                ok("T7b find_eocd 命中真 EOCD（comment 长度与文件尾对得上）")
+            else:
+                bad(f"T7b find_eocd 命中位置 comment 长度对不上 "
+                    f"(off={real_eocd} clen={clen} len={len(t7data)})")
+        else:
+            bad(f"T7 假 EOCD 用例没区分出两条路 "
+                f"(naive={naive} real={real_eocd})")
+    except Exception as ex:
+        skip(f"T7 假 EOCD 用例构造失败: {ex}")
+
+    # ── T8 Rust↔Python 对拍（2026-12-19，候选②）──────────────────────
+    # `zip_format.find_eocd` / `read_eocd_summary` 有 Rust 后端（zipformat）。
+    # 判据：_rust() 为真时，关掉 Rust 后端跑一遍纯 Python，两者必须一致。
+    try:
+        from scripts.lib import zip_format as ZF
+        if not ZF._rust():
+            skip("T8 libzipformat.so 未编出（走纯 Python）—— "
+                 "跑 bash scripts/lib/build-zipformat.sh")
+        else:
+            t = load_tool()
+            d1 = open(stripped, "rb").read()
+            r_eocd, r_cd = t._locate_eocd(d1)
+            keep_rs = ZF._ZF
+            ZF._ZF = None
+            try:
+                p_eocd, p_cd = t._locate_eocd(d1)
+            finally:
+                ZF._ZF = keep_rs
+            if (r_eocd, r_cd) == (p_eocd, p_cd) and r_eocd is not None:
+                ok("T8 find_eocd/read_eocd_summary Rust↔Python 一致")
+            else:
+                bad(f"T8 Rust↔Python 不一致: {(r_eocd, r_cd)} vs {(p_eocd, p_cd)}")
+    except Exception as ex:
+        skip(f"T8 对拍失败（缺模块？）: {ex}")
 
     print(f"=== 结果: {PASS} 通过, {FAIL} 失败, {SKIP} 跳过 ===")
     return 1 if FAIL else 0

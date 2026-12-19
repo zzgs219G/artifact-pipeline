@@ -33,21 +33,49 @@ scripts/uncheck/run.py 的 `_extract_sig_block` / `_inject_sig_block` 是同一
 （两条线刻意不共享代码）。两者算法必须一致 → 由 tests/test-keep-sig-block.py
 做行为对拍。
 """
+# ⚠️ 2026-12-19（候选②）：EOCD 定位改走 `scripts/lib/zip-format.py` 的
+#    `find_eocd` / `read_eocd_summary`（那一层已接 Rust `zipformat`）。
+#    原来这里是 `data.rfind(b"PK\x05\x06")` —— **朴素 rfind 会被 comment 里的
+#    假 EOCD 签名骗到**（ZIP 的 comment 字段允许任意字节；两个 reuse 脚本
+#    历史上都踩过）。`find_eocd` 的判据是「逐个命中验证 comment 长度是否
+#    恰好等于文件尾剩余字节数」。
+#    ⚠️ 只接**公共 ZIP 解析层** —— 签名块 magic / 幂等判定 / 32 位边界等
+#    业务仍在本文，不与 uncheck/run.py 的 `_extract_sig_block` 跨线合并
+#    （AGENTS.md §4：两条线刻意不共享代码）。
 import os
 import struct
 import sys
 
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_ROOT = os.path.dirname(os.path.dirname(_HERE))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+from scripts.lib import zip_format as _ZF   # noqa: E402
+
 SIG_BLOCK_MAGIC = b"APK Sig Block 42"
+
+
+def _locate_eocd(data):
+    """(eocd_off, cd_off) 或 (None, None)。
+
+    走 `zip_format.find_eocd`（已接 Rust，且正确处理 comment 里的假 EOCD 签名）。
+    """
+    off = _ZF.find_eocd(data)
+    if off is None:
+        return None, None
+    s = _ZF.read_eocd_summary(data)
+    if s is None:
+        return None, None
+    return off, s['cd_off']
 
 
 def extract_sig_block(apk_path):
     """取签名块原始字节。返回 (block_bytes, start_off) 或 (None, None)。"""
     with open(apk_path, "rb") as f:
         data = f.read()
-    eocd = data.rfind(b"PK\x05\x06")
-    if eocd < 0:
+    eocd, cd_off = _locate_eocd(data)
+    if eocd is None:
         return None, None
-    cd_off = struct.unpack_from("<I", data, eocd + 16)[0]
     if cd_off < 32 or cd_off > len(data):
         return None, None
     if data[cd_off - 16:cd_off] != SIG_BLOCK_MAGIC:
@@ -63,10 +91,9 @@ def inject_sig_block(apk_path, sig_block):
     """把签名块插到中央目录之前，并修正 EOCD 的 CD offset。幂等。"""
     with open(apk_path, "rb") as f:
         data = f.read()
-    eocd = data.rfind(b"PK\x05\x06")
-    if eocd < 0:
+    eocd, cd_off = _locate_eocd(data)
+    if eocd is None:
         raise RuntimeError("%s: 找不到 EOCD（不是合法 ZIP）" % apk_path)
-    cd_off = struct.unpack_from("<I", data, eocd + 16)[0]
     if cd_off >= 16 and data[cd_off - 16:cd_off] == SIG_BLOCK_MAGIC:
         return False    # 已有签名块（幂等）
     new_cd_off = cd_off + len(sig_block)
