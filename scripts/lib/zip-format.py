@@ -27,6 +27,40 @@ ZIP 格式是**固定规范**（PKWARE APPNOTE），与业务无关 —— 换�
 """
 import struct
 
+# ── Rust 核心（2026-12-19）────────────────────────────────────────────
+#
+# 本模块的纯函数（find_eocd / read_eocd_summary / iter_central_directory /
+# build_lfh / build_cd）有 Rust 版：`scripts/lib/zipformat/`，包装在
+# `scripts/lib/zipformat_core.py`（ctypes）。
+#
+# 为什么：Python 的 `data[pos:pos+2]` 越界是**静默短读**（只有
+# `struct.unpack` 才炸）；Rust 侧所有读都是 `Result`。`cd_off`（偏移）与
+# `total`（条目数）在 Rust 侧是两个不同类型/名字，混不起来。
+#
+# ⚠️ 没有 libzipformat.so → `_ZF.ENABLED=False` → 走本文件原来的纯 Python
+#    实现（逐字节一致）。判据是 `ENABLED` 不是 `is not None`。
+_ZF = None
+try:
+    from scripts.lib import zipformat_core as _ZF  # noqa: E402
+except Exception:
+    try:
+        import importlib.util as _ilu
+        import os as _os
+        _p = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)),
+                           'zipformat_core.py')
+        if _os.path.isfile(_p):
+            _sp = _ilu.spec_from_file_location('_zipformat_core', _p)
+            _mm = _ilu.module_from_spec(_sp)
+            _sp.loader.exec_module(_mm)
+            _ZF = _mm
+    except Exception:
+        _ZF = None
+
+
+def _rust():
+    return _ZF is not None and getattr(_ZF, 'ENABLED', False)
+
+
 # ── 签名（PKWARE APPNOTE 4.3.x）──────────────────────────────────────
 LFH_SIG = b'PK\x03\x04'          # Local File Header
 CD_SIG = b'PK\x01\x02'           # Central Directory Header
@@ -54,6 +88,9 @@ def build_lfh(name, method=0, mtime=0, mdate=0, crc=0, csize=0, fsize=0,
         sig(4) version(2) flags(2) method(2) mtime(2) mdate(2)
         crc(4) csize(4) fsize(4) name_len(2) extra_len(2) name extra
     """
+    if _rust():
+        return _ZF.build_lfh(name, method, mtime, mdate, crc, csize, fsize,
+                             extra, version)
     nb = name.encode('utf-8')
     return (LFH_SIG
             + struct.pack('<HHHHH', version, 0, method, mtime, mdate)
@@ -72,6 +109,8 @@ def find_eocd(data):
 
     这是 `file(1)` / `zipfile` 的标准做法，两个 reuse 脚本各自实现了一份。
     """
+    if _rust():
+        return _ZF.find_eocd(data)
     n = len(data)
     if n < EOCD_MIN_SIZE:
         return None
@@ -115,6 +154,8 @@ def read_eocd_summary(data):
         +0  sig(4)  +4 disk(2)  +6 cd_disk(2)  +8 entries_disk(2)
         +10 entries_total(2)  +12 cd_size(4)  +16 cd_off(4)  +20 comment_len(2)
     """
+    if _rust():
+        return _ZF.read_eocd_summary(data)
     off = find_eocd(data)
     if off is None:
         return None
@@ -142,6 +183,12 @@ def iter_central_directory(data, cd_off=None, total=None):
         +32 clen(2)              +34 disk(2)        +36 iattr(2)
         +38 eattr(4)             +42 lfh_off(4)     +46 name...
     """
+    if _rust():
+        try:
+            yield from _ZF.iter_central_directory(data, cd_off, total)
+        except _ZF.ZipFormatErr as exc:
+            raise ZipFormatError(str(exc))
+        return
     if cd_off is None or total is None:
         summ = read_eocd_summary(data)
         if summ is None:
@@ -182,6 +229,9 @@ def build_cd(name, method, crc, csize, fsize, lfh_off,
 
     version_needed 按压缩方法自动取：deflate(8) → 20，其它 → 10。
     """
+    if _rust():
+        return _ZF.build_cd(name, method, crc, csize, fsize, lfh_off, flags,
+                            mtime, mdate, extra, comment)
     nb = name.encode('utf-8')
     return (CD_SIG
             + struct.pack('<H', 20)                       # version made by

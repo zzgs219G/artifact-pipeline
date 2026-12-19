@@ -95,7 +95,13 @@
 
 ---
 
-## ③ 第三优先：ZIP 层（`scripts/lib/zip-format.py` 202 行 + `uncheck/zip-reuse.py` 401 行）
+## ③ 第三优先：ZIP 层（`scripts/lib/zip-format.py` 202 行 + `uncheck/zip-reuse.py` 401 行）—— ✅ 已完成（2026-12-19）
+
+> **已落地（2026-12-19）**：`scripts/lib/zipformat/`（Rust crate）+ `zipformat_core.py`（ctypes）+
+> `build-zipformat.sh`。断言 +6（T11a–T11f）。**注意**：只搬了 `zip-format.py`（共享底层）；
+> `uncheck/zip-reuse.py` 的业务（哪些条目共享、偏移怎么算）**仍在 Python** ——
+> 那是各自上游 ZIP 结构不同的业务判断（本文件 §③ 自己也写了「分享业务不合并」）。
+
 
 `find_eocd` / `read_eocd_summary` / `iter_central_directory` / `build_lfh` /
 `build_cd` —— 解析 ZIP 中央目录、算偏移、造 LFH/CD。
@@ -155,4 +161,4 @@
 - **Rust 是可选依赖**：没有 `cargo` 也能开发/测试（自动回落纯 Python，
   结果逐字节一致）。
 - **CI 的 ubuntu-latest 自带 Rust 1.100.x**；本地 Termux 需自己装。
-- **进度（2026-12-19）**：① ✅ 已做、② ✅ 已做、③ ❌ 未做。
+- **进度（2026-12-19）**：① ✅、② ✅、③ ✅ 全做完。

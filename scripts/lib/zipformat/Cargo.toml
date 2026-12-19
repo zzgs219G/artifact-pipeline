@@ -1,0 +1,19 @@
+[package]
+name = "zipformat"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "zip-format.py 的 Rust 核心：EOCD 定位 / 中央目录 / LFH·CD 序列化"
+
+[lib]
+name = "zipformat"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+strip = "symbols"
+lto = true
+codegen-units = 1
+panic = "abort"

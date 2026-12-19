@@ -84,3 +84,8 @@ scripts/repack/libinjectneeded.so
 scripts/uncheck/axmlcore/target/
 # 编译产物 .so（由 scripts/uncheck/build-axmlcore.sh 生成，可再生产）
 scripts/uncheck/libaxmlcore.so
+
+# Rust 构建产物（zipformat：zip-format.py 的 ZIP 底层核心，2026-12-19）
+scripts/lib/zipformat/target/
+# 编译产物 .so（由 scripts/lib/build-zipformat.sh 生成，可再生产）
+scripts/lib/libzipformat.so

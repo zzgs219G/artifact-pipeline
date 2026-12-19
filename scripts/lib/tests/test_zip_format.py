@@ -220,6 +220,57 @@ except Exception as e:
     check('标准库读回手工拼的 zip（build_cd 字段全对）', False,
           f'{type(e).__name__}: {e}')
 
+print('\n═══ 11. Rust 核心 zipformat（2026-12-19）═══')
+# 判据：
+#   a) Rust 后端真的在用（BACKEND == 'rust'）—— 没编出来不算失败，但必须说出来
+#      （skip 的测试 = 没有这个测试 → 显式 skip 并念出原因）
+#   b) Rust 与纯 Python 两条路径逐字节一致（find_eocd / summary / CD / LFH / CD记录）
+import importlib
+from scripts.lib import zipformat_core as _ZC
+if getattr(_ZC, 'BACKEND', None) != 'rust':
+    print('  ⏭️ 跳过 T11：libzipformat.so 未编出（走纯 Python）—— '
+          '跑 bash scripts/lib/build-zipformat.sh')
+else:
+    _data = make_zip([('a.txt', 'hello'), ('b.txt', 'x' * 1000),
+                      ('dir/c.bin', bytes(range(256)))])
+    # 找 eocd 对拍
+    _o1 = Z.find_eocd(_data)
+    _keep = Z._ZF
+    Z._ZF = None
+    _o2 = Z.find_eocd(_data)
+    Z._ZF = _keep
+    check('T11a find_eocd Rust↔Python 一致', _o1 == _o2, f'{_o1} vs {_o2}')
+    check('T11b find_eocd 返回的就是 EOCD 签名位置',
+          _data[_o1:_o1 + 4] == Z.EOCD_SIG)
+    # CD 条目对拍
+    _c1 = list(Z.iter_central_directory(_data))
+    Z._ZF = None
+    _c2 = list(Z.iter_central_directory(_data))
+    Z._ZF = _keep
+    check('T11c iter_central_directory Rust↔Python 一致', _c1 == _c2,
+          f'{len(_c1)} vs {len(_c2)}')
+    # build_lfh / build_cd 对拍
+    _l1 = Z.build_lfh('x.txt', method=8, crc=1, csize=2, fsize=3, extra=b'\x01\x02')
+    Z._ZF = None
+    _l2 = Z.build_lfh('x.txt', method=8, crc=1, csize=2, fsize=3, extra=b'\x01\x02')
+    Z._ZF = _keep
+    check('T11d build_lfh Rust↔Python 逐字节一致', _l1 == _l2)
+    _d1 = Z.build_cd('x.txt', method=8, crc=1, csize=2, fsize=3, lfh_off=100,
+                     flags=0x800, mtime=1, mdate=2, extra=b'zz', comment=b'hi')
+    Z._ZF = None
+    _d2 = Z.build_cd('x.txt', method=8, crc=1, csize=2, fsize=3, lfh_off=100,
+                     flags=0x800, mtime=1, mdate=2, extra=b'zz', comment=b'hi')
+    Z._ZF = _keep
+    check('T11e build_cd Rust↔Python 逐字节一致', _d1 == _d2)
+    # 假签名（comment 里塞 EOCD 签名）—— Rust 侧也要正确跳过
+    _fake = make_zip([('z.txt', 'q')], comment=b'PK\x05\x06' + b'\x00' * 8)
+    _f1 = Z.find_eocd(_fake)
+    Z._ZF = None
+    _f2 = Z.find_eocd(_fake)
+    Z._ZF = _keep
+    check('T11f 假 EOCD 签名（comment 内）Rust↔Python 一致且正确',
+          _f1 == _f2 and _fake[_f1:_f1 + 4] == Z.EOCD_SIG, f'{_f1} vs {_f2}')
+
 print('\n' + '─' * 50)
 print(f'通过 {_pass}，失败 {_fail}')
 sys.exit(0 if _fail == 0 else 1)
