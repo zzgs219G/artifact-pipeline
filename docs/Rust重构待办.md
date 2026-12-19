@@ -194,14 +194,77 @@ python3 scripts/dev/rust-status.py --quiet  # 只一行 rust/fallback + 退出�
 
 ---
 
-## 7. 下一轮候选（2026-12-19 立，**待审，未执行**）
+## 7. 下一轮候选（2026-12-19 立，待审 → ①② 已执行）
 
 ①②③ 已落地后的下一轮候选清单、第 0 步验证纪律、审核闸门写在
 `docs/Rust重构-下轮候选-待审.md`。**下一任 AI 必须先审核那份文件再动手**——
 尤其「第 0 步：先验证已有的 3 个」未完成前，不新增第 4 个 crate。
 
-（2026-12-19 晚：候选 ①② 已按该文件执行完 —— `axml-read.py` 接 axmlcore、
-`keep-sig-block.py` 接 zip_format，提交 `a8a8a77`。③④ 未动。）
+**2026-12-19 晚执行结果**（提交 `a8a8a77`）：
+
+| 候选 | 状态 | 断言 |
+|---|---|---|
+| ① `axml-read.py` → 复用 axmlcore | ✅ 已做 | `test_axml_read.py` 24 → **29**（+T17a–e 对拍） |
+| ② `keep-sig-block.py` → zip_format | ✅ 已做 | `test-keep-sig-block.py` 7 → **10**（+T7 假 EOCD / T7b / T8 对拍） |
+| ③ `lib-dex.py` → 新写 crate | ⬜ 未做（要新样板） | — |
+| ④ `apk-signing.py` | ⛔ 冻结模块，**需用户当次点名** | — |
+
+**① 执行时发现的一处语义分歧（差点接错，记下来）**：
+`axml-read` 的 `attrs[3]` 是**真正的 dataType**（0x12=BOOLEAN），而
+`axml_edit`/Rust 的 `vtype` 是 `data[p+12]`＝`Res_value.size`（**恒 8**）——
+样本 apk 70 个元素里 **61 个不一致**。接错列 `set_boolean_attr` 会把所有属性
+判成「类型异常」。做法：Rust `axn_read_attrs` **加一列 dtype**（6 u64/项，
+来自 `data[p+15]`），Python 加 `axmlcore.read_attrs_full()`；`read_attrs()`
+原样不动（5 元组，`axml_edit` 不受影响）。
+另：`iter_chunks(strict=False)` **仍走纯 Python**（Rust 的 `axn_iter_chunks`
+是「全解析成 Vec，任一坏就整体 Err」；strict=False 要「边给边停」）。
+
+② 只接**公共 ZIP 解析层**（`find_eocd` / `read_eocd_summary`）；签名块 magic /
+幂等判定 / 32 位边界业务仍在 Python，不与 `uncheck/run.py` 的
+`_extract_sig_block` 跨线合并（AGENTS §4）。原来两处
+`data.rfind(b"PK\x05\x06")` 会被 **comment 里的假 EOCD 签名**骗到。
+
+---
+
+## 7b. Rust 核心的构建缓存（2026-12-20 补，实测数据）
+
+**结论：CI 上三个 Rust 核心的编译 8.0 s → 约 0.25 s（命中时）。**
+
+机制（`build-*.sh` 里）：算 `stamp` = sha256( `src/` 下**全部文件**排序 +
+`Cargo.toml` + `Cargo.lock` + `rustc --version` + **脚本自身** )；`.so` 存在且
+stamp 相等 → 打印「缓存命中」并 `exit 0`。CI 的 `actions/cache` 缓存
+`target/` + 三个 `.so` + 三个 `.so.stamp`，key 带**源码+构建脚本**的 hash。
+
+### ⚠️ 这一路踩的四个坑（都实测过，别重犯）
+
+| # | 坑 | 现象/后果 |
+|---|---|---|
+| 1 | `actions/cache` 恢复的 `target/` **mtime 比刚 checkout 的源码旧** | cargo 判「源码更新了」→ 重编（缓存 restored 也白做）：CI 实测 7.57+0.30+0.13 = **8.0 s** |
+| 2 | 想用 `touch target` 改 mtime 来修 | **源码真改过时也跳过重编**（实测：改 `src/lib.rs` + touch → `Finished 0.01s`，产出**旧 .so**）→ **危险，已否掉**。判据必须看内容，不是 mtime |
+| 3 | `actions/cache` 的 key **一旦写入就不可变** | key 不变 → 不存新内容 → 恢复的还是旧那份（path 里还没 `.so`）→ 哈希命中永不生效（实测 run 50490823200 仍编 3.24 s） |
+| 4 | stamp 只算 `src/lib.rs` | **新增 `src/*.rs` 不进哈希** → 仍命中 → 编出旧 .so（实测：`echo … > src/extra.rs` 后仍「缓存命中」） |
+
+现在的哈希覆盖：`find src -type f`（含子目录）+ `Cargo.toml` + `Cargo.lock`
++ `rustc --version` + `$SELF`（脚本自身；⚠️ 必须用**绝对路径** ——
+`cd "$CRATE"` 之后 `$0` 是相对路径，`cat "$0"` 找不到）。
+
+### 反向验证（缺一不可，都做过）
+
+改 `src/lib.rs` / `Cargo.toml` / `build-*.sh` 自身 / 新增 `src/extra.rs`
+→ **都必须重编**；还原后命中。
+
+### CI 耗时参考（2026-12-20 实测，记数字给"还值不值得再优化"）
+
+`test` job ≈ 98 s，前几名：文档断言数 16 s · uncheck 端到端 12 s ·
+so-lock 52 项 11 s · 编译 injectneeded 9 s（**cache 未命中那次；命中 0.3 s**）·
+准备工具链 9 s · …
+`protect` job ≈ 73 s：**模块编排 25 s**（真干活）· 准备工具链 10 s（现 7 s）·
+安装 build-tools 10 s · 编译 Rust 核心 **8 s → 0.25 s** · 上传 R2 5 s。
+
+**已判定「不建议再动」**：pip 解包安装 ~3.4 s（缓存只省下载）·
+安装 build-tools 10 s（缓存了但版本对不上更危险）· 文档断言数 16 s
+（它是在**审文档**，跳过就假绿）。剩下的大头（模块编排 25 s、
+端到端测试 12/11/6 s）是实质工作。
 
 ---
 
