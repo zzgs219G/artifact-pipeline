@@ -670,6 +670,8 @@ z = zipfile.ZipFile(apk)
 names = [n for n in z.namelist() if n.startswith('lib/') and n.endswith('.so')]
 hit = []
 nc_present = set()
+_ghost = []          # needed 里写了但 APK 里没有的（2026-12-19 加）
+_nameset = set(names)   # 包里所有 so 的完整路径（按 ABI 配 —— arm64 的 nc 不能给 v7a 用）
 for n in names:
     abi = n.split('/')[1]
     if n.endswith('/libnc.so'):
@@ -684,6 +686,17 @@ for n in names:
         continue
     if 'libnc.so' in e.needed():
         hit.append((abi, n))
+    # ⚠️⚠️ 2026-12-19 新判据：needed 里的**每个名字**，在 lib/<abi>/ 里必须真有那个文件
+    #    起因：S0 分支把 DT_NEEDED 写成 `a.so`（APK 里只有 libnc.so）→
+    #    老断言只查 'libnc.so' in needed()，arm64 那 3 个有 libnc.so → hit 非空
+    #    → 断言通过，但 v7a 那 2 个 so 的 NEEDED 是 a.so → 真机
+    #    `library "a.so" not found`。这条就是补那个漏网。
+    for _nd in e.needed():
+        if _nd in ('libc.so', 'libm.so', 'libdl.so', 'liblog.so',
+                   'libandroid.so', 'libstdc++.so'):
+            continue          # 系统库，不在 APK 里（正常）
+        if f'lib/{abi}/{_nd}' not in _nameset:
+            _ghost.append((abi, n, _nd))
 print(f"  含 DT_NEEDED libnc.so 的业务 so: {len(hit)} 个")
 for abi, n in hit:
     print(f"    {n}")
@@ -695,6 +708,12 @@ if not hit:
 if missing_nc:
     print(f"  ❌ 这些 ABI 挂了依赖但包里没有 libnc.so: {missing_nc}")
     sys.exit(3)
+if _ghost:
+    print(f"  ❌ 有 {len(_ghost)} 个 so 的 DT_NEEDED 指向包里不存在的 so：")
+    for abi, n, nd in _ghost[:8]:
+        print(f"    {abi}: {n.rsplit('/', 1)[1]} → NEEDED {nd}")
+    print("    → 真机上会 dlopen failed: library \"%s\" not found" % _ghost[0][2])
+    sys.exit(4)
 print(f"  ✅ 覆盖 ABI: {sorted(abis_hit)}")
 PYASSERT
 )" || _assert_rc=$?

@@ -50,8 +50,12 @@ def check(desc, cond, detail=''):
 # 构造最小可解析的 ELF（不依赖任何真实 so，测试才能离线跑）
 # ══════════════════════════════════════════════════════════════════
 def build_elf(is64: bool, needed=('libc.so',), soname='libtest.so', bss_size=0,
-              with_note=False):
+              with_note=False, unused_libc=False):
     """返回一个最小 ELF 字节串：有 .dynstr/.dynamic/一个 PT_LOAD。
+
+    unused_libc=True → 在 .dynstr 末尾加一个**未引用**的 5 字节槽位 'LIBC'。
+    ⚠️ S0（复用 .dynstr 空槽）只在这种 so 上才会触发 —— 真机 so 大多有
+       （GNU hash 占位符）。T17 的反向验证就靠它。
 
     关键点：.dynamic 结尾必须留 1 个 DT_NULL 之后还有空间给 script 追加，
     这里刻意留 3 个 DT_NULL（模拟真实 so 的空槽）。
@@ -63,6 +67,8 @@ def build_elf(is64: bool, needed=('libc.so',), soname='libtest.so', bss_size=0,
     esz = 16 if is64 else 8
     # .dynstr: "\0libc.so\0libtest.so\0" 之类
     names = [''] + list(needed) + ([soname] if soname else [])
+    if unused_libc:
+        names.append('LIBC')          # 未被引用的 5 字节槽位（S0 的猎物）
     dynstr = b''
     offs = []
     for n in names:
@@ -673,6 +679,29 @@ else:
         check('T16e write 越界必须抛', False, '没有抛异常')
     except _IN.ElfErr:
         check('T16e write 越界必须抛', True)
+
+print('\n═══ 17. DT_NEEDED 不许写「包里不存在的名字」（S0 那个 bug 的回归）═══')
+# 2026-12-19：S0 分支把 DT_NEEDED 写成 `a.so`（5 字节，正好塞进 .dynstr 里
+# 'LIBC' 的空槽），但 APK 里只有 libnc.so → 真机 `library "a.so" not found`。
+# 现在 S0 已下线（原来走 S0 的 so 走 S6）。
+#
+# 判据：inject() 的产物，其 needed() 里除了系统库，**必须都是传入的 name**。
+_SYS = {'libc.so', 'libm.so', 'libdl.so', 'liblog.so',
+        'libandroid.so', 'libstdc++.so'}
+for _is64 in (True, False):
+    # ⚠️ 必须 unused_libc=True —— 否则合成 ELF 没有 5 字节空槽、S0 根本不触发，
+    #    这条断言就成了恒真（反向验证时发现的）。
+    _raw = build_elf(_is64, needed=('libc.so',), bss_size=0, unused_libc=True)
+    _out, _how = M.inject(_raw, 'libnc.so')
+    _need = M.Elf(_out).needed()
+    _bad = [n for n in _need if n not in _SYS and n != 'libnc.so']
+    check(f'T17 {"ELF64" if _is64 else "ELF32"} DT_NEEDED 只写 libnc.so（不写 a.so 之类）',
+          not _bad, f'多出 {_bad}')
+    check(f'T17 {"ELF64" if _is64 else "ELF32"} 产物里 libnc.so 在 needed 里',
+          'libnc.so' in _need, str(_need))
+# 反向：S0 那个函数还在（保留作史料），但 inject() 不该再调它
+check('T17c inject() 不再走 S0（策略描述里没有 "S0"）',
+      'S0' not in _how, _how)
 
 print(f'\n{"─" * 50}\n通过 {_pass}，失败 {_fail}')
 sys.exit(0 if _fail == 0 else 1)

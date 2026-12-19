@@ -411,76 +411,28 @@ def _set_dyn_entry(e, off, tag, val):
         struct.pack_into('<iI', e.d, off, tag, val)
 
 
-# S0 用的短名：'.dynstr' 里的 'LIBC' 槽位是 5 字节（4+NUL），
-# 所以目标名最长 4 字符且必须以 .so 结尾 → 只有 'X.so' 这种形态。
-# 用 'a.so' 而不是随机名：随机名会让每个 so 的 DT_NEEDED 都不同，
-# 但 APK 里只有一个 libnc.so；改成固定 'a.so' 后只需把文件名也改成 a.so。
-S0_SHORT_NAME = 'a.so'
+# ⚠️⚠️ 2026-12-19 删掉 S0（原 S0_SHORT_NAME = 'a.so'）—— **它有真 bug**：
+#
+#   S0 想「一个字节都不扩」：把 .dynstr 里没人用的 5 字节槽位（'LIBC'）
+#   原地写成 'a.so\0'，再写 DT_NEEDED 指向它。
+#   但 **`a.so` 这个文件并不存在**（APK 里只有 libnc.so）。
+#   注释里写着「只需把文件名也改成 a.so」—— **全仓没有任何地方做这个改名**
+#   （2026-12-19 实测：样本包 armeabi-v7a 的 libxcrash.so / libxcrash_dumper.so
+#    的 DT_NEEDED 是 a.so，而 APK 里 lib/ 下只有 libnc.so → 真机会
+#    `dlopen failed: library "a.so" not found`）。
+#   而 arm64 那 3 个走的是 S6（写的是 libnc.so）→ 两 ABI 行为不一致，
+#   所以 protect.sh 的 _stage_assert_hide_load（只查 'libnc.so' in needed()）
+#   也没拦住。
+#
+# **现在 S0 已下线**（`inject()` 不再调它）→ 原来走 S0 的 so 改走 S6
+# （新增 PT_LOAD，+121~992 B）。函数保留是为了让后来人知道「为什么不用」。
 
 
-def _unused_dynstr_slots(e):
-    """返回 .dynstr 里【未被任何地方引用】的字符串槽位 [(off, len, text)]。
-
-    引用来源有三处，缺一不可：
-      · .dynamic 的 DT_NEEDED / DT_SONAME / DT_RPATH / DT_RUNPATH / DT_AUXILIARY / DT_FILTER
-      · .dynsym 每个符号的 st_name
-      · .gnu.version_r / .gnu.version_d 的版本名（vna_name / vd_ndx 链）
-
-    ⚠️ 只查前两者是不够的：'LIBC' 正是 .gnu.version_r 里的版本名，
-       漏查会让 'LIBC' 的槽位被误判为"可复用"，而它其实被版本表引用 ——
-       覆盖它会让该库的符号版本校验失败（实测过：dlopen 报
-       "unsupported version 2 of Verneed record"）。
-       所以下面显式把 .gnu.version_r 里的 vna_name 也算进 used。
-    """
-    ds = e.dynstr()
-    used = set()
-    for _, t, v in e.dyn_entries():
-        if t in (1, 14, 15, 29, 0x7ffffffd, 0x7fffffff):
-            used.add(v)
-    # .dynsym 的 st_name
-    sy = e.sec.get('.dynsym') or e.sec_by_type(2)      # SHT_DYNSYM
-    if sy is not None:
-        for k in range(sy['size'] // 24):
-            used.add(struct.unpack_from('<I', e.d, sy['off'] + k * 24)[0])
-    # .gnu.version_r 的 vna_name（Elf64_Verneed: vn_version(2) vn_cnt(2)
-    #                                vn_file(4) vn_aux(4) vn_next(4)）
-    vr = e.sec.get('.gnu.version_r')
-    if vr is not None:
-        off = vr['off']
-        end = off + vr['size']
-        while off < end:
-            vn_file = struct.unpack_from('<I', e.d, off + 4)[0]
-            used.add(vn_file)
-            vn_aux = struct.unpack_from('<I', e.d, off + 8)[0]
-            vn_next = struct.unpack_from('<I', e.d, off + 12)[0]
-            # 遍历 aux 链（Elf64_Vernaux: vna_hash(4) vna_flags(2) vna_other(2)
-            #                         vna_name(4) vna_next(4)）
-            a = off + vn_aux
-            while a and a < end:
-                vna_name = struct.unpack_from('<I', e.d, a + 8)[0]
-                used.add(vna_name)
-                a_next = struct.unpack_from('<I', e.d, a + 12)[0]
-                if not a_next:
-                    break
-                a += a_next
-            if not vn_next:
-                break
-            off += vn_next
-    out = []
-    i = 0
-    while i < len(ds):
-        if ds[i] == 0:
-            i += 1
-            continue
-        e2 = ds.find(b'\0', i)
-        if e2 < 0:
-            break
-        txt = ds[i:e2].decode('ascii', 'replace')
-        if i not in used:
-            out.append((i, e2 - i, txt))
-        i = e2 + 1
-    return out
-
+# ⚠️⚠️ 2026-12-19 删掉了 S0 的两个实现（_unused_dynstr_slots /
+#    _inject_reuse_string）。S0 把 DT_NEEDED 写死成 a.so（5 字节塞进
+#    .dynstr 的 LIBC 空槽），而 APK 里只有 libnc.so → 真机
+#    `library "a.so" not found`。原走 S0 的 so 现在走 S6（+121~992 B）。
+#    原实现能在 git 历史里查到。
 
 
 def _inject_new_load(e, name: str, raw_name: bytes):
@@ -808,41 +760,6 @@ def _inject_small_shift(e, name: str, raw_name: bytes):
 
     return bytes(d), (f'S5 小位移（+{shift}B < 1页，BSS 页号不变，'
                       f'重定位已随位移修正）')
-
-
-def _inject_reuse_string(e, name: str):
-    """S0：复用 .dynstr 里未被引用的槽位，文件大小完全不变。
-
-    返回 (新内容, 说明) 或 None。
-    """
-    raw = S0_SHORT_NAME.encode('ascii') + b'\0'
-    slots = _unused_dynstr_slots(e)
-    # 槽位长度必须正好等于 raw（覆盖后不能留残字节，也不能溢出到下个串）
-    cand = [s for s in slots if s[1] + 1 == len(raw)]
-    if not cand:
-        return None
-    # 优先挑 'LIBC'（GNU hash 占位符，语义上最安全）
-    cand.sort(key=lambda s: (s[2] != 'LIBC', s[0]))
-    off, _, txt = cand[0]
-
-    ents = e.dyn_entries()
-    nulls = [o for o, t, _ in ents if t == DT_NULL]
-    if len(nulls) < 2:
-        # 需要 2 个空槽：DT_NEEDED + 结尾 DT_NULL
-        return None
-
-    d = e.d
-    ds = e.sec.get('.dynstr')
-    str_off = ds['off'] if ds else e.offset_of(
-        next(v for _, t, v in ents if t == DT_STRTAB))
-    d[str_off + off:str_off + off + len(raw)] = raw
-
-    # 用第一个 DT_NULL 写 DT_NEEDED（后面还有 DT_NULL 收尾）
-    _set_dyn_entry(e, nulls[0], DT_NEEDED, off)
-    # STRSZ 不变（没扩 dynstr）
-
-    # 同步 .dynstr 段头？内容长度没变，不用动。
-    return bytes(d), f'S0 复用空槽（文件不变，槽位 {txt!r}→{S0_SHORT_NAME!r}）'
 
 
 def _inject_bss_safe(e, name: str, raw_name: bytes):
@@ -1237,9 +1154,10 @@ def inject(data: bytes, name: str):
     #   · .dynamic 里若没有空槽，复用 PT_DYNAMIC 指的那张表 —— 但要有 2 个空槽
     #     （DT_NEEDED + DT_NULL）。没有就走 S4。
     # 结果：文件大小不变、PT_LOAD 不变、p_filesz 不变 → **内存布局零影响**。
-    _s0 = _inject_reuse_string(e, name)
-    if _s0 is not None:
-        return _s0
+    # ⚠️⚠️ 2026-12-19：**S0 已下线**（不再调 _inject_reuse_string）——
+    #    它写死 'a.so' 而 APK 里只有 libnc.so → 真机 load 失败。
+    #    原来走 S0 的 so 现在走下面的 S6（+121~992 B）。
+    #    详见 S0_SHORT_NAME 那段注释。
 
     # ── S6：新增 PT_LOAD，现有段一个字节不改（BSS 零位移）────────────
     #
