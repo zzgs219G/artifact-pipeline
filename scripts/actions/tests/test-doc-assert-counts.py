@@ -102,7 +102,17 @@ def run_count(path):
     for pat in (r'通过 (\d+)', r'(\d+) 通过', r'(\d+) assertions'):
         m = re.findall(pat, out)
         if m:
-            return int(m[-1])
+            n = int(m[-1])
+            # ⚠️ 2026-12-19 修：**整场测试因为缺依赖全被 skip** 时，
+            # 输出是「结果: 0 通过, 0 失败, 2 跳过」→ m[-1] 取到 0，
+            # 于是与文档写 27 对不上 → 判红。本机没 NDK 时
+            # test-guard-strict-compile.sh 正是这样（27 项全跳），
+            # 于是这条断言**长期假红**（"本地红、CI 绿" → 久了没人看红）。
+            # 判据：数为 0 **且** 输出里有「跳过」→ 当成「测不出来」（返回
+            # None → 上层打印 ⏭ 跳过并念原因），不是判红。
+            if n == 0 and '跳过' in out:
+                return None
+            return n
     return None
 
 
