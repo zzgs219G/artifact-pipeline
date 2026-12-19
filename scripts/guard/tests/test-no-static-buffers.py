@@ -23,7 +23,8 @@
 ═══════════════════════════════════════════════════════════════════════
 判据（只对【可变】的 static，`static const` 常量表不算）
 ═══════════════════════════════════════════════════════════════════════
-  T1 全文件没有「文件级 static 可变变量」（唯一例外：_Thread_local 指针）
+  T1 全文件没有「文件级 static 可变变量」（零例外）
+  T1b 未用 _Thread_local/__thread（Android 走 emutls → abort@plt → T9 红）
   T2 三个已消除的静态块/表不得复活（env_crc32_table / env_crc32_ready /
      g_lr_bounds / g_trap_ctx / cached 在 env_hw_crc_ok 里）
   T3 lr_probe 的 bounds 是栈上的局部（不是全局）
@@ -108,15 +109,34 @@ def main():
     text = open(SRC, encoding='utf-8').read()
     lines = strip_comments_keep_lines(text)
 
-    # ── T1 文件级 static 可变变量：只允许 _Thread_local 那一处 ─────────
+    # ── T1 文件级 static 可变变量：**一个都不许有**（2026-12-19 起无例外）──
+    #
+    # 原先唯一例外是 `_Thread_local trap_ctx_t *tls_trap_ctx`（09→12-17）。
+    # 2026-12-19 改成 SA_SIGINFO + si_value 之后，**连 TLS 也不要了**：
+    #   ① Android 上 `_Thread_local` 走 emutls（`__emutls_get_address` /
+    #      `emutls_init`），而 emutls 的代码里调 `abort()` →
+    #      给 libnc.so 加了 `abort@plt`（PLT 软目标）→ T9 变红
+    #      （2026-12-17 引入，12-19 才发现；T9 的判据是 `nm -D -u` 里
+    #      不许出现 abort 等四个桩）
+    #   ② emutls 还带来 `emutls_init_once.once` / `emutls_key_created`
+    #      两个 .bss —— 与「去 .bss 静态状态」的初衷自相矛盾
+    # 现在 ctx 指针随信号走 `si_value`（由内核从 `rt_tgsigqueueinfo` 的
+    # `siginfo_t` 原样带给 handler），不需要任何存储。
     hits = find_static_vars(lines)
-    violations = [(n, t) for n, t in hits if '_Thread_local' not in t]
-    if violations:
-        for n, t in violations:
+    if hits:
+        for n, t in hits:
             bad(f"T1 L{n} 出现文件级 static 可变变量（信息泄露面）: {t}")
     else:
-        ok("T1 无文件级 static 可变变量（唯一的 static 是 _Thread_local 指针，"
-           "挂 TLS 不落 .bss；函数返回即置 NULL）")
+        ok("T1 无文件级 static 可变变量（连 _Thread_local 都没有 —— "
+           "ctx 指针走 SA_SIGINFO 的 si_value，零存储）")
+
+    # ── T1b 不许再用 _Thread_local（会拉 emutls → abort@plt → T9 红）───
+    tl = [l for l in lines if '_Thread_local' in l or '__thread' in l]
+    if tl:
+        bad("T1b 又出现 _Thread_local/__thread —— Android 上它走 emutls，"
+            "emutls 调 abort() 会给产物加 abort@plt（T9 判据）: " + tl[0][:90])
+    else:
+        ok("T1b 未用 _Thread_local/__thread（不拉 emutls，产物里没有 abort@plt）")
 
     # ── T2 已消除的静态表/块不得复活 ────────────────────────────────
     code = '\n'.join(lines)

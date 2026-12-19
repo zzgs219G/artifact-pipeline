@@ -529,22 +529,35 @@ typedef struct {
  *   ③ env_crc32_table → 不存表，按位算（见下方 env_crc32 注）
  *   ④ env_hw_crc_ok 的 cached → 去掉（getauxval 走 VDSO，本就很便宜）
  *
- * ⚠️ ① 有一处**必然残留**：信号 handler 的签名固定 `void (*)(int)`，
- *    没有 data 参数 —— handler 拿不到 ctx 指针。唯一出路是「线程局部
- *    指针」：挂 TLS（.tbss）而不是 .bss，且函数返回即置 NULL（不再
- *    常驻）。这已是能做到的上限，如实记在这里 —— 它不是「零状态」。
+ * ⚠️ ① 2026-12-19 改：**连 TLS 也不要了** —— 用 `SA_SIGINFO` + `si_value`
+ *    把 ctx 指针随信号送进 handler（`rt_tgsigqueueinfo` 是带 siginfo 的
+ *    tgkill）。于是本文件**零可变静态状态**（连 _Thread_local 都没有）。
+ *
+ *    为什么换掉 _Thread_local（上一个版本）：Android 上它走 emutls
+ *    运行时（`__emutls_get_address` / `emutls_init`），而 emutls 的代码
+ *    里调 `abort()` → 给 libnc.so 凭空加了 `abort@plt` 这个**PLT 软目标**
+ *    （改 4 字节就能废一片调用）。T9「kill 链无 PLT 软目标」因此变红
+ *    （2026-12-17 引入，12-19 发现）。
+ *    另外 emutls 还带 `emutls_init_once.once` / `emutls_key_created`
+ *    两个 .bss —— 与「去 .bss 静态状态」的初衷自相矛盾。
+ *
+ *    `si_value` 是 `siginfo_t` 的一部分，由内核在投递时原样带给 handler
+ *    （`SI_QUEUE` 路径），不走任何全局/线程存储。
  * ⚠️ 例外【如实保留】：`static const` 常量表（ports[]/masks[]/hooks[]）
  *    在 .rodata、不可变，留着 —— 判据是「可变」二字，不是「static」。
  * ⚠️ 并发：trap_probe / lr_probe 都串行调用，状态已全在栈上 → 无共享。
  * ⚠️ noinline / 内联 svc 等纪律不变（与「状态放哪」正交）。
  */
 
-static _Thread_local trap_ctx_t *tls_trap_ctx = NULL;
-
-static void env_trap_handler(int sig) {
-    trap_ctx_t *ctx = tls_trap_ctx;
+/* handler 的 ctx 从 `si->si_value.sival_ptr` 拿（`SA_SIGINFO` 签名）。
+ * 为什么不用 `void (*)(int)`：那个签名没有 data 参数（只能靠全局/TLS 传
+ * 指针或 ctx 是固定地址）；`SA_SIGINFO` 让内核把 `si_value` 原样送进来。 */
+static void env_trap_handler(int sig, siginfo_t *si, void *uc) {
+    trap_ctx_t *ctx;
     (void)sig;
-    if (ctx == NULL) return;      /* 见下方装 handler 的顺序：NULL 不该出现 */
+    (void)uc;
+    ctx = (trap_ctx_t *)(si ? si->si_value.sival_ptr : NULL);
+    if (ctx == NULL) return;      /* 不该出现：发出去的一定带了指针 */
     ctx->handler_ran = 1;
     siglongjmp(ctx->env, 1);
 }
@@ -552,6 +565,7 @@ static void env_trap_handler(int sig) {
 static void *env_trap_thread(void *arg) {
     int *out = (int *)arg;
     struct sigaction sa, old;
+    siginfo_t si;
     long pid, tid;
     int jumped;
     /* ★ 状态在【线程栈】上：线程 join 后即消失，不落 .bss */
@@ -559,17 +573,25 @@ static void *env_trap_thread(void *arg) {
 
     memset(&ctx, 0, sizeof(ctx));
     ctx.handler_ran = 0;
-    tls_trap_ctx = &ctx;          /* handler 靠 thread_local 拿到它（见上注） */
 
     memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = env_trap_handler;
+    /* SA_SIGINFO：handler 拿 (sig, siginfo_t*, ucontext*) 三参 →
+     * ctx 指针随 si_value 一起送进来（不改任何全局/TLS） */
+    sa.sa_sigaction = env_trap_handler;
     sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0;
+    sa.sa_flags = SA_SIGINFO;
     if (sigaction(SIGTRAP, &sa, &old) != 0) {
         *out = -1;                      /* 装不上 handler → skip，不判 */
-        tls_trap_ctx = NULL;
         return NULL;
     }
+
+    /* 随信号送出去的 payload：si_value.sival_ptr = &ctx（栈上这个）。
+     * 只有 SI_QUEUE 路径会把 si_value 原样带给 handler——
+     * 所以发信号必须用 rt_tgsigqueueinfo，不能用 tgkill 或 kill。 */
+    memset(&si, 0, sizeof(si));
+    si.si_signo = SIGTRAP;
+    si.si_code = SI_QUEUE;
+    si.si_value.sival_ptr = (void *)&ctx;
 
     jumped = sigsetjmp(ctx.env, 1);
     if (jumped == 0) {
@@ -577,18 +599,17 @@ static void *env_trap_thread(void *arg) {
         pid = env_raw_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0);
         tid = env_raw_syscall(__NR_gettid, 0, 0, 0, 0, 0, 0);
         if (pid > 0 && tid > 0) {
-            (void)env_raw_syscall(__NR_tgkill, pid, tid, SIGTRAP, 0, 0, 0);
+            (void)env_raw_syscall(__NR_rt_tgsigqueueinfo,
+                                  pid, tid, SIGTRAP, (long)&si, 0, 0);
         }
         /* 走到这里说明没 longjmp 回来 —— 信号被别处消化了 */
         sigaction(SIGTRAP, &old, NULL);
         *out = 1;
-        tls_trap_ctx = NULL;
         return NULL;
     }
 
     sigaction(SIGTRAP, &old, NULL);
     *out = ctx.handler_ran ? 0 : 1;
-    tls_trap_ctx = NULL;
     return NULL;
 }
 
