@@ -187,6 +187,30 @@ jobs:
             echo "⚠️ 没有 cargo → 跳过（T16 会 skip 并明示走纯 Python）"
           fi
 
+      # 2026-12-19：编 zipformat（zip-format.py 的 Rust 核心）。
+      # 不编也不会红 —— T11 会 skip 并明示「走纯 Python」，但那等于 CI 上
+      # 从没验过 Rust 那份实现。ubuntu-latest 自带 Rust。
+      # 2026-12-19：编 axmlcore（axml_edit.py 的 Rust 核心）。
+      # 不编也不会红 —— T16 会 skip 并明示「走纯 Python」，但那等于 CI 上
+      # 从没验过 Rust 那份实现。ubuntu-latest 自带 Rust。
+      - name: 编译 axmlcore（Rust AXML 结构读写核心）
+        if: steps.scope.outputs.code == 'true'
+        run: |
+          if command -v cargo >/dev/null 2>&1; then
+            bash scripts/uncheck/build-axmlcore.sh
+          else
+            echo "⚠️ 没有 cargo → 跳过（T16 会 skip 并明示走纯 Python）"
+          fi
+
+      - name: 编译 zipformat（Rust ZIP 底层核心）
+        if: steps.scope.outputs.code == 'true'
+        run: |
+          if command -v cargo >/dev/null 2>&1; then
+            bash scripts/lib/build-zipformat.sh
+          else
+            echo "⚠️ 没有 cargo → 跳过（T11 会 skip 并明示走纯 Python）"
+          fi
+
       - name: 文档路径有效性（改文档必跑）
         if: steps.scope.outputs.docs == 'true'
         run: python3 scripts/actions/tests/test-docs-paths.py
@@ -288,18 +312,6 @@ jobs:
       #    （它测的是二进制 AXML 改写，合成夹具没有意义）。
       #    仓库里不存 APK 样本，所以这里从 artifacts 目录找；没有就明说跳过，
       #    不静默绿 —— 「跳过了什么」必须打出来。
-      # 2026-12-19：编 axmlcore（axml_edit.py 的 Rust 核心）。
-      # 不编也不会红 —— T16 会 skip 并明示「走纯 Python」，但那等于 CI 上
-      # 从没验过 Rust 那份实现。ubuntu-latest 自带 Rust。
-      - name: 编译 axmlcore（Rust AXML 结构读写核心）
-        if: steps.scope.outputs.code == 'true'
-        run: |
-          if command -v cargo >/dev/null 2>&1; then
-            bash scripts/uncheck/build-axmlcore.sh
-          else
-            echo "⚠️ 没有 cargo → 跳过（T16 会 skip 并明示走纯 Python）"
-          fi
-
       - name: AXML 改写（34 断言，含 add-provider）
         if: steps.scope.outputs.code == 'true'
         run: |
@@ -379,18 +391,6 @@ jobs:
       # ZIP 格式（2026-12-13）：partial-reuse / zip-reuse 各写一份 ZIP 底层序列化
       # （10 个重复块）。★ 重点覆盖 find_eocd —— comment 里可以有假 EOCD 签名，
       # 朴素 rfind 会命中（两个脚本历史实现都这么写的）。
-      # 2026-12-19：编 zipformat（zip-format.py 的 Rust 核心）。
-      # 不编也不会红 —— T11 会 skip 并明示「走纯 Python」，但那等于 CI 上
-      # 从没验过 Rust 那份实现。ubuntu-latest 自带 Rust。
-      - name: 编译 zipformat（Rust ZIP 底层核心）
-        if: steps.scope.outputs.code == 'true'
-        run: |
-          if command -v cargo >/dev/null 2>&1; then
-            bash scripts/lib/build-zipformat.sh
-          else
-            echo "⚠️ 没有 cargo → 跳过（T11 会 skip 并明示走纯 Python）"
-          fi
-
       - name: ZIP 格式原语（含 comment 假 EOCD 回归）
         if: steps.scope.outputs.code == 'true'
         run: python3 scripts/lib/tests/test_zip_format.py
