@@ -176,6 +176,12 @@ jobs:
           nox-ref: main
 
       # ── Rust cargo 缓存（2026-12-19）────────────────────────────────
+      # ⚠️ key 必须带 **源码** hash（src/lib.rs 等）不只是 Cargo.lock ——
+      #    `actions/cache` 的 key **一旦写入就不可变**：key 不变 → 它不会
+      #    存新内容 → 恢复的始终是第一次那份（当时的 path 里还没有 .so/.stamp）
+      #    → build-*.sh 的哈希命中逻辑永不生效。实测：run 50490823200 里
+      #    key 没变 → 仍重编 3.24s，末尾 "Cache saved with key: …" 同 key。
+      #    源码变 → key 变 → 存新缓存（含 .so + .stamp）。
       # 为什么：三个 Rust 核心冷编要 ~11s（injectneeded 单独 10.19s，因为它
       # 的依赖要首编；后两个复用 target 只要 0.37/0.17s）。cache 命中后
       # 三个都只有「没变就不重编」的秒级开销。
@@ -198,7 +204,7 @@ jobs:
             scripts/lib/libzipformat.so
             scripts/lib/libzipformat.so.stamp
             ~/.cargo/registry
-          key: cargo-target-${{ runner.os }}-${{ hashFiles('scripts/repack/injectneeded/Cargo.lock', 'scripts/uncheck/axmlcore/Cargo.lock', 'scripts/lib/zipformat/Cargo.lock') }}
+          key: cargo-target-${{ runner.os }}-${{ hashFiles('scripts/repack/injectneeded/Cargo.lock', 'scripts/uncheck/axmlcore/Cargo.lock', 'scripts/lib/zipformat/Cargo.lock', 'scripts/repack/injectneeded/src/lib.rs', 'scripts/uncheck/axmlcore/src/lib.rs', 'scripts/lib/zipformat/src/lib.rs', 'scripts/repack/injectneeded/Cargo.toml', 'scripts/uncheck/axmlcore/Cargo.toml', 'scripts/lib/zipformat/Cargo.toml') }}
           restore-keys: |
             cargo-target-${{ runner.os }}-
 
@@ -1390,7 +1396,7 @@ jobs:
             scripts/lib/libzipformat.so
             scripts/lib/libzipformat.so.stamp
             ~/.cargo/registry
-          key: cargo-target-${{ runner.os }}-${{ hashFiles('scripts/repack/injectneeded/Cargo.lock', 'scripts/uncheck/axmlcore/Cargo.lock', 'scripts/lib/zipformat/Cargo.lock') }}
+          key: cargo-target-${{ runner.os }}-${{ hashFiles('scripts/repack/injectneeded/Cargo.lock', 'scripts/uncheck/axmlcore/Cargo.lock', 'scripts/lib/zipformat/Cargo.lock', 'scripts/repack/injectneeded/src/lib.rs', 'scripts/uncheck/axmlcore/src/lib.rs', 'scripts/lib/zipformat/src/lib.rs', 'scripts/repack/injectneeded/Cargo.toml', 'scripts/uncheck/axmlcore/Cargo.toml', 'scripts/lib/zipformat/Cargo.toml') }}
           restore-keys: |
             cargo-target-${{ runner.os }}-
 
