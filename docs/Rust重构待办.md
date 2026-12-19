@@ -199,3 +199,59 @@ python3 scripts/dev/rust-status.py --quiet  # 只一行 rust/fallback + 退出�
 ①②③ 已落地后的下一轮候选清单、第 0 步验证纪律、审核闸门写在
 `docs/Rust重构-下轮候选-待审.md`。**下一任 AI 必须先审核那份文件再动手**——
 尤其「第 0 步：先验证已有的 3 个」未完成前，不新增第 4 个 crate。
+
+（2026-12-19 晚：候选 ①② 已按该文件执行完 —— `axml-read.py` 接 axmlcore、
+`keep-sig-block.py` 接 zip_format，提交 `a8a8a77`。③④ 未动。）
+
+---
+
+## 8. ⚠️ 性能待办：ctypes 的 `_buf(data)` 每次整块拷贝 → Rust 路径反而更慢
+
+**2026-12-19 实测（用户问「改成 rust 速度会更慢吗」→ 量了，答案是是的）**：
+
+14 KB manifest / 70 个元素（`scripts/样本.apk`），关掉/打开 Rust 后端各跑 20 轮：
+
+| 操作 | Rust | 纯 Python | 比 |
+|---|---:|---:|---:|
+| `iter_chunks` | 0.096 ms | 0.056 ms | 1.7× |
+| `read_string_pool` | 0.423 ms | 0.186 ms | 2.3× |
+| `iter_start_elements` | 0.593 ms | 0.197 ms | **3.0×** |
+| 合计 / 轮 | 0.0213 s / 20 轮 | 0.0103 s / 20 轮 | **2.07×** |
+
+**Rust 慢约 2 倍。** 根因**不是 Rust 算得慢**，是 ctypes 胶水层：
+
+```python
+# scripts/uncheck/axmlcore.py（三个核心都有同样的 _buf）
+def _buf(b):
+    return (ctypes.c_ubyte * n).from_buffer_copy(b)   # ← 每调一次 C 就拷整块 data
+```
+
+`axml_read.iter_start_elements` 的 Rust 路径**每个元素调一次 `read_attrs_full`**
+→ **70 次 × 14 KB 拷贝**。实测单次拷贝 14 KB = 0.0018 ms，而 C 函数本身
+0.003 ms 量级 —— **拷贝比干活还贵**。
+
+（顺带量到：换零拷贝传参 `ctypes.c_char_p(data)`/`from_buffer` 只省 ~15~20%
+（0.0033 → 0.0028 ms/次）。**大头不是「拷贝方式」而是「每调一次拷一遍全量」**。）
+
+### 影响面（三个 Rust 核心对照）
+
+| 核心 | 有没有这个问题 |
+|---|---|
+| `axmlcore`（候选① 接的） | ⚠️ **有**，且在**热路径**（每个元素一次 `_buf(data)`） |
+| `zipformat` | ⚠️ 有，但**每个包只调一次**（`read_eocd_summary` / `build_lfh` / `build_cd`）→ 影响可忽略 |
+| `injectneeded` | 同上；`Elf` 构造时拷一次后走 `self._b` 缓存 → 影响可忽略 |
+
+### 建议的修法（**未做，等用户决定**）
+
+| 方案 | 做法 | 代价 |
+|---|---|---|
+| **A（推荐）** | 把 `_buf(data)` **提到循环外**（`iter_start_elements` 循环里只拷一次），Rust 的 `axn_read_attrs` 收同一个指针 | 改 `axml_read.py` + `axmlcore.py` 各 ~5~10 行 |
+| B | 三个核心统一换零拷贝传参 | 改所有调用点；要管 buffer 生命周期 |
+| C | 不改，接受 2× 慢（理由：Rust 的收益是「有界解析 + newtype 类型保护」，不是速度） | 但这是**每次出包热路径**（每包解析 manifest 一次） |
+
+⚠️ **判据要说清**：Rust 那层的价值**从来不是性能**（`docs` 里也没这么写过），
+是"越界是 Result 不是静默短读"。所以 C 也有道理 —— **但要知道自己在选它**。
+
+⚠️ 若做 A：**别写成"性能断言"**（CI 会 flaky）；应断言「`iter_start_elements`
+里只构造一次 `_buf(data)`」这类**结构性判据**（比如给 `axmlcore._buf` 加计数，
+断言 ==1，再反向验证改回循环内 → 红）。
