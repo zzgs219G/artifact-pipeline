@@ -30,10 +30,28 @@ if ! command -v cargo >/dev/null 2>&1; then
 fi
 
 cd "$CRATE"
+
+# ── 源码哈希 stamp：源码没变就【跳过 cargo】（2026-12-19）────────────
+# 为什么需要：`actions/cache` 恢复的 target/ 文件 mtime 比刚 checkout 的源码
+# 【旧】→ cargo 判「源码更新了」→ 三个 crate 全部重编。CI 实测（run
+# 50489436155）：缓存 restored successfully 之后 injectneeded 仍编 7.57 s、
+# axmlcore 0.30 s、zipformat 0.13 s —— 缓存白做。
+# ⚠️ 不能靠 `touch target` 修：那把 mtime 刷到当前会让**源码真改过时也跳过
+#    重编**（实测：改 src/lib.rs + touch target → Finished 0.01s，产出旧 .so）。
+#    判据必须是**内容哈希**，不是 mtime。
+# 缓存命中路径：.so 与 stamp 一起进 cache（workflow 的 path 里列了它们）。
+STAMP="$OUT.stamp"
+H=$( { cat src/lib.rs Cargo.toml Cargo.lock; } | sha256sum | cut -d' ' -f1 )
+if [ -f "$OUT" ] && [ -f "$STAMP" ] && [ "$(cat "$STAMP")" = "$H" ]; then
+    echo "✅ $OUT 缓存命中（源码哈希一致，跳过编译；$(stat -c%s "$OUT") 字节）"
+    exit 0
+fi
+
 cargo build --release --locked 2>&1 | tail -6
 
 SO="target/release/libzipformat.so"
 [ -f "$SO" ] || { echo "✗ 编译完找不到 $SO" >&2; exit 1; }
 cp "$SO" "$OUT"
 chmod 755 "$OUT"
+printf '%s\n' "$H" > "$STAMP"
 echo "✅ $OUT  ($(stat -c%s "$OUT") 字节)"

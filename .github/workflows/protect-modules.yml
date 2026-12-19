@@ -191,6 +191,12 @@ jobs:
             scripts/repack/injectneeded/target
             scripts/uncheck/axmlcore/target
             scripts/lib/zipformat/target
+            scripts/repack/libinjectneeded.so
+            scripts/repack/libinjectneeded.so.stamp
+            scripts/uncheck/libaxmlcore.so
+            scripts/uncheck/libaxmlcore.so.stamp
+            scripts/lib/libzipformat.so
+            scripts/lib/libzipformat.so.stamp
             ~/.cargo/registry
           key: cargo-target-${{ runner.os }}-${{ hashFiles('scripts/repack/injectneeded/Cargo.lock', 'scripts/uncheck/axmlcore/Cargo.lock', 'scripts/lib/zipformat/Cargo.lock') }}
           restore-keys: |
@@ -1377,6 +1383,12 @@ jobs:
             scripts/repack/injectneeded/target
             scripts/uncheck/axmlcore/target
             scripts/lib/zipformat/target
+            scripts/repack/libinjectneeded.so
+            scripts/repack/libinjectneeded.so.stamp
+            scripts/uncheck/libaxmlcore.so
+            scripts/uncheck/libaxmlcore.so.stamp
+            scripts/lib/libzipformat.so
+            scripts/lib/libzipformat.so.stamp
             ~/.cargo/registry
           key: cargo-target-${{ runner.os }}-${{ hashFiles('scripts/repack/injectneeded/Cargo.lock', 'scripts/uncheck/axmlcore/Cargo.lock', 'scripts/lib/zipformat/Cargo.lock') }}
           restore-keys: |

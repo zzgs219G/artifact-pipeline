@@ -89,3 +89,8 @@ scripts/uncheck/libaxmlcore.so
 scripts/lib/zipformat/target/
 # 编译产物 .so（由 scripts/lib/build-zipformat.sh 生成，可再生产）
 scripts/lib/libzipformat.so
+
+# Rust 核心的源码哈希 stamp（2026-12-19；由 build-*.sh 生成，可再生产）
+# 内容 = src/lib.rs+Cargo.toml+Cargo.lock 的 sha256；与 .so 一起进 CI cache。
+# ⚠️ 与 .so 一样不进 git（改源码后必须重编才能更新它）。
+scripts/*/*.so.stamp
