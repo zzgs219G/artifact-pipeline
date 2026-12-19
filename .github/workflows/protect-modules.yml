@@ -191,6 +191,7 @@ jobs:
             scripts/repack/injectneeded/target
             scripts/uncheck/axmlcore/target
             scripts/lib/zipformat/target
+            ~/.cargo/registry
           key: cargo-target-${{ runner.os }}-${{ hashFiles('scripts/repack/injectneeded/Cargo.lock', 'scripts/uncheck/axmlcore/Cargo.lock', 'scripts/lib/zipformat/Cargo.lock') }}
           restore-keys: |
             cargo-target-${{ runner.os }}-
@@ -1376,6 +1377,7 @@ jobs:
             scripts/repack/injectneeded/target
             scripts/uncheck/axmlcore/target
             scripts/lib/zipformat/target
+            ~/.cargo/registry
           key: cargo-target-${{ runner.os }}-${{ hashFiles('scripts/repack/injectneeded/Cargo.lock', 'scripts/uncheck/axmlcore/Cargo.lock', 'scripts/lib/zipformat/Cargo.lock') }}
           restore-keys: |
             cargo-target-${{ runner.os }}-
