@@ -175,6 +175,26 @@ jobs:
           nox-source: 'true'   # so 层测试要 nox 源码形态
           nox-ref: main
 
+      # ── Rust cargo 缓存（2026-12-19）────────────────────────────────
+      # 为什么：三个 Rust 核心冷编要 ~11s（injectneeded 单独 10.19s，因为它
+      # 的依赖要首编；后两个复用 target 只要 0.37/0.17s）。cache 命中后
+      # 三个都只有「没变就不重编」的秒级开销。
+      # ⚠️ key 里带 Cargo.lock 的 hash：依赖版本变了 key 就变（不会用旧
+      #    依赖的 target 去编新锁定的版本）。
+      # ⚠️ restore-keys 兜底：Cargo.lock 变了也能拿到同一 OS 的旧缓存
+      #    （cargo 自己会只重编变了的 crate）。
+      - name: 缓存 cargo target（三个 Rust 核心）
+        if: steps.scope.outputs.code == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            scripts/repack/injectneeded/target
+            scripts/uncheck/axmlcore/target
+            scripts/lib/zipformat/target
+          key: cargo-target-${{ runner.os }}-${{ hashFiles('scripts/repack/injectneeded/Cargo.lock', 'scripts/uncheck/axmlcore/Cargo.lock', 'scripts/lib/zipformat/Cargo.lock') }}
+          restore-keys: |
+            cargo-target-${{ runner.os }}-
+
       # 2026-12-19：编 injectneeded（inject-needed.py 的 Rust 解析核心）。
       # 不编也不会红 —— T16 会 skip 并明示「走纯 Python」，但那等于 CI 上
       # 从没验过 Rust 那份实现。ubuntu-latest 自带 Rust。
@@ -1345,6 +1365,20 @@ jobs:
           #    工具链链有额外问题，不是 r29 本身。
           ndk-version: r29
           nox-source: 'false'
+
+      # ── Rust cargo 缓存（2026-12-19，与 test job 同一套）────────────
+      # 同一个 key：两个 job 共用一份缓存（target 产物是同 OS/同锁文件下的
+      # 确定性产物）。命中后 injectneeded 从 10.19s 降到秒级。
+      - name: 缓存 cargo target（三个 Rust 核心）
+        uses: actions/cache@v4
+        with:
+          path: |
+            scripts/repack/injectneeded/target
+            scripts/uncheck/axmlcore/target
+            scripts/lib/zipformat/target
+          key: cargo-target-${{ runner.os }}-${{ hashFiles('scripts/repack/injectneeded/Cargo.lock', 'scripts/uncheck/axmlcore/Cargo.lock', 'scripts/lib/zipformat/Cargo.lock') }}
+          restore-keys: |
+            cargo-target-${{ runner.os }}-
 
       # 2026-12-19：编三个 Rust 核心（injectneeded / axmlcore / zipformat）。
       # ⚠️ 这是**出包**那条路 —— 之前只在 test job 编了，所以 protect job
