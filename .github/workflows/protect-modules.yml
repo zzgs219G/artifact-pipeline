@@ -288,6 +288,18 @@ jobs:
       #    （它测的是二进制 AXML 改写，合成夹具没有意义）。
       #    仓库里不存 APK 样本，所以这里从 artifacts 目录找；没有就明说跳过，
       #    不静默绿 —— 「跳过了什么」必须打出来。
+      # 2026-12-19：编 axmlcore（axml_edit.py 的 Rust 核心）。
+      # 不编也不会红 —— T16 会 skip 并明示「走纯 Python」，但那等于 CI 上
+      # 从没验过 Rust 那份实现。ubuntu-latest 自带 Rust。
+      - name: 编译 axmlcore（Rust AXML 结构读写核心）
+        if: steps.scope.outputs.code == 'true'
+        run: |
+          if command -v cargo >/dev/null 2>&1; then
+            bash scripts/uncheck/build-axmlcore.sh
+          else
+            echo "⚠️ 没有 cargo → 跳过（T16 会 skip 并明示走纯 Python）"
+          fi
+
       - name: AXML 改写（34 断言，含 add-provider）
         if: steps.scope.outputs.code == 'true'
         run: |

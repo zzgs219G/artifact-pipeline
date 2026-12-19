@@ -79,3 +79,8 @@ simtest/
 scripts/repack/injectneeded/target/
 # 编译产物 .so（由 scripts/repack/build-injectneeded.sh 生成，可再生产）
 scripts/repack/libinjectneeded.so
+
+# Rust 构建产物（axmlcore：axml_edit.py 的 AXML 结构读写核心，2026-12-19）
+scripts/uncheck/axmlcore/target/
+# 编译产物 .so（由 scripts/uncheck/build-axmlcore.sh 生成，可再生产）
+scripts/uncheck/libaxmlcore.so

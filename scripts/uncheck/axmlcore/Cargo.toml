@@ -1,0 +1,19 @@
+[package]
+name = "axmlcore"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "axml_edit.py 的 Rust 核心：二进制 AXML 的字符串池/属性数组读写"
+
+[lib]
+name = "axmlcore"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+strip = "symbols"
+lto = true
+codegen-units = 1
+panic = "abort"

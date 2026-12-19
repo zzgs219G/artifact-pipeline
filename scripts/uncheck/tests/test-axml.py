@@ -408,6 +408,61 @@ def main():
     rc14b, out14, _ = run("get-app-name", f14)
     check("android:name 仍是 MyApp", "com.example.MyApp" in out14, out14)
 
+    print("[T16] Rust 核心 axmlcore")
+    # 2026-12-19：AXML 的结构读写层（StringPool / iter_chunks / read_attrs /
+    # find_application_element）有 Rust 版。判据：
+    #   a) Rust 后端真的在用（BACKEND == 'rust'）—— 没编出来不算失败，但必须说出来
+    #      （AGENTS §2.2：skip 的测试 = 没有这个测试 → 显式 skip 并念出原因）
+    #   b) Rust 与纯 Python 两条路径的 set_app_name / add_provider **逐字节一致**
+    #   c) Rust 的字符串池 serialize 与 Python 逐字节一致
+    import importlib.util as _ilu
+    _spec = _ilu.spec_from_file_location('_ae', AXML)
+    _AE = _ilu.module_from_spec(_spec)
+    _spec.loader.exec_module(_AE)
+    _AC = getattr(_AE, '_AC', None)
+    if _AC is None or getattr(_AC, 'BACKEND', None) != 'rust':
+        print("  ⏭️ 跳过 T16：libaxmlcore.so 未编出（走纯 Python）—— "
+              "跑 bash scripts/uncheck/build-axmlcore.sh")
+    else:
+        _td2 = tempfile.mkdtemp(prefix="axmlrs-")
+        _a = os.path.join(_td2, "a.xml")
+        _b = os.path.join(_td2, "b.xml")
+        open(_a, "wb").write(original)
+        open(_b, "wb").write(original)
+        _AE.set_app_name(_a, "com.example.RsApp")
+        _keep = _AE._AC
+        _AE._AC = None
+        _AE.set_app_name(_b, "com.example.RsApp")
+        _AE._AC = _keep
+        check("T16a set_app_name Rust↔Python 逐字节一致",
+              open(_a, "rb").read() == open(_b, "rb").read())
+        # add_provider 同样
+        _c = os.path.join(_td2, "c.xml")
+        _d = os.path.join(_td2, "d.xml")
+        open(_c, "wb").write(original)
+        open(_d, "wb").write(original)
+        _AE.add_provider(_c, "com.example.RsProv", "com.example.rsauth")
+        _AE._AC = None
+        _AE.add_provider(_d, "com.example.RsProv", "com.example.rsauth")
+        _AE._AC = _keep
+        check("T16b add_provider Rust↔Python 逐字节一致",
+              open(_c, "rb").read() == open(_d, "rb").read())
+        # 字符串池 serialize 对拍
+        _poff = None
+        for (_t, _o, _h, _sz) in _AE.iter_chunks(original):
+            if _t == RES_STRING_POOL:
+                _poff = _o
+                break
+        _pr = _AC.StringPool(original, _poff)
+        _AE._AC = None
+        _pp = _AE.StringPool(original, _poff)
+        _AE._AC = _keep
+        check("T16c 字符串池 serialize 逐字节一致",
+              _pr.serialize() == _pp.serialize())
+        check("T16d 池字符串条数一致",
+              len(_pr.strings) == len(_pp.strings),
+              f"{len(_pr.strings)} vs {len(_pp.strings)}")
+
     print()
     if failures:
         print(f"失败 {len(failures)} 项: {failures}")

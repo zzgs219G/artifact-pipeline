@@ -92,12 +92,63 @@ class AxmlError(Exception):
     pass
 
 
+# ── Rust 核心（2026-12-19）───────────────────────────────────────────
+#
+# 二进制 AXML 的**结构读写层**（字符串池 / chunk 遍历 / 属性数组）有 Rust 版：
+# `scripts/uncheck/axmlcore/`，包装在 `scripts/uncheck/axmlcore.py`（ctypes）。
+#
+# 为什么：Python 的 `data[a:b]` 越界是**静默短读**；字符串池 `serialize()`
+# 要重算每个字符串 offset（算错 = 「格式对但语义错」）；UTF-8 池有**两个**
+# 长度前缀（字符数 + 字节数）写反池全错。
+#
+# ⚠️ 改写策略（set_app_name / add_provider / _rewrite / resourceId 升序插入）
+#    仍在 Python —— 那是业务判断。
+# ⚠️ 没有 libaxmlcore.so → `_AC.ENABLED=False` → 回落本文件原来的纯 Python
+#    实现（逐字节一致）。判据是 `ENABLED` 不是 `is not None`。
+_AC = None
+try:
+    import axmlcore as _AC  # noqa: E402  (同目录，script 执行时 sys.path[0] 就是它)
+except Exception:
+    try:
+        import importlib.util as _ilu
+        _p = __file__.rsplit('/', 1)[0] + '/axmlcore.py'
+        if __import__('os').path.isfile(_p):
+            _sp = _ilu.spec_from_file_location('_axmlcore', _p)
+            _mm = _ilu.module_from_spec(_sp)
+            _sp.loader.exec_module(_mm)
+            _AC = _mm
+    except Exception:
+        _AC = None
+
+
 # ───────────────────────── 字符串池 ─────────────────────────
 
 class StringPool:
     """AXML 字符串池：解析 + 追加（保持 UTF-8/UTF-16 原编码）。"""
 
     def __init__(self, data, off):
+        # 2026-12-19：有 Rust 就走 Rust 的字符串池（有界 + 逐字节一致的 encode）。
+        self._rs = None
+        if _AC is not None and getattr(_AC, 'ENABLED', False):
+            try:
+                self._rs = _AC.StringPool(data, off)
+            except Exception as exc:      # 含 _AC.AxmlErr
+                raise AxmlError(str(exc))
+            self.off = off
+            self.utf8 = self._rs.utf8
+            self.strcount = self._rs.strcount
+            self.stylecount = self._rs.stylecount
+            self.flags = self._rs.flags
+            self.strstart = self._rs.strstart
+            self.stylestart = self._rs.stylestart
+            self.chunk_size = self._rs.chunk_size
+            self.header_size = self._rs.header_size
+            self.base = self._rs.base
+            # ⚠️ `strings` 必须是 Python list —— 全文件几十处 `pool.strings[i]`
+            #    直接下标。所以这里从 Rust 取一份**快照**；`add()` 时两边同步。
+            self.strings = list(self._rs.strings)
+            self.offsets = []
+            return
         self.off = off
         (_ctype, hsize, size) = struct.unpack_from("<HHI", data, off)
         (strcount, stylecount, flags) = struct.unpack_from("<III", data, off + 8)
@@ -171,6 +222,8 @@ class StringPool:
             return bytes(out)
 
     def index_of(self, s):
+        if self._rs is not None:
+            return self._rs.index_of(s)
         for i, v in enumerate(self.strings):
             if v == s:
                 return i
@@ -178,6 +231,12 @@ class StringPool:
 
     def add(self, s):
         """追加字符串，返回索引。已存在则直接返回。"""
+        if self._rs is not None:
+            idx = self._rs.add(s)        # Rust 侧加（已存在则返回原索引）
+            if idx == len(self.strings):
+                self.strings.append(s)   # 双方同步
+            self.strcount = self._rs.strcount
+            return idx
         idx = self.index_of(s)
         if idx >= 0:
             return idx
@@ -188,6 +247,8 @@ class StringPool:
 
     def serialize(self):
         """重新序列化整个池（body + header）。"""
+        if self._rs is not None:
+            return self._rs.serialize()
         # 重算每个字符串的 offset（相对 data 区起点）
         datas = []
         offsets = []
@@ -230,6 +291,9 @@ def iter_chunks(data, start=8):
     从 0 开始遍历会被这个容器挡住，只看得到它自己
     （实测踩过：报「找不到字符串池」）。
     """
+    if _AC is not None and getattr(_AC, "ENABLED", False):
+        yield from _AC.iter_chunks(data, start)
+        return
     off = start
     n = len(data)
     while off + 8 <= n:
@@ -242,6 +306,9 @@ def iter_chunks(data, start=8):
 
 def find_application_element(data, pool):
     """找 <application> 的 START_ELEMENT，返回 (chunk_off, hsize, size, attr_start, attr_count)。"""
+    if _AC is not None and getattr(_AC, "ENABLED", False) and \
+            getattr(pool, "_rs", None) is not None:
+        return _AC.find_application_element(data, pool._rs)
     for (ctype, off, hsize, size) in iter_chunks(data):
         if ctype != RES_XML_START_ELEMENT_TYPE:
             continue
@@ -255,6 +322,9 @@ def find_application_element(data, pool):
 
 def read_attrs(data, elem_off, hsize, attr_start, attr_count, attr_size):
     """读出一个 START_ELEMENT 的所有属性，返回 [(ns, name, raw, type, data)]。"""
+    if _AC is not None and getattr(_AC, "ENABLED", False):
+        return _AC.read_attrs(data, elem_off, hsize, attr_start, attr_count,
+                              attr_size)
     out = []
     # 实测：chunk@5064 hsize=16 attrStart=20 →
     #   5064+20=5084 是错的（读到 ns=58），5064+16+20=5100 才对（ns=65）

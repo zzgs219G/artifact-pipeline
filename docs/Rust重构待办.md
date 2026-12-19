@@ -68,7 +68,13 @@
 
 ---
 
-## ② 第二优先：`scripts/uncheck/axml_edit.py`（861 行）
+## ② 第二优先：`scripts/uncheck/axml_edit.py`（861 行）—— ✅ 已完成（2026-12-19）
+
+> **已落地（2026-12-19）**：`scripts/uncheck/axmlcore/`（Rust crate）+ `axmlcore.py`（ctypes）+
+> `build-axmlcore.sh`。断言 +4（T16a–T16d：set_app_name / add_provider / 池 serialize /
+> 条数 —— 全是 Rust↔Python 逐字节对拍）。
+> 下面保留原始分析（判据 / 为什么）—— 作为「为什么做这个」的记录。
+
 
 **改二进制 AndroidManifest** —— 字符串池扩容 + 偏移重算 + 属性数组插入
 （给 `<application>` 加/改 `android:name`，或 `add_provider`）。
@@ -149,4 +155,4 @@
 - **Rust 是可选依赖**：没有 `cargo` 也能开发/测试（自动回落纯 Python，
   结果逐字节一致）。
 - **CI 的 ubuntu-latest 自带 Rust 1.100.x**；本地 Termux 需自己装。
-- 本待办**未动手**：2026-12-19 只是排查 + 落文档。
+- **进度（2026-12-19）**：① ✅ 已做、② ✅ 已做、③ ❌ 未做。
