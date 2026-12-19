@@ -871,7 +871,15 @@ static void g2_fail_variant(int variant) {
     /* 不可达（g2_kill_hard_N 是 noreturn） */
 }
 
-/* 兼容旧调用点：默认按最重类别处置。 */
+/* 兼容旧调用点：默认按最重类别处置。
+ * ⚠️ 2026-12-19：两个失败调用点现在都显式 `g2_fail_variant(G2_KILL_TAMPER)`
+ *    （见 g2_verify）→ 本函数**无调用点**，-Werror 报 unused-function。
+ *    用 __attribute__((unused)) 而不是删掉它：
+ *      · 它是「缺省 = 最重」这条纪律的**实体**（T3g-4 的判据就是 grep 这行）
+ *      · 将来新增的失败分支可以用它（忘了分级也不会静默降级）
+ *    ⚠️ 属性必须单独一行 —— T3g-4 的 grep 要匹配
+ *       `static void g2_fail(void) { g2_fail_variant(G2_KILL_TAMPER)` 这一行。 */
+__attribute__((unused))
 static void g2_fail(void) { g2_fail_variant(G2_KILL_TAMPER); }
 
 /* ═══════════════════════ 校验主逻辑 ═══════════════════════ */
