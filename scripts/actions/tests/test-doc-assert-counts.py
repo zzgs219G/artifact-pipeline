@@ -158,12 +158,19 @@ def main():
         fs = open(DOC_FLOW, encoding='utf-8').read()
         for m in FLOW_LINE.finditer(fs):
             path, line = m.group(1), m.group(2)
-            nums = [int(a or b) for a, b in FLOW_NUM.findall(line)]
-            for n in nums:
+            # 条件数字（2026-12-19 补）：流程文档里也有「环境不同数不同」的，
+            # 如 test-sig-verify.sh：本地 4 项（有真 APK）、CI 上 0 条（无 APK
+            # → 自跳过）。判据与 AGENTS 那段一致：主值 **或** 条件值都算过。
+            # ⚠️ 之前只对 AGENTS 做条件枚举、流程文档传 [] → 这类行必红。
+            for mm in FLOW_NUM.finditer(line):
+                n = int(mm.group(1) or mm.group(2))
+                tail = line[mm.end():mm.end() + 90]
+                alt = ([int(x) for x in COND_NUM.findall(tail)]
+                       if COND_ANY.search(tail) else [])
                 if nflow == 0:
                     print('═══ docs/流程文档.md 套件表里抄的「N 项/断言」═══')
                 nflow += 1
-                check_one(path, n, [], '流程文档')
+                check_one(path, n, alt, '流程文档')
         if nflow == 0:
             print('═══ docs/流程文档.md 套件表：0 处数字（可能改了写法）═══')
 
