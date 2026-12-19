@@ -18,6 +18,7 @@
 #
 # 依赖：cargo（rustc >= 1.85）。**零第三方 crate**（纯 std）。
 set -euo pipefail
+SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"  # 绝对路径（下面会 cd）
 cd "$(dirname "$0")/../.."
 ROOT=$(pwd)
 CRATE="$ROOT/scripts/lib/zipformat"
@@ -41,7 +42,17 @@ cd "$CRATE"
 #    判据必须是**内容哈希**，不是 mtime。
 # 缓存命中路径：.so 与 stamp 一起进 cache（workflow 的 path 里列了它们）。
 STAMP="$OUT.stamp"
-H=$( { cat src/lib.rs Cargo.toml Cargo.lock; } | sha256sum | cut -d' ' -f1 )
+# ⚠️ 哈希必须覆盖 **src/ 下全部文件**（`src/*.rs` + 子目录 + 以后新增的），
+#    不能只 `cat src/lib.rs` —— 2026-12-19 实测：新增 `src/extra.rs` 哈希没变
+#    → 缓存命中跳过编译 → 只会编出旧 .so。
+#    `find -type f | sort` 排序保证稳定（目录遍历顺序不保证）。
+# ⚠️ 哈希还要覆盖 **工具链版本 + 本脚本自身**（2026-12-19 补）：
+#    · rustc 版本变了（runner 镜像升级）→ 旧 .so 是旧编译器产物；
+#    · 脚本自身改（加编译 flag / 改哈希算法）→ 哈希算法都不对。
+#    ⚠️ 不能只 hash `rustc --version` 的**文本**：它含日期能变但语义不变
+#       （没事），但**不能用 `--version` 的输出做 key 而不存在**——这里
+#       只是把它的 hash 拧进 H，宁可多编一次。
+H=$( { find src -type f | sort | while read -r f; do cat "$f"; done; cat Cargo.toml Cargo.lock; rustc --version; cat "$SELF"; } | sha256sum | cut -d' ' -f1 )
 if [ -f "$OUT" ] && [ -f "$STAMP" ] && [ "$(cat "$STAMP")" = "$H" ]; then
     echo "✅ $OUT 缓存命中（源码哈希一致，跳过编译；$(stat -c%s "$OUT") 字节）"
     exit 0

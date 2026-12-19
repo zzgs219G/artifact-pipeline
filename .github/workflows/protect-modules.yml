@@ -204,7 +204,7 @@ jobs:
             scripts/lib/libzipformat.so
             scripts/lib/libzipformat.so.stamp
             ~/.cargo/registry
-          key: cargo-target-${{ runner.os }}-${{ hashFiles('scripts/repack/injectneeded/Cargo.lock', 'scripts/uncheck/axmlcore/Cargo.lock', 'scripts/lib/zipformat/Cargo.lock', 'scripts/repack/injectneeded/src/lib.rs', 'scripts/uncheck/axmlcore/src/lib.rs', 'scripts/lib/zipformat/src/lib.rs', 'scripts/repack/injectneeded/Cargo.toml', 'scripts/uncheck/axmlcore/Cargo.toml', 'scripts/lib/zipformat/Cargo.toml') }}
+          key: cargo-target-${{ runner.os }}-${{ hashFiles('scripts/repack/injectneeded/Cargo.lock', 'scripts/uncheck/axmlcore/Cargo.lock', 'scripts/lib/zipformat/Cargo.lock', 'scripts/repack/injectneeded/src/lib.rs', 'scripts/uncheck/axmlcore/src/lib.rs', 'scripts/lib/zipformat/src/lib.rs', 'scripts/repack/injectneeded/Cargo.toml', 'scripts/uncheck/axmlcore/Cargo.toml', 'scripts/lib/zipformat/Cargo.toml', 'scripts/repack/build-injectneeded.sh', 'scripts/uncheck/build-axmlcore.sh', 'scripts/lib/build-zipformat.sh') }}
           restore-keys: |
             cargo-target-${{ runner.os }}-
 
@@ -1396,7 +1396,7 @@ jobs:
             scripts/lib/libzipformat.so
             scripts/lib/libzipformat.so.stamp
             ~/.cargo/registry
-          key: cargo-target-${{ runner.os }}-${{ hashFiles('scripts/repack/injectneeded/Cargo.lock', 'scripts/uncheck/axmlcore/Cargo.lock', 'scripts/lib/zipformat/Cargo.lock', 'scripts/repack/injectneeded/src/lib.rs', 'scripts/uncheck/axmlcore/src/lib.rs', 'scripts/lib/zipformat/src/lib.rs', 'scripts/repack/injectneeded/Cargo.toml', 'scripts/uncheck/axmlcore/Cargo.toml', 'scripts/lib/zipformat/Cargo.toml') }}
+          key: cargo-target-${{ runner.os }}-${{ hashFiles('scripts/repack/injectneeded/Cargo.lock', 'scripts/uncheck/axmlcore/Cargo.lock', 'scripts/lib/zipformat/Cargo.lock', 'scripts/repack/injectneeded/src/lib.rs', 'scripts/uncheck/axmlcore/src/lib.rs', 'scripts/lib/zipformat/src/lib.rs', 'scripts/repack/injectneeded/Cargo.toml', 'scripts/uncheck/axmlcore/Cargo.toml', 'scripts/lib/zipformat/Cargo.toml', 'scripts/repack/build-injectneeded.sh', 'scripts/uncheck/build-axmlcore.sh', 'scripts/lib/build-zipformat.sh') }}
           restore-keys: |
             cargo-target-${{ runner.os }}-
 
