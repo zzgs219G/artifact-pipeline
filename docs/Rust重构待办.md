@@ -152,6 +152,35 @@
 
 ---
 
+## 5b. 怎么知道有没有效果（2026-12-19 用户问）
+
+⚠️ **「结果对不对」看不出差别** —— Rust 与纯 Python 逐字节一致（那是刻意的）。
+所以「有没有效果」问的是**哪条路径在跑** = 看 `BACKEND`：
+
+```bash
+python3 scripts/dev/rust-status.py          # 一条命令，3/3 走 Rust 才算齐
+python3 scripts/dev/rust-status.py --json   # 机器可读
+python3 scripts/dev/rust-status.py --quiet  # 只一行 rust/fallback + 退出码
+```
+
+| 判据 | 说明 |
+|---|---|
+| `BACKEND == 'rust'` | 走 Rust（有界解析 + `FileOff`/`VirtAddr` newtype + 按字段名写） |
+| `BACKEND == 'python'` | 回落纯 Python（结果一样，只是没那层保护） |
+
+**还有两处要看**：
+
+1. **CI 的 test job** → 三个 `编译 <name>` step 是否 `success` + 对应 T16/T11
+   断言是否绿（`gh api repos/.../actions/runs/<id>/jobs -q
+   '.jobs[0].steps[]|"\(.conclusion) \(.name)"'`）。缺 `.so` 时那条断言
+   会 **skip 并念出原因**（不是假绿 —— 见 `AGENTS.md` §3 的 skip 纪律）。
+2. **CI 的 protect job（真出包）** → 2026-12-19 之前**没编**这三个 Rust 核心
+   （只在 test job 编了）→ 出包走的是纯 Python。**已补**（protect job 的
+   工具链准备之后加了同一段编译）。
+
+⚠️ **本地有 .so ≠ CI 也有**：本地编出来的 `.so` 不进 git（`.gitignore`），
+   CI 上要靠 `build-*.sh` 现场编。
+
 ## 6. 边界（如实）
 
 - **体积代价**：nox 侧实测 `libnoxlock.so` 370,144 B（压缩后 ~190KB），

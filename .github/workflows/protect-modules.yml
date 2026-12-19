@@ -1346,6 +1346,23 @@ jobs:
           ndk-version: r29
           nox-source: 'false'
 
+      # 2026-12-19：编三个 Rust 核心（injectneeded / axmlcore / zipformat）。
+      # ⚠️ 这是**出包**那条路 —— 之前只在 test job 编了，所以 protect job
+      #    里的 inject-needed.py / axml_edit.py / zip-format.py 走的还是
+      #    纯 Python（Rust 那份只有 test 验过，出包没用上）。
+      #    编出来 → 出包时走 Rust（有界解析 + newtype）。
+      #    没 cargo/编译失败 → 脚本自动回落纯 Python（结果逐字节一致，不会失败）。
+      - name: 编译 Rust 核心（injectneeded / axmlcore / zipformat）
+        run: |
+          set -euo pipefail
+          if command -v cargo >/dev/null 2>&1; then
+            bash scripts/repack/build-injectneeded.sh
+            bash scripts/uncheck/build-axmlcore.sh
+            bash scripts/lib/build-zipformat.sh
+          else
+            echo "⚠️ 没有 cargo → 三个 Rust 核心都不编（出包走纯 Python，结果一致）"
+          fi
+
       # ── Amice bundle（obfuscate 或 vmp 任一勾选时）───────────────────
       # 混淆与 VMP 都是编译期 LLVM pass，需要 bundle 里的 libamice.so +
       # host libLLVM.so。后者官方 NDK 不带（实测 find $NDK -name libLLVM* 为空），
