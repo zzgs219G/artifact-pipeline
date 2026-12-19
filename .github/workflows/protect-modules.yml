@@ -175,6 +175,18 @@ jobs:
           nox-source: 'true'   # so 层测试要 nox 源码形态
           nox-ref: main
 
+      # 2026-12-19：编 injectneeded（inject-needed.py 的 Rust 解析核心）。
+      # 不编也不会红 —— T16 会 skip 并明示「走纯 Python」，但那等于 CI 上
+      # 从没验过 Rust 那份实现。ubuntu-latest 自带 Rust。
+      - name: 编译 injectneeded（Rust 解析核心）
+        if: steps.scope.outputs.code == 'true'
+        run: |
+          if command -v cargo >/dev/null 2>&1; then
+            bash scripts/repack/build-injectneeded.sh
+          else
+            echo "⚠️ 没有 cargo → 跳过（T16 会 skip 并明示走纯 Python）"
+          fi
+
       - name: 文档路径有效性（改文档必跑）
         if: steps.scope.outputs.docs == 'true'
         run: python3 scripts/actions/tests/test-docs-paths.py
@@ -261,18 +273,6 @@ jobs:
       # （pack_into('<QQ', ..., 0x1000, 0x1000)）把下一个程序头槽的 p_type
       # 覆盖成 0x1000，毁掉 EH_FRAME —— 影响 87/237 个真实 so，而单包真机
       # 跑通完全看不出来（只有 libjnidispatch 那个槽序恰好撞上才崩）。
-      # 2026-12-19：编 injectneeded（inject-needed.py 的 Rust 解析核心）。
-      # 不编也不会红 —— T16 会 skip 并明示「走纯 Python」，但那等于 CI 上
-      # 从没验过 Rust 那份实现。ubuntu-latest 自带 Rust。
-      - name: 编译 injectneeded（Rust 解析核心）
-        if: steps.scope.outputs.code == 'true'
-        run: |
-          if command -v cargo >/dev/null 2>&1; then
-            bash scripts/repack/build-injectneeded.sh
-          else
-            echo "⚠️ 没有 cargo → 跳过（T16 会 skip 并明示走纯 Python）"
-          fi
-
       - name: inject-needed DT_NEEDED 注入（64 断言，纯 stdlib + Rust 对拍）
         if: steps.scope.outputs.code == 'true'
         run: python3 scripts/repack/tests/test_inject_needed.py
