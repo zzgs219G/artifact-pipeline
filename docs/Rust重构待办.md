@@ -1,0 +1,147 @@
+# 消费方 Rust 重构待办（2026-12-19 立）
+
+> **一句话**：消费方有 3 块「按字节解析/改写二进制」的代码，和上游 nox 的
+> `noxlock`（2026-12-19 已接 Rust）同模。**按收益排，先做 ①，②③ 看 ① 的效果再说。**
+>
+> 本文只记录「**要不要做、做什么、判据是什么**」。实现方式参照 nox 的 noxlock，
+> 细节在 `../nox/AGENTS.md` §1.4 与 `../nox/docs/流程文档.md` §3.4。
+
+---
+
+## 0. 判据：什么值得搬、什么不值得
+
+沿用 noxlock 那条：**按字节解析二进制、偏移错一格会「静默产出错误产物」**的代码才值得。
+
+| 值得 | 不值得 |
+|---|---|
+| 解析/改写 ELF、AXML、ZIP 字段 | 调工具、拼参数、日志（`protect.sh` 4108 行 shell） |
+| 算 `sh_offset` / `p_filesz` / chunk size 这类偏移 | smali 文本改写（`anti-diff.py`） |
+| 「多写 4 字节就毁整份文件」的写操作 | HTTP 调网关（`trigger_build.py`） |
+| 已有「踩过坑」记录的地方 | 测试（要能改得快，Python 更合适） |
+
+**不为了「Rust 更快」而搬** —— 实测 RC4 300KB 只要 0.06s（nox 侧实测），
+性能不是理由。理由是**类型能挡掉「偏移/地址混用」那类 bug**。
+
+---
+
+## ① 第一优先：`scripts/repack/inject-needed.py`（1483 行）
+
+**给已编好的 `.so` 追加 `DT_NEEDED`** —— 第②层 so 加载兜底（dex 里不出现
+`loadLibrary("nc")`，靠 linker 把 `libnc.so` 带起）。
+
+### 为什么它第一
+
+它不只**读** ELF，还**原地改写**：改 `p_filesz` / `p_memsz` / `p_align`，
+写新 `PT_LOAD`，改 `.dynamic` / 段头，修指向 BSS 的 `adrp` 与重定位。
+**6 条教训全是「偏移算错 → 真机 SIGSEGV 或静默失效」**（
+`docs/变更历史/01-架构演进-2026-11.md:20`）：
+
+| 教训 | 后果 |
+|---|---|
+| `p_memsz` 用 `max(msz,fsz)` 把 BSS 吃掉了 | 真机 SIGSEGV |
+| 新数据压住 BSS 虚拟地址 | 真机 SIGSEGV |
+| 段名被抹掉时 `.dynamic` 段头不同步 | linker 报 invalid offset |
+| **BSS 位移跨页 → `.text` 里 `adrp` 失效** | 位移 ≥ 4096 必崩，且 `adrp` 是指令立即数，改不了 |
+| `p_align` 只写 8 字节，覆盖下一个程序头槽 | 毁掉 `.eh_frame`（`195a322`） |
+| 「拒绝注入」被当失败 | 整条流水线被 `set -e` 杀掉 |
+
+### 换成 Rust 的收益
+
+| 现在的风险 | Rust 侧怎么挡 |
+|---|---|
+| 文件偏移与虚拟地址都是 Python `int`，混用只能靠注释 | `FileOff(u64)` / `VirtAddr(u64)` / `ByteLen(u64)` 三个 newtype **互不可赋** |
+| 15 处 `d[a:b]` 切片沉默短读（越界不报错） | 有界 `read(off, len) -> Result` |
+| `p_vaddr + p_filesz` 算出来的地址被当文件偏移用（历史上踩过） | 类型不同 → **编译不过** |
+
+### 现状与判据
+
+- 已有安全网：`scripts/repack/tests/test_inject_needed.py`（**634 行**）。
+- 做法照 noxlock：**Rust 核心 + Python 薄壳 + 缺 `.so` 自动回落纯 Python**；
+  新增断言「Rust↔Python 逐字节对拍 + 缺 .so 时 skip 并明示原因」。
+- **不动**：注入策略（S1 复用已有字符串 / S2 原地空隙 / S3 追加文件尾 /
+  S5 小位移 / S6 新 PT_LOAD）—— 只搬「解析/写 ELF 的结构层」。
+
+---
+
+## ② 第二优先：`scripts/uncheck/axml_edit.py`（861 行）
+
+**改二进制 AndroidManifest** —— 字符串池扩容 + 偏移重算 + 属性数组插入
+（给 `<application>` 加/改 `android:name`，或 `add_provider`）。
+
+### 为什么它第二
+
+同族风险，且已有**静默失效**的实例：
+
+- `d49ed4d`「provider 属性必须按 resourceId 升序 —— **否则系统静默丢弃**整个 provider」
+- 字符串池 `stringsStart` 要 +4B、后续 chunk 整体后移、`offsets` 相对值不能乱
+  （「多写 4 字节就毁整份 manifest」）
+
+### 现状
+
+- 已有测试 `scripts/uncheck/tests/test-axml.py`（420 行）。
+- 10 处切片；`StringPool` 类 97→225 行是主要解析面。
+- **可以先只搬 `StringPool` 的解析 + 写入**，不必一次搬完整文件。
+
+---
+
+## ③ 第三优先：ZIP 层（`scripts/lib/zip-format.py` 202 行 + `uncheck/zip-reuse.py` 401 行）
+
+`find_eocd` / `read_eocd_summary` / `iter_central_directory` / `build_lfh` /
+`build_cd` —— 解析 ZIP 中央目录、算偏移、造 LFH/CD。
+
+### 为什么第三
+
+- 规模小（~600 行），收益小一档。
+- 但它是 ①② 的**基础设施**（`inject-needed` 与 `axml_edit` 都走它）。
+- 有实例：`b041364`「origin.apk header 补齐 4096 —— 修 `resources.arsc` 4 字节对齐」。
+
+### 现状
+
+- 已有测试 `scripts/lib/tests/test_zip_format.py`（225 行）。
+- 14 处切片。
+
+---
+
+## 4. 明确不做
+
+| 什么 | 为什么 |
+|---|---|
+| `scripts/pipelines/protect.sh`（4108 行 shell） | 调工具/拼参数/日志，没有字节解析 |
+| `scripts/anti-diff/anti-diff.py`（1810 行） | smali **文本**改写，不是二进制 |
+| `scripts/string-enc/encrypt-strings.py`（2663 行） | dex/smali 改写；性能也不是瓶颈 |
+| `scripts/trigger_build.py`（1371 行） | HTTP 调网关 |
+| 任何 `*/tests/*` | 测试要能改得快，Python 更合适 |
+
+---
+
+## 5. 要做的话，流程是什么
+
+参照 nox 侧 v0.9.98（2026-12-19）那次的完整链路，**别只搬一半**：
+
+1. 新建 crate（如在 `scripts/lib/noxlock_rs/` 或 `scripts/repack/` 下），
+   `Cargo.toml` 只拉必要依赖（**不要 pyo3** —— 要 `Python.h`、产物绑 Python 版本）。
+2. C ABI（`#[no_mangle] pub unsafe extern "C" fn ...`）。
+3. Python 侧 ctypes 包装：`BACKEND`（`rust`/`python`）+ `ENABLED` 两个标志
+   （⚠️ 缺 `.so` 时模块**仍能 import**，所以判据必须是 `ENABLED` 而不是 `is not None`）。
+4. **⚠️ 每个 C ABI 函数必须设 `argtypes` / `restype`** —— 不设时 Python int 按
+   `c_int`(4B) 传，x86_64 第 7 个起走栈槽会读成垃圾（nox 侧 2026-12-19 CI 踩过）。
+5. 产物名**不能与 `.py` 同名**（`foo.so` 与 `foo.py` 同名 → Python import 会先中 `.so`）。
+6. 产物 `.so` 是**构建期工具**：`lib<name>.so` 不去 Android ABI 目录，不进 APK。
+7. 断言：Rust↔Python 逐字节一致 + 有界解析拒绝坏输入 + `argtypes` 全覆盖。
+   反向验证（改坏必须红）。
+8. 打包：`make-zip-*.sh` 带上 `.so`（有就带）；`release.yml` 加一步
+   `cargo build --release --locked`（ubuntu-latest 自带 Rust）。
+9. 文档：版本记录 + AGENTS + 本文件（做完把对应条目划掉）。
+
+---
+
+## 6. 边界（如实）
+
+- **体积代价**：nox 侧实测 `libnoxlock.so` 370,144 B（压缩后 ~190KB），
+  让 nox 的**构建期 zip** 从 846KB 涨到 1.05MB（+24%）。
+  **APK 不变**（APK 里只有 `libnox.a`）。
+  消费方同样：`.so` 只进 `tools/nox.zip` 这类**构建工具包**，不进 APK。
+- **Rust 是可选依赖**：没有 `cargo` 也能开发/测试（自动回落纯 Python，
+  结果逐字节一致）。
+- **CI 的 ubuntu-latest 自带 Rust 1.100.x**；本地 Termux 需自己装。
+- 本待办**未动手**：2026-12-19 只是排查 + 落文档。
