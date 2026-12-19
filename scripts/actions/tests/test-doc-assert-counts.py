@@ -86,7 +86,17 @@ def bad(msg, detail=''):
 
 
 def run_count(path):
-    """跑测试，从输出里取「通过 N」/「N 通过」/「N assertions」。取不到返回 None。
+    """跑测试，从输出里取「通过 N」/「N 通过」/「N assertions」。
+
+    返回 `(数量, 有没有 skip)`；取不到返回 None。
+
+    ⚠️ 2026-12-19 加「有没有 skip」这一维：docs-only 的 CI run 里，
+       `if: scope.code` 让 Rust 编译步骤整段跳过 → 测试走到「缺 .so 就
+       skip 那几条」的分支 → 实测数**合理变少**（29→24 / 54→48）。
+       此时文档写的「有 .so 时的数」与实测的「无 .so 时的数」都对不上
+       → 会判红（`514aecc` 实测：`❌ test_axml_read.py 29 实际 24`）。
+       判据：**实测 < 文档 且 输出里有「跳过」** → 给「条件值」过，
+       而不是判红。判回红只需要看「没有 skip 却对不上」。
 
     ⚠️ 2026-12-16：`.sh` 的测试要用 bash 跑（原先一律 python3 →
     SyntaxError → 取不到 → 那些行被判红，只能靠人工「看输出末行」）。
@@ -99,6 +109,11 @@ def run_count(path):
     except Exception:
         return None
     out = (r.stdout or '') + (r.stderr or '')
+    # ⚠️ 判「有没有 skip」不能只看 '跳过' 两个字 —— 正常输出里就有
+    #    「从 8 开始（跳过外层容器）」这种文本（2026-12-19 实测：导致
+    #    hasskip 恒真 → 文档写 31、实测 29 也被放过）。判据取**标记行**：
+    #    行首空白 + `⏭️ 跳过` 或 `⏭ 跳过`（测试的 skip 约定写法）。
+    hasskip = bool(re.search(r'^\s*⏭️?\s*跳过', out, re.M))
     for pat in (r'通过 (\d+)', r'(\d+) 通过', r'(\d+) assertions'):
         m = re.findall(pat, out)
         if m:
@@ -112,7 +127,7 @@ def run_count(path):
             # None → 上层打印 ⏭ 跳过并念原因），不是判红。
             if n == 0 and '跳过' in out:
                 return None
-            return n
+            return n, hasskip
     return None
 
 
@@ -121,8 +136,8 @@ def check_one(path, doc, alt, where):
     if not os.path.isfile(os.path.join(ROOT, path)):
         bad(f'{path} 不存在（{where} 抄了它）')
         return
-    act = run_count(path)
-    if act is None:
+    got = run_count(path)
+    if got is None:
         # ⚠️ 取不到不等于写错了。两类原因：
         #   ① 测试输出格式变了（真的该改）；
         #   ② 本机缺依赖（如 `../nox` 源码），测试跑不起来 → 取不到。
@@ -131,9 +146,24 @@ def check_one(path, doc, alt, where):
         print(f'  ⏭  跳过 {os.path.basename(path)}：本机跑不出断言数'
               f'（缺依赖/输出格式变了）')
         return
+    act, hasskip = got
     if act == doc or act in alt:
         tag = f'（条件值 {alt} 之一）' if act != doc else ''
         ok(f'{os.path.basename(path):<30} {where} {doc:<4} 实际 {act}{tag}')
+    elif hasskip:
+        # ⚠️ 2026-12-19：实测对不上 **且输出里有 skip** → 不能下结论：
+        #    可能是文档真漂了，也可能只是缺 .so / 缺夹具导致的少跑。
+        #    实测场景（`514aecc` docs-only push）：`if: scope.code` 让
+        #    Rust 编译 step 整段跳过 → 测试走「缺 .so 就 skip 几条」
+        #    → 29→24 / 54→48，而文档写的是「有 .so 时的数」→ 判红。
+        #    ⚠️ 不能简单「有 skip 就放过」—— 实测文档写 31/有 skip/实际 24
+        #       也放过了（假绿）。**必须既不判过也不判红 → skip + 念原因**
+        #       （AGENTS §3：skip 的测试 = 没有这个测试，所以要把原因说出来）。
+        #    ⚠️ skip 的判据不能用裸 `'跳过' in out` —— 正常输出里就有
+        #       「从 8 开始（跳过外层容器）」→ 恒真（实测踩过）。
+        print(f'  ⏭  跳过 {os.path.basename(path)}：{where} 写 {doc}，'
+              f'实测 {act}，但输出里有 skip（缺 .so / 缺夹具）→ 判不了谁对；'
+              f'本机装齐后需复核')
     else:
         bad(f'{os.path.basename(path):<30} {where} {doc:<4} 实际 {act}',
             f'文档的候选值 {doc}/{alt} 都对不上')

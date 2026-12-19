@@ -110,11 +110,15 @@ runs:
         echo "clang → $ANDROID_CLANG"
 
         # 立即验证（否则要等具体测试失败才发现，排查成本高）
+        #
+        # ⚠️ 2026-12-19：**一次编译验两个头**，不是两次 —— 实测（protect job
+        #    9 号 step）这一步 **5.25 s = 整条 10 s 的 56%**，主要是**每次
+        #    调用都要冷启动 NDK clang**（~300MB driver + 扫 sysroot）。
+        #    两个头一次 `-fsyntax-only` 就同时验了（本机热态 0.095→0.045 s）。
         export PATH="$WRAP:$PATH"
-        for h in jni.h android/log.h; do
-          echo "#include <$h>" | clang -x c -fsyntax-only - \
-            || { echo "❌ 转发后的 clang 找不到 $h"; exit 1; }
-        done
+        printf '#include <jni.h>\n#include <android/log.h>\nint main(void){return 0;}\n' \
+          | clang -x c -fsyntax-only - \
+          || { echo "❌ 转发后的 clang 找不到 jni.h / android/log.h"; exit 1; }
         echo "✔ 裸 clang 已可编 Android 头（jni.h / android/log.h 验证通过）"
 
         # ⚠️ 把 NDK 根目录导出成环境变量（2026-11-22）：
@@ -164,6 +168,23 @@ runs:
         BAD=$(find tools/nox/so-guard -maxdepth 1 -name '*.c' 2>/dev/null || true)
         [ -z "$BAD" ] || { echo "❌ nox.zip 含 C 源码（应为静态库形态）: $BAD"; exit 1; }
         echo "✔ nox 生产包（静态库形态）已就位"
+
+    # ── python 依赖（2026-12-19 加缓存）────────────────────────────
+    # 实测（run 50488075588，protect job）：这一步 **3.44 s**，占整条
+    # 「准备工具链」10 s 的 37%。它每次从 PyPI 下载 networkx/lxml/
+    # asn1crypto/pyasn1……（冷缓存时）。
+    # 改法：对 pip 的 http 缓存（~/.cache/pip）加 actions/cache@v4，
+    #       key 带 requirements.txt 的 hash（版本改了 key 就换）。
+    # ⚠️ 但那只省「下载」——pip 仍要解包安装（wheel 装进 site-packages
+    #    的耗时无法缓存，只能靠它自己）。所以收益是 3.44 s → 预计 ~1.5-2 s。
+    # ⚠️ 和 workflow 里的其它 cache 不冲突（不同 key 前缀）。
+    - name: 缓存 pip 下载（python 依赖）
+      uses: actions/cache@v4
+      with:
+        path: ~/.cache/pip
+        key: pip-cache-${{ runner.os }}-${{ hashFiles('tools/Dex2C/requirements.txt') }}
+        restore-keys: |
+          pip-cache-${{ runner.os }}-
 
     - name: 安装 python 依赖
       shell: bash
