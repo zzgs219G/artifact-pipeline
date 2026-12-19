@@ -75,6 +75,10 @@ nox/
 │       ├── nc_guard_crypto.c    boot_key 派生（从 boot.c 拆出，为单独 VMP）
 │       ├── nc_guard_report.c    自检报告 + 段熵体检
 │       ├── so-section-lock.py ★ 构建期锁箱（lock / lock-head / strip-meta）
+│       ├── noxlock.py           Rust 核心的 ctypes 包装（有 libnoxlock.so 就用它，缺则回落纯 Python）
+│       ├── noxlock/             ★ Rust crate（2026-12-19）：加密原语 + ELF 段表读写
+│       │   └── src/lib.rs       Rust 实现 + C ABI（noxlock_*）
+│       ├── libnoxlock.so        （打包产物，不进 git；x86_64 linux）见 build-noxlock.sh
 │       ├── so_section_mark.py   通用段标记器（--rule dex2c-jni）
 │       ├── gen-paths.py / gen-trace.py / gen-label-tables.py   一次性生成器
 │       ├── test-k-nct-parity.py 跨语言对拍
