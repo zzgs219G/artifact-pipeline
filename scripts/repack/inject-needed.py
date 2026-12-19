@@ -66,10 +66,75 @@ class ElfError(Exception):
     pass
 
 
+# Rust 侧抛的是 `injectneeded.ElfErr`（ValueError 子类）；本文件对外只认
+# `ElfError`（测试/调用方 catch 的是它）。所以这里**包一层**：
+def _rs_call(fn, *a, **kw):
+    try:
+        return fn(*a, **kw)
+    except Exception as exc:
+        if type(exc).__name__ == 'ElfErr':
+            raise ElfError(str(exc))
+        raise
+
+
+# ── Rust 解析核心（2026-12-19）──────────────────────────────────────
+#
+# 读 ELF 的那部分（`Elf` 类）有 Rust 版：`scripts/repack/injectneeded/`，
+# 包装在 `scripts/repack/injectneeded.py`（ctypes）。
+#
+# 为什么：Python 的 `d[a:b]` 越界是**静默短读**；Rust 侧 `read(off,n)` 是
+# `Result`。且 `FileOff`/`VirtAddr`/`ByteLen` 三个 newtype 互不可赋
+# （本文件历史踩过：`p_vaddr + p_filesz` 算出的**地址**被当**偏移**用）。
+# 按字段名写（`set_ph_field(hdr, F_P_ALIGN, 0x1000)`）也防住
+# 「p_align 写 16 字节覆盖下一个程序头槽」那个 bug（2026-12-11 实测）。
+#
+# ⚠️ 没有 `libinjectneeded.so` → 回落本文件原来的纯 Python `Elf`
+#    （`injectneeded.py` 会打 ⚠️，两边逐字节一致）。
+# ⚠️ 判据是 `_IN.ENABLED`（不是 `_IN is not None`）—— 没有 .so 时模块仍能
+#    import，一调就 AttributeError。
+_IN = None
+try:
+    import injectneeded as _IN  # noqa: E402  (同目录，script 执行时 sys.path[0] 就是它)
+except Exception:
+    # 被 importlib 按路径 exec 时（测试就是）：sys.path[0] 不是本目录 →
+    # 按文件位置找同目录的 injectneeded.py。
+    try:
+        import importlib.util as _ilu
+        _p = __file__.rsplit('/', 1)[0] + '/injectneeded.py'
+        if __import__('os').path.isfile(_p):
+            _sp = _ilu.spec_from_file_location('_inj_injectneeded', _p)
+            _mm = _ilu.module_from_spec(_sp)
+            _sp.loader.exec_module(_mm)
+            _IN = _mm
+    except Exception:
+        _IN = None
+
+
 class Elf:
     """最小 ELF 解析器 —— 只取注入需要的字段。不支持大端。"""
 
     def __init__(self, data: bytes):
+        # 2026-12-19：有 Rust 就走 Rust 的 `Elf`（有界解析 + newtype）。
+        # `_rs` 是 Rust 包装对象；下面所有方法都优先走它。
+        self._rs = None
+        if _IN is not None and getattr(_IN, 'ENABLED', False):
+            try:
+                self._rs = _IN.Elf(data)
+            except Exception as exc:      # 含 _IN.ElfErr
+                raise ElfError(str(exc))
+            self.is64 = self._rs.is64
+            self.esz = self._rs.esz
+            self.phoff = self._rs.phoff
+            self.phentsize = self._rs.phentsize
+            self.phnum = self._rs.phnum
+            self.shoff = self._rs.shoff
+            self.shentsize = self._rs.shentsize
+            self.shnum = self._rs.shnum
+            self.shstrndx = self._rs.shstrndx
+            self.d = self._rs.d
+            self._secs = self._rs._secs
+            self.sec = self._rs.sec
+            return
         if len(data) < 64 or data[:4] != b'\x7fELF':
             raise ElfError('不是 ELF 文件')
         self.is64 = data[4] == 2
@@ -247,6 +312,8 @@ class Elf:
         段名可用时走 .dynamic 段；名字被抹掉时回落到 SHT_DYNAMIC 类型；
         再不行走 PT_DYNAMIC（linker 只认程序头，所以这条永远可用）。
         """
+        if self._rs is not None:
+            return _rs_call(self._rs.dyn_entries)
         sec = self.sec.get('.dynamic') or self.sec_by_type(SHT_DYNAMIC)
         if sec is None:
             seg = next((s for s in self.segments() if s['type'] == PT_DYNAMIC), None)
@@ -272,6 +339,8 @@ class Elf:
         （S2 刻意不改段头，避免动更多字节）。此时若按段头 size 截断，
         新加的字符串读不到 → needed() 返回空串 → 幂等判据失效，重复注入。
         """
+        if self._rs is not None:
+            return _rs_call(self._rs.dynstr)
         # 名字可用走 .dynstr；被抹掉时用 DT_STRTAB 从 .dynamic 反查
         sec = self.sec.get('.dynstr')
         if sec is None:
@@ -295,6 +364,8 @@ class Elf:
         return bytes(self.d[sec['off']:end])
 
     def needed(self):
+        if self._rs is not None:
+            return _rs_call(self._rs.needed)
         ds = self.dynstr()
         out = []
         for _, t, v in self.dyn_entries():
@@ -328,6 +399,12 @@ class Elf:
 # 注入
 # ══════════════════════════════════════════════════════════════════
 def _set_dyn_entry(e, off, tag, val):
+    # ⚠️ 2026-12-19：Rust 路径下 `e.d` 是**副本**（`self.d = self._rs.d` 只读
+    #    了一次），改它 Rust 侧看不到 —— 会静默不生效。所以有 `_rs` 就
+    #    走 Rust 的 `set_dyn`（它会改 Rust 内部那份，同时 Python 的 `e.d`
+    #    也要同步，因为后面 `bytes(d)` 返回的是它）。
+    if getattr(e, '_rs', None) is not None:
+        e._rs.set_dyn(off, tag, val)
     if e.is64:
         struct.pack_into('<qQ', e.d, off, tag, val)
     else:

@@ -1,0 +1,19 @@
+[package]
+name = "injectneeded"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "inject-needed.py 的 Rust 核心：ELF 程序头/段表/动态表的解析层"
+
+[lib]
+name = "injectneeded"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+strip = "symbols"
+lto = true
+codegen-units = 1
+panic = "abort"

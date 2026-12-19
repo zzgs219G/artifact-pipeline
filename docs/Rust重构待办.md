@@ -24,7 +24,12 @@
 
 ---
 
-## ① 第一优先：`scripts/repack/inject-needed.py`（1483 行）
+## ① 第一优先：`scripts/repack/inject-needed.py`（1483 行）—— ✅ 已完成（2026-12-19）
+
+> **已落地（2026-12-19）**：`scripts/repack/injectneeded/`（Rust crate）+ `injectneeded.py`（ctypes）+ `build-injectneeded.sh`。
+> 测试数 64 → 69（新增 T16a–T16e：Rust↔Python 逐字节对拍 + 按字段名写 + 越界必抛）。
+> 下面保留原始分析（判据/为什么）—— 作为「为什么做这个」的记录。
+
 
 **给已编好的 `.so` 追加 `DT_NEEDED`** —— 第②层 so 加载兜底（dex 里不出现
 `loadLibrary("nc")`，靠 linker 把 `libnc.so` 带起）。

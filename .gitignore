@@ -74,3 +74,8 @@ simtest/
 # 它是**纯生成物**（536 例，可逐字节重算），没有任何代码/CI 按根路径读它
 # （测试都写 $WORK/plan.json）。2026-12-16 发现它被误提交（960 KB）。
 /plan.json
+
+# Rust 构建产物（injectneeded：inject-needed.py 的解析核心，2026-12-19）
+scripts/repack/injectneeded/target/
+# 编译产物 .so（由 scripts/repack/build-injectneeded.sh 生成，可再生产）
+scripts/repack/libinjectneeded.so

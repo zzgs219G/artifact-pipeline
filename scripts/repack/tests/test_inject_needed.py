@@ -630,5 +630,49 @@ check('程序头表末尾之后不是被 p_align 覆盖的 0x1000',
       not (_OUT[_last:_last + 8] == b'\x00\x10\x00\x00\x00\x00\x00\x00'),
       _OUT[_last:_last + 8].hex())
 
+print('\n═══ 16. Rust 解析核心 (injectneeded) ═══')
+# 2026-12-19：读 ELF 的那部分（Elf 类）有 Rust 版（scripts/repack/injectneeded/）。
+# 判据三条：
+#   a) Rust 后端真的在用（BACKEND == 'rust'）—— 没编出来不算失败，但**必须说出来**
+#      （AGENTS §2.2：skip 的测试 = 没有这个测试 → 所以这里要显式 skip 并念出来）
+#   b) Rust 与纯 Python 两条路径的 inject() 输出**逐字节一致**
+#   c) Rust 侧的按字段名写（set_field）真的生效（p_align 不能写超长）
+_IN = getattr(M, '_IN', None)
+if _IN is None or getattr(_IN, 'BACKEND', None) != 'rust':
+    print('  ⏭️ 跳过 T16：libinjectneeded.so 未编出（走纯 Python）—— '
+          '跑 bash scripts/repack/build-injectneeded.sh')
+else:
+    _keep = M._IN
+    _raw = build_elf(True, needed=('libc.so', 'liblog.so'))
+    _o1, _h1 = M.inject(_raw, 'libnc.so')
+    M._IN = None
+    _o2, _h2 = M.inject(_raw, 'libnc.so')
+    M._IN = _keep
+    check('T16a Rust 与纯 Python 的 inject() 逐字节一致', _o1 == _o2,
+          f'{len(_o1)} vs {len(_o2)}')
+    check('T16b 策略描述也一致', _h1 == _h2, f'{_h1!r} vs {_h2!r}')
+
+    # T16c: 按字段名写 —— p_align 只能写 8 字节（不能溢到下一个程序头槽）
+    _e_rs = M.Elf(_raw)._rs
+    _ph0 = _e_rs.segments()[0]['hdr']
+    _before = _e_rs.get_ph_field(_ph0, _IN.F_P_ALIGN)
+    _e_rs.set_ph_field(_ph0, _IN.F_P_ALIGN, 0x1000)
+    check('T16c set_ph_field(p_align) 生效', _e_rs.get_ph_field(_ph0, _IN.F_P_ALIGN) == 0x1000,
+          f'before={_before}')
+
+    # T16d: 未知字段名要**拒绝**（-2），不是静默写错位置
+    try:
+        _e_rs.set_ph_field(_ph0, 9999, 1)
+        check('T16d 未知字段名必须拒绝', False, '没有抛异常')
+    except _IN.ElfErr as _exc:
+        check('T16d 未知字段名必须拒绝', '未知' in str(_exc), str(_exc))
+
+    # T16e: 有界写 —— 越界必须抛，不是静默短写
+    try:
+        _e_rs.write(10 ** 9, b'x')
+        check('T16e write 越界必须抛', False, '没有抛异常')
+    except _IN.ElfErr:
+        check('T16e write 越界必须抛', True)
+
 print(f'\n{"─" * 50}\n通过 {_pass}，失败 {_fail}')
 sys.exit(0 if _fail == 0 else 1)
