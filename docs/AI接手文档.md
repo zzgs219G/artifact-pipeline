@@ -542,6 +542,7 @@ CI 的 `setup-toolchain` action 会校验，源码形态会直接失败：
 
 | 项 | 状态 |
 |---|---|
+| **🔴 artifact-pipeline 接 DexPatcher 字节层（省掉 14.6s→3.0s 的 smali 全量往返）** | **手工验证已跑通，`protect.sh` 未改**。现状/下一步/实测数字/踩过的坑全部在 **`docs/待办-字节层接入.md`**（先读那份）。要点：`apktool d -r -s`（不反汇编）解包 0.36s + 回编 1.1s；注入类单独汇编成 `classes2.dex`（绕开 `DexClassBuilder` 不支持 tries）；stringenc/anti-diff 仍绑 smali，**不动** |
 | **UI 层不拦 `dex2c_stub` × 纯 C 桩的互斥** | `dex2c_stub` 已从 UI 隐藏（`hidden: true`，2026-11-27），但若有人直传 CLI，仍靠 `trigger_build.py` / `protect.sh` 两层 fail-fast 兜底。schema 没有表达"互斥"的能力（`required.unless` 只能表达"必填豁免"） |
 | `armeabi-v7a` 真机验证 | 本机只有 arm64 |
 | 本地 Termux 产出坏 so 的根因 | 22 字节 SIMD 栈偏移差异，原因未查清。见 §8.4.1 |

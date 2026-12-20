@@ -56,6 +56,7 @@ configs/v1/config-schema.json 参数 schema（唯一真相，App 读它渲染 UI
 | 改 `docs/` 或本文件 | §4 尾（数字会漂）+ 跑 `test-docs-paths.py` |
 | 换一个 `tools/*.zip` | §1.1（只跑 `release-nox.sh`） |
 | 想统一重复代码 | §2.9（换调用方答案一样吗） |
+| 接 / 改 **字节层（DexPatcher，跳过 smali 往返）** | `docs/待办-字节层接入.md`（实测数字 + 未改完的 `protect.sh` 行号表） |
 | 不知道"为什么这么写" | `docs/变更历史/`（按时间）+ 源码注释 |
 
 ## 0.3 工作方式（沿用上一版的四条，留着因为确实有用）
