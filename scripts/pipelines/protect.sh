@@ -4108,19 +4108,51 @@ _spec = importlib.util.spec_from_file_location('lib_dex', _LD_PATH)
 _ld = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_ld)
 
+# androguard（**提前**到这里：选「定义该类的 dex」要用它的 class_defs）
+# ⚠️ 放在 try 里 —— 缺 androguard 时降级为警告（这条是加强检查，不是必需依赖）
+_dm = None
+_dm_import_err = None
+try:
+    sys.path.insert(0, os.path.join(os.environ.get('ROOT', '.'), 'tools', 'Dex2C'))
+    from androguard.core.bytecodes import dvm as _dm
+except ImportError as _e:
+    _dm_import_err = _e
+
+# ⚠️ 2026-12-21 修：**不能用 `has_string` 选 dex**。
+#   `has_string` 只看**字符串池**有没有这个名字 —— 而跨 dex 的 type/method
+#   **引用**也会把类名字符串放进池里：
+#     classes.dex  字符串池里有 LoaderInit;（因为 onCreate 里 invoke-static 引用了它）
+#     classes2.dex 才**定义**这个类（也自然有这个名字）
+#   于是「第一个命中就 break」在 zip 顺序为 classes.dex 在前时选到 classes.dex
+#   → 后面 androguard 在那个 dex 里找 LoaderInit 的方法 → 一个也没有
+#   → 误报「找不到直接调用 System.load」。
+#   **两次云端构建一次成一次败的唯一差别就是 zip 里两个 dex 的先后**（实测）：
+#     成功那次 zip 顺序 [classes2.dex, classes.dex]
+#     失败那次 zip 顺序 [classes.dex, classes2.dex]
+#   选「**定义**该类的 dex」要判 class_defs，不是判字符串池。
 found_class = None
-for n in dexes:
-    # 只需知道「类描述符在不在池里」，用 has_string 比解全池快得多
-    if _ld.has_string(z.read(n), DESC):
-        found_class = n
-        break
+if _dm is not None:
+    for n in dexes:
+        try:
+            d = _dm.DalvikVMFormat(z.read(n))
+        except Exception:
+            continue
+        if any(c.get_name() == DESC for c in d.get_classes()):
+            found_class = n
+            break
+else:
+    # androguard 不可用 → 退回 has_string（会给个候选，但下面那段会降级跳过）
+    for n in dexes:
+        if _ld.has_string(z.read(n), DESC):
+            found_class = n
+            break
 
 if not found_class:
-    print(f"  ❌ 找不到注入类 {DESC}")
+    print(f"  ❌ 找不到注入类 {DESC}（没有任何 dex 的 class_defs 里定义它）")
     sys.exit(2)
 
 print(f"  ✅ 注入类在 {found_class}")
-print(f"  ✅ 类描述符已进字符串池（说明有引用）")
+print(f"  ✅ 类定义在该 dex 的 class_defs 里")
 
 # ⚠️ 2026-12-12 重写这段。旧判据是
 #      if 'loadLibrary' in S and 'forName' not in S: → 报「像是直调形态」
@@ -4146,10 +4178,22 @@ print(f"  ✅ 类描述符已进字符串池（说明有引用）")
 # 同时钉住 2026-12-12 那次崩溃的写法：必须是 invoke-static（直接调用），
 # 出现 invoke-virtual/call 反射链（Class.forName→getMethod→invoke）即为错误。
 rr = 0
-try:
-    sys.path.insert(0, os.path.join(os.environ.get('ROOT', '.'), 'tools', 'Dex2C'))
-    from androguard.core.bytecodes import dvm
-    d = dvm.DalvikVMFormat(z.read(found_class))
+if _dm is None:
+    # androguard 不可用时降级为警告，不阻断构建 —— 这条是加强检查，
+    # 不是必需依赖（注入阶段的 45 条断言仍在把关，见 inject-direct-load.py）。
+    #
+    # ⚠️ 但要区分两种 ImportError：
+    #   · 找不到 androguard 本身 → 环境没装，属预期，跳过
+    #   · androguard 装了但它内部依赖（lxml 等）缺 → **是环境坏了**，
+    #     必须亮红。否则这道关会永久静默失效而没人发现 —— 那比没有更糟。
+    _e = _dm_import_err
+    if 'androguard' in str(_e).lower() and 'No module named' in str(_e):
+        print(f"  ⚠️ 跳过字节码检查（{_e}）；注入阶段断言仍在把关")
+    else:
+        print(f"  ❌ androguard 导入失败（不是「没装」，是环境有问题）: {_e}")
+        rr = 6
+else:
+    d = _dm.DalvikVMFormat(z.read(found_class))
     direct, reflect_chain = 0, 0
     for m in d.get_methods():
         if m.get_class_name() != DESC:
@@ -4177,19 +4221,6 @@ try:
         rr = 5
     else:
         print(f"  ✅ 直接调用 System;->load（{direct} 处，invoke-static）")
-except ImportError as e:
-    # androguard 不可用时降级为警告，不阻断构建 —— 这条是加强检查，
-    # 不是必需依赖（注入阶段的 45 条断言仍在把关，见 inject-direct-load.py）。
-    #
-    # ⚠️ 但要区分两种 ImportError：
-    #   · 找不到 androguard 本身 → 环境没装，属预期，跳过
-    #   · androguard 装了但它内部依赖（lxml 等）缺 → **是环境坏了**，
-    #     必须亮红。否则这道关会永久静默失效而没人发现 —— 那比没有更糟。
-    if 'androguard' in str(e).lower() and 'No module named' in str(e):
-        print(f"  ⚠️ 跳过字节码检查（{e}）；注入阶段断言仍在把关")
-    else:
-        print(f"  ❌ androguard 导入失败（不是「没装」，是环境有问题）: {e}")
-        rr = 6
 
 # ⚠️ 必须显式退出：rr 不是 0 时让 shell 侧的红灯真的亮起来。
 #    （漏了这行的话，前面所有 ❌ 都只是打印，构建照样全绿 —— 正是本仓库
