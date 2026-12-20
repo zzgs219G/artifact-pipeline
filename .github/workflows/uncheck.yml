@@ -84,7 +84,24 @@ jobs:
       #
       # ⚠️ 必须带 packages 参数：不带时 setup-android 会去装 'tools' 包并
       #    报 `Failed to find package 'tools'`（2026-11-23 run 45204829613）。
+      # ⚠️ 2026-12-21：runner 镜像**预装** build-tools 34.0.0
+      #    （GitHub ubuntu-24.04 清单含 34.0.0，ANDROID_HOME=/usr/local/lib/android/sdk）
+      #    预装命中 → 跳过 setup-android（省 ~5s，装的是已经有的东西）。
+      #    不命中 → 照旧装（行为不变）。
+      - name: 检查 runner 预装 build-tools 34.0.0
+        id: bt_pre
+        run: |
+          set -o pipefail
+          if [[ -x "$ANDROID_HOME/build-tools/34.0.0/zipalign" ]]; then
+            echo "预装命中 → 跳过 setup-android"
+            echo "hit=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "未预装 → 照旧调 setup-android"
+            echo "hit=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: 安装 Android build-tools（zipalign 对齐必需）
+        if: steps.bt_pre.outputs.hit != 'true'
         uses: android-actions/setup-android@v3
         with:
           packages: 'build-tools;34.0.0'

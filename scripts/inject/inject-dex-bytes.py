@@ -172,7 +172,7 @@ def main():
     if rc != 0:
         return 1
 
-    # ── 2. 主 dex：标 native + loadLibrary（第①层）+ 第③层 ─────────
+    # ── 2. 主 dex：标 native + loadLibrary（第①层）+ 第③层 + javacheck 调用点 ──
     #
     # ⚠️ `--compiled` 是「标 native」的输入（compiled_methods.txt）；
     #    第①层的 loadLibrary 与它绑在一起（mark-native 的语义：标 native 的类
@@ -180,6 +180,10 @@ def main():
     #    插 —— 它现在与标 native 同一条路径，不能单独关。
     #    （NC_LOADLIB=0 的场景是「验证第③层能否独立兜底」，那时
     #      `--no-loadlib` 会让 loadLibrary 不插。）
+    #
+    # ⚠️ 2026-12-21：**javacheck 调用点也合进这一次调用**（原先每个注入点
+    #    单独启一次 java → 每次 1s 的 JVM 冷启动。`ProtectBridge` 本来就能
+    #    一次吃多个 `--inject-call`，只是之前没这样调）。省 ~1.5s。
     cmd = ['java', '-cp', _cp_bytes(), 'dexbytes.ProtectBridge',
            '--dex', dex_path, '--out', dex_path, '--so-name', so_name]
     if compiled and os.path.isfile(compiled):
@@ -192,31 +196,23 @@ def main():
             cmd += ['--entry', info['app_class'], 'onCreate', '()V']
         for l in (info.get('launchers') or []):
             cmd += ['--entry', l, 'onCreate', '(Landroid/os/Bundle;)V']
-    rc, _ = _run(cmd, 'dex 字节层（标 native / loadLibrary / 第③层）')
-    if rc != 0:
-        return 1
-
-    # ── 3. javacheck 调用点（onCreate 头插 NativeGuard->c）──────────
-    # ⚠️ 与 inject-javacheck.py 对齐：LAUNCHER + Application 都插（它的 candidates
-    #    是 `launchers + [app_class]`）。<clinit> 不碰（static、没有 p0）。
-    # ⚠️ 应用类用 `()V` 签名（Application.onCreate 无参），LAUNCHER 用 Bundle 签名。
-    # ⚠️ 只在 WANT_SIGCHECK 时做（protect.sh 的 `_stage_javacheck` 也是那个判据）。
     if want_javacheck:
+        # ⚠️ 与 inject-javacheck.py 对齐：LAUNCHER + Application 都插（它的
+        #    candidates 是 `launchers + [app_class]`）。<clinit> 不碰
+        #    （static、没有 p0）。
+        # ⚠️ 应用类用 `()V` 签名（Application.onCreate 无参），
+        #    LAUNCHER 用 Bundle 签名。
         jc_sites = [(l, '(Landroid/os/Bundle;)V') for l in (info.get('launchers') or [])]
         if info.get('app_class'):
             jc_sites.append((info['app_class'], '()V'))
+        spec_line = f'invoke-static {{p0}}, {wrapper}->c(Landroid/content/Context;)V'
         for site_cls, site_sig in jc_sites:
-            spec_line = f'invoke-static {{p0}}, {wrapper}->c(Landroid/content/Context;)V'
-            rc, out = _run(
-                ['java', '-cp', _cp_bytes(), 'dexbytes.ProtectBridge',
-                 '--dex', dex_path, '--out', dex_path,
-                 '--inject-call', site_cls, 'onCreate', site_sig, spec_line],
-                f'javacheck 调用点 {site_cls}.onCreate',
-            )
-            if rc != 0:
-                return 1
+            cmd += ['--inject-call', site_cls, 'onCreate', site_sig, spec_line]
+    rc, _ = _run(cmd, 'dex 字节层（标 native / loadLibrary / 第③层 / javacheck 调用点）')
+    if rc != 0:
+        return 1
 
-    # ── 4. 第④层 AXML 注册 ContentProvider ─────────────────────────
+    # ── 3. 第④层 AXML 注册 ContentProvider ─────────────────────────
     pkg = info.get('package') or ''
     if pkg and want_provider:
         changed, msg = ax.add_provider(
@@ -225,7 +221,7 @@ def main():
         if not changed:
             print('  ⚠️ provider 未注册（可能已存在）')
 
-    # ── 5. 清掉临时 smali 目录 ─────────────────────────────────────
+    # ── 4. 清掉临时 smali 目录 ─────────────────────────────────────
     # 它建在解包目录里（`.dexbytes-smali`）。apktool 没把它打进包（点开头的
     # 隐藏目录不属于 unknown files 的收集范围 —— 实测没进包），但留着是垃圾。
     shutil.rmtree(tmp_smali, ignore_errors=True)

@@ -109,6 +109,7 @@ _core_needs_so() {
 #   2. 没勾 stringenc / anti-diff（它们改 smali）
 #   3. 没勾 profileable（它要文本 manifest）
 #   4. tools/ 下三个 jar + 桥接 class 都在（缺一个就回落 smali 路径，不报错）
+#   5. **方法的 dex 距离 65536 上限还够** —— 见 `_dex_has_room`
 _use_byte_layer() {
   [[ $WANT_TRANSPILE -eq 1 ]] || return 1
   [[ $WANT_STRINGENC -eq 0 && $WANT_ANTIDIFF -eq 0 ]] || return 1
@@ -121,6 +122,53 @@ _use_byte_layer() {
   # 不把 .class 提交进仓库：`.gitignore` 有全局 `*.class`（第 29 行），
   # 而且编译产物进 git 会让「改了源码忘了重编」变成静默失效。
   _ensure_dexbytes_classes || return 1
+  # 方法的 dex 满了就回退（`-s` 模式下没有 dex-rebalance 兜底）
+  _dex_has_room || return 1
+  return 0
+}
+
+# _dex_has_room — 原包的 dex 方法表还有余量装得下注入吗？
+#
+# 【为什么必须有这条】`-s`（不反汇编）模式下 **`dex-rebalance.py` 被跳过**
+# （它扫 `smali*/` 目录，而 -s 解包没有 smali 目录）。
+# dex 的 `method_ids_size` 是 16 位硬上限 65536；注入我们自己的方法
+# 之后超限 → 回编报
+#     `Unsigned short value out of range: 65536`
+# 而报错类名**毫无诊断价值**（谁最后被写谁中枪）——实际接管这个大坑。
+#
+# 所以：**包的方法数贴顶 → 不走字节层**，回到 smali 路径（那边有 rebalance）。
+#
+# 判据：直接读 APK 里每个 dex 的 header `method_ids_size`（只读 112 字节，
+# 毫秒级），跟 `dex-rebalance.py` 的阈值（55000）比。
+# ⚠️ 为什么不用 `dex-rebalance.py --check`：它的 **rc 恒为 0**
+#    （`return 0 if check_only(...) in (0, 2) else 1` —— 0 和 2 都返回 0），
+#    拿不到「需要重排」这个事实。直接读 header 更简单。
+# ⚠️ 阈值写 55000 要与 dex-rebalance.py 的 DEFAULT_THRESHOLD 一致 ——
+#    它是「留 10536 余量」的经验值；我们这里用同一个数，意味着
+#    「rebalance 会管的包，字节层也不碰」。
+_dex_has_room() {
+  [[ -f "$IN_APK" ]] || return 0
+  local rc=0
+  python3 - "$IN_APK" "$ROOT/scripts/lib/lib-dex.py" >/dev/null 2>&1 <<'PY' || rc=$?
+import sys, zipfile, importlib.util
+apk, ldp = sys.argv[1], sys.argv[2]
+_spec = importlib.util.spec_from_file_location('lib_dex', ldp)
+_ld = importlib.util.module_from_spec(_spec); _spec.loader.exec_module(_ld)
+THRESHOLD = 55000   # 与 dex-rebalance.py 的 DEFAULT_THRESHOLD 一致
+with zipfile.ZipFile(apk) as z:
+    for n in z.namelist():
+        if not n.endswith('.dex') or '/' in n:
+            continue
+        c = _ld.header_counts(z.read(n)[:112])
+        if c and c['method_ids_size'] > THRESHOLD:
+            sys.exit(2)
+sys.exit(0)
+PY
+  # rc: 0 = 余量充足 / 2 = 贴顶 / 其它 = 判断不了（倾向放行）
+  if [[ $rc -eq 2 ]]; then
+    log_warn "字节层未启用：原包的 dex 方法表贴顶（需 dex-rebalance 重排，-s 模式不支持）"
+    return 1
+  fi
   return 0
 }
 
@@ -1544,29 +1592,6 @@ WANT_ENGINE=0
 if [[ $WANT_DEX2C -eq 1 || $WANT_DEX2C_STUB -eq 1 ]]; then WANT_ENGINE=1; fi
 TRANSPILE_RULES="$DEX2C_RULES"
 
-# ── BYTE_LAYER —— 本次 STEP5 走 dex 字节层（跳过 smali 往返）──────────
-#
-# 判据在 `_use_byte_layer`（见文件上方）。这里只是把它落到变量上，
-# 因为 `repack_unpack`（lib-repack.sh）要读它来决定 `-s`。
-# ⚠️ 判据引用 WANT_STRINGENC/WANT_ANTIDIFF/WANT_PROFILEABLE，这三者要到
-#    参数解析后才定 → 所以赋值必须在【参数解析之后】。
-BYTE_LAYER=0
-if _use_byte_layer; then
-  BYTE_LAYER=1
-  log_info "dex 字节层已启用（apktool d -r -s 不反汇编 + DexPatcher 改字节）"
-else
-  # 说清为什么没启用 —— 否则「怎么没快」要靠猜
-  if [[ $WANT_TRANSPILE -eq 1 ]]; then
-    if [[ $WANT_STRINGENC -eq 1 || $WANT_ANTIDIFF -eq 1 ]]; then
-      log_info "字节层未启用：stringenc / anti-diff 改 smali → 必须走反汇编解包"
-    elif [[ "${WANT_PROFILEABLE:-0}" == "1" ]]; then
-      log_info "字节层未启用：profileable 需要文本 manifest → 走完整解码"
-    else
-      log_warn "字节层未启用：tools/ 下缺 dexpatcher.jar / kotlin-stdlib.jar / smali-dexlib2.jar 或桥接 class（回落 smali 路径）"
-    fi
-  fi
-fi
-
 # obfuscate 是编译期 pass，必须作用于 so。没有 so 来源时它无事可做。
 # 不静默跳过（那会让用户以为混淆生效了），直接 fail-fast。
 if [[ $WANT_OBFUSCATE -eq 1 \
@@ -1609,6 +1634,30 @@ if [[ $WANT_STRINGENC -eq 1 ]]; then
 fi
 
 log "勾选 $TOTAL 个模块，按固定顺序执行: sigcheck → dex2c → stringenc → anti-diff → packer"
+
+# ── BYTE_LAYER —— 本次 STEP5 走 dex 字节层（跳过 smali 往返）──────────
+#
+# 判据在 `_use_byte_layer`（见文件上方）。这里只是把它落到变量上，
+# 因为 `repack_unpack`（lib-repack.sh）要读它来决定 `-s`。
+# ⚠️ 判据要读 `$IN_APK`（`_dex_has_room` 会跑 `dex-rebalance --check`）
+#    → 所以赋值必须在 `normalize_path`（把 IN_APK 变成绝对路径）【之后】。
+BYTE_LAYER=0
+if _use_byte_layer; then
+  BYTE_LAYER=1
+  log_info "dex 字节层已启用（apktool d -r -s 不反汇编 + DexPatcher 改字节）"
+else
+  # 说清为什么没启用 —— 否则「怎么没快」要靠猜
+  if [[ $WANT_TRANSPILE -eq 1 ]]; then
+    if [[ $WANT_STRINGENC -eq 1 || $WANT_ANTIDIFF -eq 1 ]]; then
+      log_info "字节层未启用：stringenc / anti-diff 改 smali → 必须走反汇编解包"
+    elif [[ "${WANT_PROFILEABLE:-0}" == "1" ]]; then
+      log_info "字节层未启用：profileable 需要文本 manifest → 走完整解码"
+    else
+      log_warn "字节层未启用：tools/ 下缺 dexpatcher.jar / kotlin-stdlib.jar / smali-dexlib2.jar 或桥接 class（回落 smali 路径）"
+    fi
+  fi
+fi
+
 
 # ── 纯 C 桩：种子必须在 STEP3 之前定下来（2026-11-09）──────────────
 # 为什么：C 侧的 RegisterNatives 需要桩类名，而桩名与种子同源生成。

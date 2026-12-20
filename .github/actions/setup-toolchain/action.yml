@@ -23,6 +23,15 @@ inputs:
       常量 + 真编译 .c），出包链路只需要 tools/nox.zip 的静态库形态。
     required: false
     default: 'false'
+  host-cc:
+    description: |
+      是否把裸 `clang` 转发到 NDK target 包装器（**宿主端测试专用**）。
+      判据：全仓 grep 裸 clang，用它的全是 scripts/**/tests/test-*.sh；
+      出包链路（protect.sh）全程用 ndk-build/CMake 的绝对路径编译器，
+      **不读 PATH 里的 clang**。故出包 job 传 false 可省掉那步
+      （含一次 NDK clang 冷启动验证，实测 ~5s）。
+    required: false
+    default: 'true'
   nox-ref:
     description: |
       nox 源码的 git ref。默认 'main'——不写死 tag，因为 tag 会漂：
@@ -68,7 +77,28 @@ runs:
     #    但那是"跳过"不是"通过"。直到 2026-11-22 一次真改代码才暴露。
     #
     # prebuilt 目录名依宿主架构而异（linux-x86_64 / linux-aarch64），动态探测。
+    # ── 导出 ANDROID_NDK_HOME / ANDROID_NDK_ROOT（两个 job 都要，0s）──
+    # ⚠️ 2026-12-21 从 clang 步骤里拆出来：原来两条 echo 与 clang 包装器
+    #    挤在同一步，出包 job 不需要 clang 却被一起拖住（整步 8~10s，其中
+    #    clang 冷启动验证 ~5s）。
+    # ⚠️ 两个变量都要导出：protect job 的「执行模块编排」只传了
+    #    ANDROID_NDK_HOME（workflow 1607 行），而 protect.sh 的
+    #    llvm-ar / llvm-strip 探测会回退读 ANDROID_NDK_ROOT（3219/3446 行）。
+    - name: 导出 ANDROID_NDK_HOME / ANDROID_NDK_ROOT
+      shell: bash
+      run: |
+        NDK="${{ steps.ndk.outputs.ndk-path }}"
+        test -d "$NDK" || { echo "❌ NDK 目录不存在: $NDK"; exit 1; }
+        echo "ANDROID_NDK_HOME=$NDK" >> "$GITHUB_ENV"
+        echo "ANDROID_NDK_ROOT=$NDK" >> "$GITHUB_ENV"
+        echo "导出 ANDROID_NDK_HOME=$NDK"
+
+    # ⚠️ 2026-12-21：**只给宿主端测试**（inputs.host-cc）。
+    #    判据：全仓 `grep -rn '\bclang\b' scripts/`（排除 tests/）→ 0 处
+    #    （只有注释文案）。用裸 clang 的全是 scripts/**/tests/test-*.sh，
+    #    出包链路（protect.sh → ndk-build/CMake）用绝对路径编译器，不读 PATH。
     - name: 让裸 clang 指向 NDK 的工具链（宿主测试用）
+      if: inputs.host-cc == 'true'
       shell: bash
       run: |
         set -o pipefail
@@ -120,15 +150,6 @@ runs:
           | clang -x c -fsyntax-only - \
           || { echo "❌ 转发后的 clang 找不到 jni.h / android/log.h"; exit 1; }
         echo "✔ 裸 clang 已可编 Android 头（jni.h / android/log.h 验证通过）"
-
-        # ⚠️ 把 NDK 根目录导出成环境变量（2026-11-22）：
-        #    test-cstrdec.sh 等测试用 ${ANDROID_NDK_HOME}/toolchains/.../sysroot
-        #    找 jni.h。此前该变量只在 protect job 的【执行模块编排】那一步
-        #    局部设置，test job 里是空的 → 探测全部落空 → 退回 ${PREFIX}/include
-        #    → 拿到 Termux/系统头文件 → 报"stdlib.h 里的错"，指向完全错误的方向。
-        echo "ANDROID_NDK_HOME=$NDK" >> "$GITHUB_ENV"
-        echo "ANDROID_NDK_ROOT=$NDK" >> "$GITHUB_ENV"
-        echo "导出 ANDROID_NDK_HOME=$NDK（供宿主测试定位 sysroot）"
 
         # 诊断落日志：宿主测试失败时能一眼看到本次环境的实际形态，
         # 不用去猜"CI 上到底是哪个 clang、哪个 sysroot"（2026-11-22）。
