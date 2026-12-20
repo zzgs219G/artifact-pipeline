@@ -262,9 +262,20 @@ so-lock 52 项 11 s · 编译 injectneeded 9 s（**cache 未命中那次；命�
 安装 build-tools 10 s · 编译 Rust 核心 **8 s → 0.25 s** · 上传 R2 5 s。
 
 **已判定「不建议再动」**：pip 解包安装 ~3.4 s（缓存只省下载）·
-安装 build-tools 10 s（缓存了但版本对不上更危险）· 文档断言数 16 s
-（它是在**审文档**，跳过就假绿）。剩下的大头（模块编排 25 s、
-端到端测试 12/11/6 s）是实质工作。
+文档断言数 16 s（它是在**审文档**，跳过就假绿）。剩下的大头
+（模块编排 25 s、端到端测试 12/11/6 s）是实质工作。
+
+**2026-12-21 又省了两处（已上 CI 实测）**：
+- **安装 build-tools**：原来无条件调 `setup-android`（~5 s），而 GitHub
+  ubuntu-24.04 镜像**已经预装** build-tools 34.0.0（`ANDROID_HOME=/usr/local/lib/android/sdk`）。
+  现在先查预装 → 命中就跳过（实测：该 step `skipped`）。
+- **让裸 clang 指向 NDK**（setup-toolchain 里）：只给宿主端测试用。
+  合并后出包 job 传 `host-cc: 'false'` → 实测 `duration_ms=0`（跳过）。
+  对比 test job 同一 step 仍然跑、**3.9 s** —— 出包 job 省的就是这个。
+  判据：全仓 grep 裸 clang（排除 tests/）→ 0 处。
+- ⚠️ **但「准备工具链」仍是 8 s** —— 内部耗时实测（CI 日志）：
+  `缓存 pip` 2.5 s + `安装 python 依赖` 4.1 s = **6.6 s 占 82%**。
+  JDK/NDK/解压全部 <0.2 s。pip 那两步不在今天改的范围。
 
 ---
 
