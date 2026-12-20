@@ -92,6 +92,62 @@ _core_needs_so() {
      || $WANT_ENVCHECK -eq 1 || $WANT_NATIVE_STUB -eq 1 ]]
 }
 
+# ── _use_byte_layer — 「本次走 dex 字节层（不反汇编）」的唯一判据 ────────
+#
+# 字节层 = apktool `d -r -s`（不反汇编，dex 原样）+ DexPatcher 改字节 + `b`（打包）。
+# 实测（样本.apk）：解包 0.36s / 回编 0.81s / 字节层 4 步 2.6s ≈ **4.1s**
+#   vs 现状（`-r` 反汇编）**14.6s**（解包 3.9 + 回编 10.7）。
+#
+# 为什么要有这个判据（而不是全局替换）：
+#   · **stringenc / anti-diff 还在改 smali**（用户明确：这两块不动）。
+#     勾了它们就必须走原来的 `-r`（反汇编）→ 字节层不能用。
+#   · `--packer` 之后没有 smali 阶段的处理 → 不受影响。
+#   · `WANT_PROFILEABLE=1` 需要**文本 manifest**（`repack_unpack` 走完整解码）→ 同理。
+#
+# 判据（全部满足才走字节层）：
+#   1. 勾了 --dex2c（只有这条路径有字节层实现）
+#   2. 没勾 stringenc / anti-diff（它们改 smali）
+#   3. 没勾 profileable（它要文本 manifest）
+#   4. tools/ 下三个 jar + 桥接 class 都在（缺一个就回落 smali 路径，不报错）
+_use_byte_layer() {
+  [[ $WANT_TRANSPILE -eq 1 ]] || return 1
+  [[ $WANT_STRINGENC -eq 0 && $WANT_ANTIDIFF -eq 0 ]] || return 1
+  [[ "${WANT_PROFILEABLE:-0}" == "0" ]] || return 1
+  local j
+  for j in dexpatcher.jar kotlin-stdlib.jar smali-dexlib2.jar; do
+    [[ -f "$ROOT/tools/$j" ]] || return 1
+  done
+  # 桥接 class 可以**现场编**（javac 在 JDK 里，apktool 本来就要 JDK）。
+  # 不把 .class 提交进仓库：`.gitignore` 有全局 `*.class`（第 29 行），
+  # 而且编译产物进 git 会让「改了源码忘了重编」变成静默失效。
+  _ensure_dexbytes_classes || return 1
+  return 0
+}
+
+# _ensure_dexbytes_classes — 确保桥接 class 已编译（幂等，就地编）
+#
+# 产物落在 `scripts/repack/dexbytes/classes/`（**不进 git**，`.gitignore` 的
+# `*.class` 会忽略它 —— 这正是想要的：改了 .java 必然重编）。
+_ensure_dexbytes_classes() {
+  local src="$ROOT/scripts/repack/dexbytes"
+  local cls="$src/classes"
+  local j
+  # 三个 .java 都有对应的 .class 且比源码新 → 不必重编
+  if [[ -f "$cls/dexbytes/ProtectBridge.class" && -f "$cls/dexbytes/SmallDex.class" ]] \
+     && [[ "$cls/dexbytes/ProtectBridge.class" -nt "$src/ProtectBridge.java" ]] \
+     && [[ "$cls/dexbytes/SmallDex.class" -nt "$src/SmallDex.java" ]]; then
+    return 0
+  fi
+  mkdir -p "$cls" || return 1
+  # ⚠️ 两个 classpath 不能混：ProtectBridge 用**完整** dexlib2（有 Opcodes.forApi）；
+  #    SmallDex 用 **apktool.jar 的精简版**（SmaliBuilder 依赖 Opcodes(int) 构造器）。
+  #    实测混用会 `NoSuchMethodError: Opcodes.<init>(int)`。
+  javac -cp "$ROOT/tools/dexpatcher.jar:$ROOT/tools/kotlin-stdlib.jar:$ROOT/tools/smali-dexlib2.jar" \
+        -d "$cls" "$src/ProtectBridge.java" 2>/dev/null || return 1
+  javac -cp "$ROOT/tools/apktool.jar" -d "$cls" "$src/SmallDex.java" 2>/dev/null || return 1
+  return 0
+}
+
 # ── 解析勾选（勾选顺序无关，执行顺序由下面 STEP 区硬编码） ────────────
 usage() {
   # 打印文件头部的注释块(第 2 行起、到第一条非注释行/代码前为止),
@@ -1488,6 +1544,29 @@ WANT_ENGINE=0
 if [[ $WANT_DEX2C -eq 1 || $WANT_DEX2C_STUB -eq 1 ]]; then WANT_ENGINE=1; fi
 TRANSPILE_RULES="$DEX2C_RULES"
 
+# ── BYTE_LAYER —— 本次 STEP5 走 dex 字节层（跳过 smali 往返）──────────
+#
+# 判据在 `_use_byte_layer`（见文件上方）。这里只是把它落到变量上，
+# 因为 `repack_unpack`（lib-repack.sh）要读它来决定 `-s`。
+# ⚠️ 判据引用 WANT_STRINGENC/WANT_ANTIDIFF/WANT_PROFILEABLE，这三者要到
+#    参数解析后才定 → 所以赋值必须在【参数解析之后】。
+BYTE_LAYER=0
+if _use_byte_layer; then
+  BYTE_LAYER=1
+  log_info "dex 字节层已启用（apktool d -r -s 不反汇编 + DexPatcher 改字节）"
+else
+  # 说清为什么没启用 —— 否则「怎么没快」要靠猜
+  if [[ $WANT_TRANSPILE -eq 1 ]]; then
+    if [[ $WANT_STRINGENC -eq 1 || $WANT_ANTIDIFF -eq 1 ]]; then
+      log_info "字节层未启用：stringenc / anti-diff 改 smali → 必须走反汇编解包"
+    elif [[ "${WANT_PROFILEABLE:-0}" == "1" ]]; then
+      log_info "字节层未启用：profileable 需要文本 manifest → 走完整解码"
+    else
+      log_warn "字节层未启用：tools/ 下缺 dexpatcher.jar / kotlin-stdlib.jar / smali-dexlib2.jar 或桥接 class（回落 smali 路径）"
+    fi
+  fi
+fi
+
 # obfuscate 是编译期 pass，必须作用于 so。没有 so 来源时它无事可做。
 # 不静默跳过（那会让用户以为混淆生效了），直接 fail-fast。
 if [[ $WANT_OBFUSCATE -eq 1 \
@@ -2772,6 +2851,34 @@ fi
 log_step 5 6 "解包注入重打包"
 repack_unpack "$WORK/decompiled" "$STEP5_APK"
 
+# ── 字节层路径（BYTE_LAYER=1）：一次做完 4 个 smali 步骤 ──────────────
+#
+# 替代下面 4 处 smali 处理（实测 ~12s → 字节层 6.3s，解包/回编另省 13s）：
+#   ① mark-native（标 native + 插 loadLibrary）
+#   ② 第③层（每个 return-void 前插 LoaderInit->load）
+#   ③ 第④层（ProviderInit + AXML 注册 provider）
+#   ④ javacheck（注入 3 个类 + onCreate 调用点）
+#
+# ⚠️ 这里的顺序是**注入顺序**，不是执行顺序：
+#   · 第①层的 loadLibrary 必须在第③层之前（后者要靠它把 so 拉起来）
+#   · javacheck 的调用点后插 → 排在最前（onCreate 的第一条）
+#   · 第④层的 AXML 只动 manifest，与 dex 无关
+# ⚠️ 这 4 处在 BYTE_LAYER=1 时必须**跳过**（否则 smali 步骤会对着不存在的
+#    smali 目录操作 → 报错或静默无效）。条件见下面各处的 `BYTE_LAYER -eq 0`。
+if [[ $BYTE_LAYER -eq 1 ]]; then
+  echo ""
+  echo "⚡ BYTE_LAYER=1：dex 字节层注入（不反汇编）"
+  # 开关与 smali 路径对齐（同样的名字、同样的语义）
+  _bd_args=()
+  [[ $WANT_SIGCHECK -eq 1 ]] || _bd_args+=(--no-javacheck)
+  [[ "$NC_LOADLIB" == "1" ]] || _bd_args+=(--no-loadlib)
+  [[ "$NC_DIRECT_LOAD" == "1" ]] || _bd_args+=(--no-direct)
+  [[ "$NC_PROVIDER_LOAD" == "1" ]] || _bd_args+=(--no-provider)
+  python3 "$ROOT/scripts/inject/inject-dex-bytes.py" "$WORK/decompiled" \
+    --compiled "$WORK/project/jni/nc/compiled_methods.txt" --so-name nc \
+    "${_bd_args[@]}"
+fi
+
 # ⚠️ 2026-12-14：解包与 so 无关（纯 dex 组合也要解）→ 已提到条件外。
 #    此前它被包在「有 so」if 里，纯 --anti-diff / --packer 连解包都被跳过
 #    → 后续注入/anti-diff 对着不存在的目录操作，出不了包
@@ -3482,10 +3589,17 @@ print(','.join(nox_only))
 fi
 
 if [[ $WANT_TRANSPILE -eq 1 ]]; then
+  # ⚠️ BYTE_LAYER=1 时跳过：字节层路径已由 inject-dex-bytes.py 做完（含 loadLibrary）
+  # ⚠️ 必须**在**这个 if 内部判 BYTE_LAYER，不能并到外层条件 ——
+  #    外层写 `WANT_TRANSPILE -eq 1 && BYTE_LAYER -eq 0` 会让 BYTE_LAYER=1 时
+  #    掉进下面的 `elif`（原来 WANT_TRANSPILE=1 绝不走 elif）→ 多跑一次
+  #    inject-loadlib.py（对着没有 smali 的目录），行为被悄悄改了。
+  if [[ $BYTE_LAYER -eq 0 ]]; then
   # native 化：把已抽进 smali 的方法改成 native 壳，并插 System.loadLibrary("nc")
   # （dcc 原版只在自带重打包路径里做壳替换且不插 loadLibrary，纯成品 APK 后处理必须自动补齐）
   python3 "$ROOT/scripts/repack/mark-native.py" \
     "$WORK/project/jni/nc/compiled_methods.txt" "$WORK/decompiled"
+  fi
 elif [[ $WANT_SIGCHECK -eq 1 || $WANT_ENVCHECK -eq 1 ]]; then
   # 只有 so、没有 dex2c 转译时，必须显式插 loadLibrary("nc") —— 否则
   # so 编出来了但没有任何 Java 代码去 dlopen 它，等于装了个摆设。
@@ -3542,7 +3656,8 @@ fi
 #    在解包被提到 STEP3/4 条件之外【之前】这里是靠"解包还没发生 →
 #    注入器报不是目录"侥幸躲过的（实测 rc=2 才走到下面的跳过分支）。
 #    守卫写成显式判据，不再依赖那个巧合。
-if [[ "$NC_PROVIDER_LOAD" == "1" ]] && _core_needs_so; then
+# ⚠️ BYTE_LAYER=1 时跳过：字节层路径已由 inject-dex-bytes.py 做完（含 AXML 注册）
+if [[ "$NC_PROVIDER_LOAD" == "1" ]] && _core_needs_so && [[ $BYTE_LAYER -eq 0 ]]; then
   echo ""
   echo "📦 NC_PROVIDER_LOAD=1：注入第四层兜底（AXML 注册 ContentProvider）"
   _pv_rc=0
@@ -3564,7 +3679,8 @@ fi
 # so(nc_link.c) —— 指纹永不过境进 dex;so 缺失 → fail-closed 杀,loadLibrary
 # 由"可删开关"变"承重墙"(修复 sigcheck-only 删开关静默绕过的最大缺口)。
 # 必须在插桩/loadLibrary 之后、stringenc 之前:新类常量可被 stringenc 顺带加密。
-if [[ $WANT_SIGCHECK -eq 1 ]]; then
+# ⚠️ BYTE_LAYER=1 时跳过：字节层路径已由 inject-dex-bytes.py 做完
+if [[ $WANT_SIGCHECK -eq 1 ]] && [[ $BYTE_LAYER -eq 0 ]]; then
   _stage_javacheck
 fi
 
@@ -3588,7 +3704,8 @@ fi
 # ⚠️ 2026-12-14 同 ④ 层：本层注入 LoaderInit（往 dex 插 invoke-static）。
 #    没有 libnc.so 时注入它，运行期 System.load 必失败（catch 吞掉不崩，
 #    但产物平白多一个类 + 一次无用的 load 尝试）。守卫同 ④。
-if [[ "$NC_DIRECT_LOAD" == "1" ]] && _core_needs_so; then
+# ⚠️ BYTE_LAYER=1 时跳过：字节层路径已由 inject-dex-bytes.py 做完
+if [[ "$NC_DIRECT_LOAD" == "1" ]] && _core_needs_so && [[ $BYTE_LAYER -eq 0 ]]; then
   echo ""
   echo "🕵️ NC_DIRECT_LOAD=1：注入第三层兜底（直调 System.load + 字符串加密）"
   # ⚠️ 失败是否致命：取决于"本来该不该有注入点"。
@@ -3928,9 +4045,22 @@ repack_force_debuggable_off "$WORK/decompiled"
 #
 # 耗时：没有超标的 dex 时约 3~5 秒（数一遍 .method + 读 header）。
 # 失败不阻断：让 apktool 的报错暴露，不在这里吞掉。
-python3 "$ROOT/scripts/repack/dex-rebalance.py" "$WORK/decompiled" \
-  --apk "$IN_APK" --split \
-  || log_warn "[dex-split] 拆分失败，继续（若回编报 out of range 请查此项）"
+# ⚠️ BYTE_LAYER=1 时跳过 dex-rebalance：它扫的是 `smali*/` 目录，
+#    而 `-s`（不反汇编）解包**没有 smali 目录** —— 跑了必然找不到东西。
+#    ⚠️ 这是字节层路径的**已知未覆盖**：dex 方法数贴顶（R8 后 classes.dex
+#    65519/65536）的包，字节层注入后回编会报
+#    `Unsigned short value out of range: 65536`。
+#    判据：`dex-rebalance.py --check --apk <apk>` 会读 header 报余量 ——
+#    贴顶的包要么不要走字节层，要么先在 smali 路径重排。
+#    TODO：给 `-s` 模式实现「按 dex 文件拆分」（不是按 smali 目录）——
+#    见 docs/待办-字节层接入.md。
+if [[ $BYTE_LAYER -eq 0 ]]; then
+  python3 "$ROOT/scripts/repack/dex-rebalance.py" "$WORK/decompiled" \
+    --apk "$IN_APK" --split \
+    || log_warn "[dex-split] 拆分失败，继续（若回编报 out of range 请查此项）"
+else
+  log_info "[dex-split] 字节层路径跳过（-s 模式没有 smali 目录；见 docs/待办-字节层接入.md）"
+fi
 
 repack_build "$WORK/decompiled" "$WORK/unsigned.apk"
 

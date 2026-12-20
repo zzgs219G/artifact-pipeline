@@ -41,8 +41,18 @@ repack_unpack() {
   # manifest + 完整资源上下文回编（手拼二进制 6 轮全败，见
   # 手拼 AXML 六轮全败的教训）。只有这个开关要文本态。
   # 云端 aapt2 正常，完整解码多花 2~3 分钟可接受。
+  #
+  # ⚠️ 2026-12-21 加 `-s`（不反汇编）分支：走字节层时（`_use_byte_layer`）
+  # dex **原样**放在解包目录根部（`classes.dex` / `classes2.dex`…），
+  # 没有 `smali*/` 目录 → 回编时 apktool **不汇编 smali**。
+  # 实测（样本.apk）：`d -r -s` 0.36s / `b` 0.81s vs `d -r` 3.9s / `b` 10.7s。
+  # ⚠️⚠️ `-s` 下 `--no-debug-info` **不生效**（不解 dex，没机会做）——
+  #     实测解出的 classes.dex 仍有 887 个 debug_info。DexPatcher 已能处理
+  #     （`insertBeforeReturn` 会丢掉目标方法的 debug_info_off）。
   if [[ "${WANT_PROFILEABLE:-0}" == "1" ]]; then
     java -jar "$APKTOOL_JAR" d -f --no-debug-info -o "$out" "$apk"
+  elif [[ "${BYTE_LAYER:-0}" == "1" ]]; then
+    java -jar "$APKTOOL_JAR" d -r -s -f --no-debug-info -o "$out" "$apk"
   else
     java -jar "$APKTOOL_JAR" d -r -f --no-debug-info -o "$out" "$apk"
   fi

@@ -151,7 +151,17 @@ def iter_smali_files(decompiled_dir):
 
 
 def scan_class_names(decompiled_dir):
-    """{全名描述符: 简名} —— 碰撞检查与混淆风格判定共用。"""
+    """{全名描述符: 简名} —— 碰撞检查与混淆风格判定共用。
+
+    ⚠️ 两种来源（2026-12-21 加第二种）：
+      · **有 smali 目录**（`apktool d -r` 反汇编）→ 逐文件读 `.class` 行（原路径）
+      · **没有 smali 目录**（`apktool d -r -s` 不反汇编）→ 用
+        `dexbytes.ProtectBridge --list-classes <dex>` 从 dex 读
+
+    为什么必须有第二种：字节层接入（`-s` 解包）后**没有 smali 目录**，
+    而本函数是「注入类自适应命名（pick_wrapper_name）」的唯一输入 ——
+    没有它整个 javacheck 注入会失败。
+    """
     names = {}
     cls_re = re.compile(r'^\.class[^;]*?\s(L[^;]+;)\s*$')
     for path in iter_smali_files(decompiled_dir):
@@ -162,6 +172,43 @@ def scan_class_names(decompiled_dir):
                     desc = m.group(1)
                     simple = desc[desc.rfind('/') + 1:-1]
                     names[desc] = simple
+    if names:
+        return names
+    # 没有 smali 目录 → 从 dex 读（`-s` 模式）
+    return _scan_class_names_from_dex(decompiled_dir)
+
+
+def _scan_class_names_from_dex(decompiled_dir):
+    """从解包目录根部的 `classes*.dex` 读类名（`-s` 模式的回退）。
+
+    ⚠️ 失败返回空 dict（调用方 pick_wrapper_name 会走「普通包」分支）——
+       比抛异常好：命名不是安全边界，宁可退化成默认名也别让构建停在这里。
+    """
+    import subprocess
+    root = os.path.dirname(os.path.dirname(os.path.dirname(_HERE)))
+    bridge = os.path.join(root, 'scripts', 'repack', 'dexbytes')
+    cp = os.pathsep.join([
+        os.path.join(root, 'tools', 'dexpatcher.jar'),
+        os.path.join(root, 'tools', 'kotlin-stdlib.jar'),
+        os.path.join(root, 'tools', 'smali-dexlib2.jar'),
+        os.path.join(bridge, 'classes'),
+    ])
+    names = {}
+    for fn in sorted(os.listdir(decompiled_dir)):
+        if not (fn.startswith('classes') and fn.endswith('.dex')):
+            continue
+        p = os.path.join(decompiled_dir, fn)
+        try:
+            out = subprocess.run(
+                ['java', '-cp', cp, 'dexbytes.ProtectBridge', '--list-classes', p],
+                capture_output=True, timeout=120,
+            ).stdout.decode('utf-8', 'replace')
+        except Exception:
+            continue
+        for line in out.splitlines():
+            d = line.strip()
+            if d.startswith('L') and d.endswith(';'):
+                names[d] = d[d.rfind('/') + 1:-1]
     return names
 
 
