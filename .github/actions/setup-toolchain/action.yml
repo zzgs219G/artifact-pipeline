@@ -190,26 +190,44 @@ runs:
         [ -z "$BAD" ] || { echo "❌ nox.zip 含 C 源码（应为静态库形态）: $BAD"; exit 1; }
         echo "✔ nox 生产包（静态库形态）已就位"
 
-    # ── python 依赖（2026-12-19 加缓存）────────────────────────────
-    # 实测（run 50488075588，protect job）：这一步 **3.44 s**，占整条
-    # 「准备工具链」10 s 的 37%。它每次从 PyPI 下载 networkx/lxml/
-    # asn1crypto/pyasn1……（冷缓存时）。
-    # 改法：对 pip 的 http 缓存（~/.cache/pip）加 actions/cache@v4，
-    #       key 带 requirements.txt 的 hash（版本改了 key 就换）。
-    # ⚠️ 但那只省「下载」——pip 仍要解包安装（wheel 装进 site-packages
-    #    的耗时无法缓存，只能靠它自己）。所以收益是 3.44 s → 预计 ~1.5-2 s。
-    # ⚠️ 和 workflow 里的其它 cache 不冲突（不同 key 前缀）。
-    - name: 缓存 pip 下载（python 依赖）
+    # ── python 依赖（2026-12-21 改为缓存**装好的** site-packages）──
+    # 实测（2026-12-20 CI 日志逐行时间戳，protect job）：
+    #   「安装 python 依赖」4.1 s = pip 启动 1.2 + 解析 1.6 + 真装 1.0
+    #   前面「缓存 pip 下载」2.5 s 是恢复 8MB 的 ~/.cache/pip tarball，
+    #   而**下载本来就是 0**（全是 Using cached）→ 那 2.5 s 白花。
+    # 所以改成缓存**装完的 site-packages**（pip 装到用户目录：
+    #   ~/.local/lib/pythonX.Y/site-packages，因为系统 site-packages 不可写）
+    #   + 先试 import：能 import 就跳过 pip（0 s）。
+    # ⚠️ key 里带 python 的 major.minor：小版本变了（3.12→3.13）缓存必须失效，
+    #    否则拿到的是为旧解释器装的 wheel（实测日志 python3 是 3.12）。
+    # ⚠️ path 用通配符 python*：硬编码 python3.12 在换版后 cache 会「以为是写进
+    #    这个路径但没有」，静默落空。
+    - name: 检测 python 版本（给 cache key 用）
+      id: pyver
+      shell: bash
+      run: |
+        set -o pipefail
+        echo "ver=$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')" >> "$GITHUB_OUTPUT"
+        echo "python=$(python3 --version)"
+
+    - name: 缓存已装的 site-packages（python 依赖）
       uses: actions/cache@v4
       with:
-        path: ~/.cache/pip
-        key: pip-cache-${{ runner.os }}-${{ hashFiles('tools/Dex2C/requirements.txt') }}
+        path: ~/.local/lib/python*/site-packages
+        key: pip-site-${{ runner.os }}-py${{ steps.pyver.outputs.ver }}-${{ hashFiles('tools/Dex2C/requirements.txt') }}
         restore-keys: |
-          pip-cache-${{ runner.os }}-
+          pip-site-${{ runner.os }}-py${{ steps.pyver.outputs.ver }}-
 
     - name: 安装 python 依赖
       shell: bash
-      run: pip3 install -r tools/Dex2C/requirements.txt
+      run: |
+        set -o pipefail
+        # 缓存命中（site-packages 已恢复）→ import 得通 → 跳过 pip
+        if python3 -c 'import networkx, lxml, asn1crypto, pyasn1' 2>/dev/null; then
+          echo "✅ python 依赖已就绪（site-packages 缓存命中）→ 跳过 pip"
+        else
+          pip3 install -r tools/Dex2C/requirements.txt
+        fi
 
     # ── 可选：nox 源码形态（仅 so 层测试需要）──────────────────────
     # 测试脚本的 ensure_nox_src 认 <repo>/../nox/scripts/so-guard，
