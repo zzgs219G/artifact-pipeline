@@ -273,9 +273,14 @@ so-lock 52 项 11 s · 编译 injectneeded 9 s（**cache 未命中那次；命�
   合并后出包 job 传 `host-cc: 'false'` → 实测 `duration_ms=0`（跳过）。
   对比 test job 同一 step 仍然跑、**3.9 s** —— 出包 job 省的就是这个。
   判据：全仓 grep 裸 clang（排除 tests/）→ 0 处。
-- ⚠️ **但「准备工具链」仍是 8 s** —— 内部耗时实测（CI 日志）：
-  `缓存 pip` 2.5 s + `安装 python 依赖` 4.1 s = **6.6 s 占 82%**。
-  JDK/NDK/解压全部 <0.2 s。pip 那两步不在今天改的范围。
+- **python 依赖**（同日第三处）：缓存 `~/.local/lib/python*/site-packages`
+  （不是 `~/.cache/pip` 的下载缓存 —— 下载本来就是 0，那 2.5 s 是白花）
+  + 先试 `import` 能过就跳过 pip。
+  **实测**：`安装 python 依赖` **4101 ms → 221 ms**；`缓存 pip 下载` 2.5 s
+  变成 `恢复 site-packages` 1.45 s；**「准备工具链」8 s → 3 s**。
+  ⚠️ key 带 python major.minor（换版后不能拿旧 wheel）；path 用 `python*` 通配符。
+- **结果**：protect job 55 s → **44 s**；整个 run 127 s → **110 s**。
+  剩下 3 s 里 1.45 s 是恢复缓存本身（8 MB 解包），其余全是百毫秒级小步。
 
 ---
 
