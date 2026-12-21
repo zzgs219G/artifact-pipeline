@@ -246,12 +246,10 @@ def _method_has_marker(lines, method_name, method_sig):
     for i, line in enumerate(lines):
         s = line.strip()
         if s.startswith('.method'):
-            m = _re.search(r'\.method\s+(.*)$', s)
             in_target = False
-            if m:
-                nm = _re.search(r'([^\s(]+)(\([^)]*\)\S+)$', m.group(1))
-                if nm and nm.group(1) == method_name and nm.group(2) == method_sig:
-                    in_target = True
+            h = _SMALI.parse_method_header(s)      # ⚠️ lib（2026-12-21）
+            if h and h['name'] == method_name and h['proto'] == method_sig:
+                in_target = True
             continue
         if s.startswith('.end method'):
             in_target = False
@@ -332,12 +330,8 @@ def _is_final_in_super_chain(decompiled_dir, start_desc, method_name, method_sig
             s = line.strip()
             if not s.startswith('.method'):
                 continue
-            m = _re.search(r'\.method\s+(.*)$', s)
-            if not m:
-                continue
-            rest = m.group(1)
-            nm = _re.search(r'([^\s(]+)(\([^)]*\)\S+)$', rest)
-            if not nm or nm.group(1) != method_name or nm.group(2) != method_sig:
+            h = _SMALI.parse_method_header(s)      # ⚠️ lib（2026-12-21）
+            if not h or h['name'] != method_name or h['proto'] != method_sig:
                 continue
             # 访问标志里有 final 即不可覆写
             if _re.search(r'\bfinal\b', rest):
@@ -434,14 +428,8 @@ def inject_call_site(path, install_desc, method_name, method_sig):
         s = line.strip()
         if not s.startswith('.method'):
             continue
-        m = re.search(r'\.method\s+(.*)$', s)
-        if not m:
-            continue
-        rest = m.group(1)
-        nm = re.search(r'([^\s(]+)(\([^)]*\)\S+)$', rest)
-        if not nm:
-            continue
-        if nm.group(1) != method_name or nm.group(2) != method_sig:
+        h = _SMALI.parse_method_header(s)          # ⚠️ lib（2026-12-21）
+        if not h or h['name'] != method_name or h['proto'] != method_sig:
             continue
         target = i
         break

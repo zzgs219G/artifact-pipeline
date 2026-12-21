@@ -61,11 +61,15 @@ def read(rel):
 
 
 # 手写指纹：本该用 lib-smali / lib-smali-params 却自己写的形态
+# ⚠️ 2026-12-21 修：原来 pattern 里写的是 `\s`（正则的空白）——
+#    但源码里是 **`\s` 这两个字符**（反斜杠 + s），所以一个都匹配不到
+#    （实测：改完 pattern 后手写指纹从 6 → 12 处）。
+#    正确写法：用 `re.escape` 或者把反斜杠写两次。
 PATTERNS = {
     '.locals/.registers 正则': re.compile(
-        r"re\.(?:match|search|compile)\(\s*r?['\"][^'\"]*\\\.(?:locals|registers)\s"),
+        r"re\.(?:match|search|compile|sub)\(\s*r?['\"][^'\"]*\\\.(?:locals|registers)"),
     '.method 头正则': re.compile(
-        r"re\.(?:match|search|compile)\(\s*r?['\"][^'\"]*\\\.method\s"),
+        r"re\.(?:match|search|compile)\(\s*r?['\"][^'\"]*\\\.method"),
     '自己定义参数槽计数函数': re.compile(
         r'^def\s+_?(?:count_)?param_(?:words|slots|regs)\b', re.M),
 }
