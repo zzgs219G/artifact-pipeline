@@ -38,7 +38,11 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.dirname(os.path.dirname(_HERE))       # uncheck → scripts → 仓库根
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
-from scripts.lib import loader, manifest as _manifest, apk_signing as _signing   # noqa: E402
+from scripts.lib import (loader, manifest as _manifest, apk_signing as _signing,
+                         smali as _SMALI, smali_params as _SMALI_PARAMS)   # noqa: E402
+# ⚠️ 2026-12-21：**smali 文本解析统一走 lib-smali / lib-smali-params**。
+#    本文件原先自己写了一份 `_method_info`（.method 头 + .registers/.locals
+#    正则 + 参数槽计数）。见 `scripts/lib/README.md` 的「先找有没有现成的」表。
 
 MARKER = '# nc-uncheck-applied v1'
 CALL_MARKER = '# nc-uncheck-call'
@@ -193,39 +197,24 @@ def find_smali_file(decompiled_dir, desc):
 
 
 def _method_info(lines, start_idx):
-    """解析 .method 头，返回 (is_static, proto, 参数槽数)。"""
-    header = lines[start_idx].strip()
-    m = re.search(r'\.method\s+(.*)$', header)
-    if not m:
+    """解析 .method 头，返回 (is_static, proto, 参数槽数)。
+
+    ⚠️ 2026-12-21：**委托 lib-smali / lib-smali-params**（不再手写）。
+      原来这里自己写了一份 `.method` 正则 + 参数槽逐字符扫描。
+      · 头解析 `_SMALI.parse_method_header`（用第一个 '(' 切 proto；
+        旧写法用「子串切 + 逐字符扫描」而非 lib 的切法，在 R8 合成方法名带括号时会切错）
+      · 参数槽 `_SMALI_PARAMS.count_param_slots`
+    ⚠️ 返回的 `slots` **不含 this**（调用方自己看 is_static，见
+       `_param_physical_index`）—— 与旧实现同语义，不要改。
+    """
+    h = _SMALI.parse_method_header(lines[start_idx].strip())
+    if h is None:
         return None
-    rest = m.group(1)
-    is_static = ' static ' in ' ' + rest + ' '
-    proto_m = re.search(r'(\([^)]*\)\S+)$', rest)
-    if not proto_m:
+    is_static, proto = h['is_static'], h['proto']
+    n = _SMALI_PARAMS.count_param_slots('.method x' + proto)
+    if n is None:
         return None
-    proto = proto_m.group(1)
-    # 参数槽：J/D 占 2 槽
-    params = proto[1:proto.index(')')]
-    slots = 0
-    i = 0
-    while i < len(params):
-        if params[i] in 'JD':
-            slots += 2
-            i += 1
-        elif params[i] == '[':
-            slots += 1
-            while i < len(params) and params[i] == '[':
-                i += 1
-            if i < len(params) and params[i] == 'L':
-                i = params.index(';', i) + 1
-            else:
-                i += 1
-        elif params[i] == 'L':
-            slots += 1
-            i = params.index(';', i) + 1
-        else:
-            slots += 1
-            i += 1
+    slots = n - (0 if is_static else 1)      # 去掉 this
     return is_static, proto, slots
 
 
@@ -272,61 +261,27 @@ def _method_has_marker(lines, method_name, method_sig):
     return False
 
 
-def _register_ok(lines, start_idx, param_index):
-    """判断参数寄存器物理编号是否 ≤ v15（invoke-static 是 35c，上限 v15）。
-
-    param_index: 0 表示 p0。
-    """
-    # 找 .registers 或 .locals
-    reg_total = None
-    locals_n = None
-    for i in range(start_idx, min(start_idx + 40, len(lines))):
-        s = lines[i].strip()
-        m = re.match(r'\.registers\s+(\d+)', s)
-        if m:
-            reg_total = int(m.group(1))
-            break
-        m = re.match(r'\.locals\s+(\d+)', s)
-        if m:
-            locals_n = int(m.group(1))
-            break
-    if reg_total is not None:
-        # pN 的物理编号 = reg_total - 参数槽数 + N；这里只知道 p0 起点
-        # 保守做法：p0 物理编号 = reg_total - slots，需要 slots
-        return None  # 调用方会用 proto 重算
-    if locals_n is not None:
-        return ('locals', locals_n)
-    return None
-
-
 def _param_physical_index(lines, start_idx, is_static, slots, param_index):
-    """算出 pN 的物理寄存器编号。返回 None 表示无法确定（此时必须放弃该点）。"""
-    reg_total = None
-    locals_n = None
-    for i in range(start_idx, min(start_idx + 60, len(lines))):
-        s = lines[i].strip()
-        m = re.match(r'\.registers\s+(\d+)', s)
-        if m:
-            reg_total = int(m.group(1))
-            break
-        m = re.match(r'\.locals\s+(\d+)', s)
-        if m:
-            locals_n = int(m.group(1))
-            break
-    if reg_total is not None:
-        base = reg_total - (0 if is_static else slots)
-        # p0 在实例方法时是 this，位于 locals 之后
-        if not is_static:
-            # p0 = this，p1 = 第一个参数
-            # 物理编号：reg_total - slots - 1 (this) ... 实际：p0 = reg_total - slots - 1
-            first = reg_total - slots - 1
-        else:
-            first = reg_total - slots
+    """算出 pN 的物理寄存器编号。返回 None 表示无法确定（此时必须放弃该点）。
+
+    ⚠️ 2026-12-21：`.registers/.locals` 那一行改走 `lib-smali.find_regs_line`
+      （白名单扫描：跳过 .line/.param 等伪指令，遇真指令就停）。
+      原实现是自己写正则去逐行 match。
+    ⚠️ 2026-12-21：**删掉 `_register_ok`** —— 它零调用（死代码），
+      而且里面也有一份 `.registers/.locals` 手写正则。
+    """
+    # ⚠️ 从 `.method` 行的**下一行**起找 —— find_regs_line 遇非伪指令即停，
+    #    传 start_idx 会让它撞上 `.method` 头本身 → 返回 None（实测踩过）。
+    r = _SMALI.find_regs_line(lines, start_idx + 1)
+    if r is None:
+        return None
+    _ln, kind, n = r
+    if kind == 'registers':
+        # p0 = this（实例方法）时 = reg_total - slots - 1；静态 = reg_total - slots
+        first = n - slots - (0 if is_static else 1)
         return first + param_index
-    if locals_n is not None:
-        # .locals N 表示局部寄存器数，参数从 vN 开始
-        return locals_n + param_index
-    return None
+    # `.locals N`：参数从 vN 开始（p0 就是 vN）
+    return n + param_index
 
 
 def _find_super_chain(decompiled_dir, start_desc):
