@@ -334,7 +334,10 @@ def _is_final_in_super_chain(decompiled_dir, start_desc, method_name, method_sig
             if not h or h['name'] != method_name or h['proto'] != method_sig:
                 continue
             # 访问标志里有 final 即不可覆写
-            if _re.search(r'\bfinal\b', rest):
+            # ⚠️ 2026-12-21：原来用 `rest`（旧写法的正则 group(1)）——
+            #    改用 parse_method_header 后要拿 h['modifiers']。
+            #    （漏改 → NameError: rest；CI 的 test-no-undefined-name 抓到了）
+            if _re.search(r'\bfinal\b', h['modifiers']):
                 return desc
             return None
     return None
