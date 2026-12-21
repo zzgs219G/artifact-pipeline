@@ -108,6 +108,7 @@ print('\n⑥ 缺 onCreate 时新建覆写（--ensure-entry，2026-12-21 修）')
 check('有 --ensure-entry 参数', "'--ensure-entry'" in SRC)
 check('有 _super_of（读 class_defs 的 superclass_idx）', 'def _super_of(' in SRC)
 _pb = os.path.join(ROOT, 'scripts', 'repack', 'dexbytes', 'ProtectBridge.java')
+_JC = open(os.path.join(ROOT, 'scripts', 'guard', 'javalink', 'inject-javacheck.py'), encoding='utf-8').read()
 with open(_pb, encoding='utf-8') as f:
     _pbsrc = f.read()
 check('ProtectBridge 有 ensureEntryMethods', 'ensureEntryMethods' in _pbsrc)
@@ -116,6 +117,24 @@ check('新建的方法体含 invoke-super + return-void',
 check('--ensure-entry 在 --entry/--inject-call 之前跑',
       _pbsrc.find('if (!ensureEntries.isEmpty())') < _pbsrc.find('if (!entries.isEmpty())'),
       'ensure 必须早于第③层/调用点，否则新建的 onCreate 用不上')
+
+print('\n⑦ 「读 dex 类表」只能有一份实现（2026-12-21 统一）')
+# 原来散了三份：
+#   lib-dex.classes_of（纯 Python）
+#   ProtectBridge --list-classes（dexlib2，经 inject-javacheck._scan_class_names_from_dex）
+#   inject-dex-bytes._super_of（又手写一遍 struct 偏移读 class_defs）
+check('inject-dex-bytes 的 _super_of 委托 lib-dex（不是手写 struct）',
+      '_DEXLIB.superclass_of(' in SRC and 'struct as _st' not in SRC)
+check('inject-javacheck._scan_class_names_from_dex 走 lib-dex.classes_of',
+      'dex_lib.classes_of(' in _JC)
+_jc_scan = _JC.split('def _scan_class_names_from_dex')[1].split('def pick_wrapper_name')[0]
+# 剥掉 docstring 后再看（docstring 会提「原实现是 …--list-classes」，那是说明）
+_q = _jc_scan.split('\"\"\"')
+_jc_code = ''.join(_q[i] for i in range(0, len(_q), 2))
+check('inject-javacheck 不再调 ProtectBridge --list-classes（不留 subprocess）',
+      'subprocess' not in _jc_code and 'ProtectBridge' not in _jc_code)
+check('ProtectBridge 的 --list-classes 模式已删（只留注释说明）',
+      'case "--list-classes"' not in _pbsrc and 'listClasses(byte[]' not in _pbsrc)
 
 print('\n' + '─' * 50)
 print(f'通过 {_pass}，失败 {_fail}')

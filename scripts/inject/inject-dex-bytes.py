@@ -116,41 +116,16 @@ def _dex_of_class(dec, desc):
 def _super_of(dec, dexname, class_desc):
     """类的父类描述符（`L...;`）；读不到 → None。
 
-    读 class_defs 的 superclass_idx（偏移 8）→ type_ids → string_ids。
-    用途：`--ensure-entry` 新建覆写时要写 `invoke-super {p0…}, <super>->onCreate…`。
+    ⚠️ 2026-12-21：**委托 lib-dex.superclass_of** —— 不要在调用方再手写
+       `struct.unpack_from` 读 class_defs（那正是「同一份 dex 二进制读取
+       两处实现」的漂移源；本条原先就是手写的一份）。
     """
     p = os.path.join(dec, dexname)
     try:
         with open(p, 'rb') as fp:
-            d = fp.read()
+            return _DEXLIB.superclass_of(fp.read(), class_desc)
     except OSError:
         return None
-    import struct as _st
-    try:
-        n_defs = _st.unpack_from('<I', d, _DEXLIB.OFF_CLASS_DEFS_SIZE)[0]
-        defs_off = _st.unpack_from('<I', d, _DEXLIB.OFF_CLASS_DEFS_OFF)[0]
-        type_off = _st.unpack_from('<I', d, _DEXLIB.OFF_TYPE_IDS_OFF)[0]
-        str_off = _st.unpack_from('<I', d, _DEXLIB.OFF_STRING_IDS_OFF)[0]
-
-        def _desc(type_idx):
-            ds = _st.unpack_from('<I', d, type_off + type_idx * 4)[0]
-            io = _st.unpack_from('<I', d, str_off + ds * 4)[0]
-            while d[io] & 0x80:
-                io += 1
-            io += 1
-            e = d.index(b'\0', io)
-            return d[io:e].decode('utf-8', 'replace')
-
-        for k in range(n_defs):
-            base = defs_off + k * _DEXLIB.CLASS_DEF_WIDTH
-            ci = _st.unpack_from('<I', d, base)[0]
-            if _desc(ci) != class_desc:
-                continue
-            si = _st.unpack_from('<I', d, base + 8)[0]
-            return _desc(si)
-    except Exception:
-        return None
-    return None
 
 
 def _group_sites(dec, sites, what):

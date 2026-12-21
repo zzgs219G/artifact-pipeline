@@ -309,3 +309,83 @@ def find_class_dex(dexes, class_desc):
         if class_desc in classes_of(data):
             return name
     return None
+
+
+# ── class_def_item 的其它字段：superclass / 接口（2026-12-21）──────────
+#
+# class_def_item 布局（32 字节，全 u32）：
+#   +0  class_idx        +4  access_flags    +8  superclass_idx
+#   +12 interfaces_off   +16 source_file_idx +20 annotations_off
+#   +24 class_data_off   +28 static_values_off
+#
+# 为什么放这里：`inject-dex-bytes.py` 的 `--ensure-entry` 要写
+# `invoke-super {p0…}, <super>->onCreate<sig>`（目标类没有 onCreate 时
+# 新建覆写）→ 得知道父类是谁。这份「读 class_def_item」的代码同样属于
+# 「dex 二进制读取」，不该在调用方再手写一遍 struct 偏移（2026-12-21
+# 一度在 inject-dex-bytes.py 里写过第二份）。
+
+
+def _class_def_of(data, class_desc):
+    """找到描述符为 class_desc 的 class_def_item 的**文件偏移**；没有 → None。"""
+    counts = header_counts(data)
+    if not counts:
+        return None
+    n_types = counts['type_ids_size']
+    n_defs = counts['class_defs_size']
+    type_off = struct.unpack_from('<I', data, OFF_TYPE_IDS_OFF)[0]
+    defs_off = struct.unpack_from('<I', data, OFF_CLASS_DEFS_OFF)[0]
+    str_off = struct.unpack_from('<I', data, OFF_STRING_IDS_OFF)[0]
+    for k in range(n_defs):
+        try:
+            item = defs_off + k * CLASS_DEF_WIDTH
+            class_idx = struct.unpack_from('<I', data, item)[0]
+            if class_idx >= n_types:
+                continue
+            desc_str_idx = struct.unpack_from('<I', data, type_off + class_idx * 4)[0]
+            item_off = struct.unpack_from('<I', data, str_off + desc_str_idx * 4)[0]
+            _u16, start = _read_uleb128(data, item_off)
+            end = data.find(b'\x00', start)
+            if end < 0:
+                continue
+            if data[start:end].decode('utf-8', 'replace') == class_desc:
+                return item
+        except (struct.error, IndexError, ValueError):
+            continue
+    return None
+
+
+def _type_desc_of(data, type_idx):
+    """type_ids[type_idx] 的描述符（走 descriptor_idx → string_ids）。"""
+    try:
+        type_off = struct.unpack_from('<I', data, OFF_TYPE_IDS_OFF)[0]
+        str_off = struct.unpack_from('<I', data, OFF_STRING_IDS_OFF)[0]
+        ds = struct.unpack_from('<I', data, type_off + type_idx * 4)[0]
+        io = struct.unpack_from('<I', data, str_off + ds * 4)[0]
+        _u16, start = _read_uleb128(data, io)
+        end = data.find(b'\x00', start)
+        if end < 0:
+            return None
+        return data[start:end].decode('utf-8', 'replace')
+    except (struct.error, IndexError, ValueError):
+        return None
+
+
+def superclass_of(data, class_desc):
+    """类描述符 → 父类描述符（`L...;`）。**非 dex / 类不在 / 无父类 → None**。
+
+    用途：`inject-dex-bytes.py` 的 `--ensure-entry` 要给「没有 onCreate」的
+    入口类新建覆写（`invoke-super {p0…}, <super>->onCreate<sig>`）。
+    """
+    item = _class_def_of(data, class_desc)
+    if item is None:
+        return None
+    try:
+        super_idx = struct.unpack_from('<I', data, item + 8)[0]
+    except struct.error:
+        return None
+    if super_idx == NO_INDEX:      # 0xFFFFFFFF = 没有父类（Object）
+        return None
+    return _type_desc_of(data, super_idx)
+
+
+NO_INDEX = 0xFFFFFFFF

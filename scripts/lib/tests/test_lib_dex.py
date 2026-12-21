@@ -212,6 +212,37 @@ check('dex-capacity.next_smali_dir_name 委托 lib-dex.next_dex_index',
 check('dex-capacity 不再自己算 max_idx（旧实现已移除）',
       'max_idx' not in _nsd)
 
+print('\n═══ 6c. classes_of / superclass_of（2026-12-21 抽出的类表读取）═══')
+# 为什么测：这是「读 dex 的类表 / 父类」的唯一实现。以前散了三份
+#   lib-dex.classes_of（纯 Python）· ProtectBridge --list-classes（dexlib2）
+#   · inject-dex-bytes._super_of（又手写一遍 struct 偏移）
+# → 统一到本模块。
+_real = os.path.join(ROOT, 'scripts', '样本.apk')
+if os.path.isfile(_real):
+    import zipfile as _zf
+    with _zf.ZipFile(_real) as _z:
+        _d = _z.read('classes.dex')
+    _cs = M.classes_of(_d)
+    check('真实 dex classes_of 非空', len(_cs) > 1000, str(len(_cs)))
+    check('classes_of 是描述符（L…;）', all(c.startswith('L') and c.endswith(';')
+                                       for c in _cs[:20]))
+    check('classes_of 无重复', len(_cs) == len(set(_cs)))
+    _sup = M.superclass_of(_d, 'Lcom/xixin/box/MainActivity;')
+    check('superclass_of 读到父类', bool(_sup) and _sup.startswith('L'), str(_sup))
+    check('superclass_of 对 Object 返回 None（没有父类）',
+          M.superclass_of(_d, 'Ljava/lang/Object;') is None)
+    check('superclass_of 对不存在的类返回 None',
+          M.superclass_of(_d, 'Lno/such/Class;') is None)
+else:
+    print('  ⏭️ 无 scripts/样本.apk，跳过真实数据断言')
+
+_zip = b'PK\x03\x04' + b'\x00' * 200
+check('classes_of 非 dex → []', M.classes_of(_zip) == [])
+check('classes_of 空 → []', M.classes_of(b'') == [])
+check('superclass_of 非 dex → None', M.superclass_of(_zip, 'Lx;') is None)
+check('find_class_dex 找到/找不到', M.find_class_dex({'classes.dex': _d}, 'Lno/such;') is None
+      if os.path.isfile(_real) else True)
+
 print('\n═══ 7. 真实 dex 冒烟（有则跑，无则跳过）═══')
 real = os.path.join(ROOT, 'scripts', 'lib', 'tests', 'fixtures', 'sample.dex')
 if os.path.isfile(real):

@@ -155,8 +155,10 @@ def scan_class_names(decompiled_dir):
 
     ⚠️ 两种来源（2026-12-21 加第二种）：
       · **有 smali 目录**（`apktool d -r` 反汇编）→ 逐文件读 `.class` 行（原路径）
-      · **没有 smali 目录**（`apktool d -r -s` 不反汇编）→ 用
-        `dexbytes.ProtectBridge --list-classes <dex>` 从 dex 读
+      · **没有 smali 目录**（`apktool d -r -s` 不反汇编）→
+        `scripts/lib/lib-dex.py` 的 `classes_of`（纯 Python 读 class_defs）
+        ⚠️ 2026-12-21 前这条走 `ProtectBridge --list-classes`（启一次 java +
+        dexlib2）—— 那是「读 dex 类表」的第二份实现，已删。
 
     为什么必须有第二种：字节层接入（`-s` 解包）后**没有 smali 目录**，
     而本函数是「注入类自适应命名（pick_wrapper_name）」的唯一输入 ——
@@ -181,34 +183,32 @@ def scan_class_names(decompiled_dir):
 def _scan_class_names_from_dex(decompiled_dir):
     """从解包目录根部的 `classes*.dex` 读类名（`-s` 模式的回退）。
 
+    ⚠️ 2026-12-21 改：**走 `scripts/lib/lib-dex.py` 的 `classes_of`（纯 Python）**。
+       原实现是「启一次 java → `dexbytes.ProtectBridge --list-classes` →
+       dexlib2 读」，那是「同一件事的第二份实现」：
+         · 一次 JVM 冷启动 ~1s（只为拿类名表）
+         · 与 lib-dex 各写一套 → 迟早漂（本轮已经在 `_super_of` 上踩到）
+       lib-dex 是「读 dex 二进制」的单一真相（见其模块头注），这里调它。
+
     ⚠️ 失败返回空 dict（调用方 pick_wrapper_name 会走「普通包」分支）——
        比抛异常好：命名不是安全边界，宁可退化成默认名也别让构建停在这里。
     """
-    import subprocess
-    root = os.path.dirname(os.path.dirname(os.path.dirname(_HERE)))
-    bridge = os.path.join(root, 'scripts', 'repack', 'dexbytes')
-    cp = os.pathsep.join([
-        os.path.join(root, 'tools', 'dexpatcher.jar'),
-        os.path.join(root, 'tools', 'kotlin-stdlib.jar'),
-        os.path.join(root, 'tools', 'smali-dexlib2.jar'),
-        os.path.join(bridge, 'classes'),
-    ])
+    try:
+        dex_lib = _LL.import_by_path('dex_lib',
+                                     os.path.join(_ROOT, 'scripts', 'lib', 'lib-dex.py'))
+    except Exception:
+        return {}
     names = {}
     for fn in sorted(os.listdir(decompiled_dir)):
         if not (fn.startswith('classes') and fn.endswith('.dex')):
             continue
         p = os.path.join(decompiled_dir, fn)
         try:
-            out = subprocess.run(
-                ['java', '-cp', cp, 'dexbytes.ProtectBridge', '--list-classes', p],
-                capture_output=True, timeout=120,
-            ).stdout.decode('utf-8', 'replace')
-        except Exception:
+            with open(p, 'rb') as fp:
+                for d in dex_lib.classes_of(fp.read()):
+                    names[d] = d[d.rfind('/') + 1:-1]
+        except OSError:
             continue
-        for line in out.splitlines():
-            d = line.strip()
-            if d.startswith('L') and d.endswith(';'):
-                names[d] = d[d.rfind('/') + 1:-1]
     return names
 
 

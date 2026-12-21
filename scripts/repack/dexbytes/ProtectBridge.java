@@ -49,14 +49,10 @@ import java.util.Set;
 public final class ProtectBridge {
 
     public static void main(String[] args) throws Exception {
-        // ── 特殊模式：`--list-classes` 只输出 dex 里的类名（一行一个）──
-        // 为什么需要：注入类的**自适应命名**（pick_wrapper_name）要扫全量类名做
-        // 碰撞检查，而 `-s`（不反汇编）模式下没有 smali 目录 → 只能从 dex 读。
-        if (args.length >= 2 && "--list-classes".equals(args[0])) {
-            byte[] d = Files.readAllBytes(new File(args[1]).toPath());
-            for (String c : listClasses(d)) System.out.println(c);
-            return;
-        }
+        // ⚠️ 2026-12-21：原 `--list-classes` 模式已删 —— 那是「读 dex 类表」的
+        //    第二份实现（dexlib2）。现在统一走 `scripts/lib/lib-dex.py` 的
+        //    `classes_of()`（纯 Python），调用方 inject-javacheck.py 已改。
+        //    留 `--list-classes` 只会让人再写第四份。
 
         String dex = null, out = null, compiled = null, soName = "nc";
         boolean noLoadlib = false;
@@ -460,18 +456,6 @@ public final class ProtectBridge {
      * <p>⚠️ 这里用**完整版** smali-dexlib2（`Opcodes.forApi` 只有它有；
      * apktool.jar 里那个精简版没有）。
      */
-    private static List<String> listClasses(byte[] dex) throws Exception {
-        com.android.tools.smali.dexlib2.dexbacked.DexBackedDexFile df =
-            com.android.tools.smali.dexlib2.dexbacked.DexBackedDexFile.fromInputStream(
-                com.android.tools.smali.dexlib2.Opcodes.forApi(26),
-                new java.io.ByteArrayInputStream(dex));
-        List<String> out = new ArrayList<String>();
-        for (com.android.tools.smali.dexlib2.iface.ClassDef c : df.getClasses()) {
-            out.add(c.getType());
-        }
-        return out;
-    }
-
     // ── compiled_methods.txt 解析（与 Dex2C 的 d2cbridge 同规则）──
     private static List<Triple<String, String, String>> parseCompiled(String p) throws Exception {
         List<Triple<String, String, String>> out = new ArrayList<Triple<String, String, String>>();
