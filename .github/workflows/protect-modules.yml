@@ -497,13 +497,6 @@ jobs:
         if: steps.scope.outputs.code == 'true'
         run: bash scripts/lib/tests/test-log-timing.sh
 
-      # NDK 的 ccache 接线（2026-12-22）：`ndk_build` 里三个 export +
-      # 「ccache 不在 PATH 时不能设 NDK_CCACHE」（否则 ndk-build 去 exec
-      # 一个不存在的文件 → 构建红）。12 断言，纯 stdlib。
-      - name: NDK ccache 接线（12 断言，纯 stdlib）
-        if: steps.scope.outputs.code == 'true'
-        run: python3 scripts/lib/tests/test_ndk_ccache.py
-
       # NC_DIRECT_LOAD 产物断言改为 dexlib2 惰性读（2026-12-22）：
       # 那段断言此前用 androguard 的 DalvikVMFormat 全量解析整个 classes.dex
       # （实测 3.12s：import 0.13 + parse 2.99），而它只想知道「LoaderInit 里
@@ -1703,41 +1696,6 @@ jobs:
           echo "下载 URL(编码后): $ENC_URL" | tee -a build.log
           curl -fL --retry 3 -o app.apk "$ENC_URL" 2>&1 | tee -a build.log
           ls -la app.apk | tee -a build.log
-
-      # ── ccache（2026-12-22）：让 NDK 的 Compile 单元能跨 run 命中 ────
-      # 为什么：每次出包 36 个 Compile 单元都重编（runner 是新的，obj/ 不留）。
-      # 实测（run 50842864864，Azure eastus2）STEP4 的构成：
-      #   启动+mk 求值 7.86s / **Compile 1.61s** / 链接 4.03s / install 0.84s
-      # → ccache 的**天花板就是 1.61s**（不是 14s）。别对这数字有更大期待：
-      #   本机同工程 `ndk-build` 全程 0.2s ⇒ CI 14.4s 主要是 runner IO 慢。
-      #
-      # ⚠️ runner 镜像**没预装 ccache**（Ubuntu 2404 的 apt 包清单里没有）→
-      #    得 apt-get install。
-      # ⚠️ key：带 guard src + nox.zip 的 hash —— 源码变了 key 就变（否则
-      #    会用旧缓存去编新源码 = 更糟）。restore-keys 兜底拿旧缓存（ccache
-      #    自己按内容 hash，多余条目只是浪费空间）。
-      # ⚠️ protect job 里**没有 `id: scope`**（那个 paths-filter 只在 test job 有）→
-      #    这里**不能**写 `if: steps.scope.outputs.code == 'true'`
-      #    （条件恒假 → 两个 step 被静默跳过 → ccache 永远装不上，实测踩过：
-      #      第一次构建的日志里完全没有「ccache 已启用」那行）。
-      - name: 安装 ccache（NDK 编译缓存）
-        run: |
-          set -o pipefail
-          if command -v ccache >/dev/null 2>&1; then
-            echo "ccache 已在 PATH: $(command -v ccache)"
-          else
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq ccache
-            echo "ccache 已安装: $(ccache --version | head -1)"
-          fi
-
-      - name: 缓存 ccache（NDK 编译产物）
-        uses: actions/cache@v4
-        with:
-          path: ~/.ccache
-          key: ccache-${{ runner.os }}-${{ hashFiles('scripts/guard/src/**', 'scripts/guard/hash/**', 'scripts/lib/lib-ndk.sh', 'tools/nox.zip') }}
-          restore-keys: |
-            ccache-${{ runner.os }}-
 
       - name: 执行模块编排（固定顺序-签名校验-Dex2C-字符串加密-防对比混淆-环境检测-基础加壳）
         env:

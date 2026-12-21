@@ -444,49 +444,5 @@ ndk_build() {
   fi
 
   ndk_require
-  # ── ccache（2026-12-22，用户：「当然」）─────────────────────────────
-  # 为什么：云端出包 STEP4 里 36 个 Compile 单元**每次都重编**（runner 是新的，
-  # obj/ 不留）。实测（run 50842864864，Azure eastus2）：
-  #     启动 + mk 求值 7.86s | Compile 1.61s | 链接 4.03s | install 0.84s
-  #   Compile 只占 11% —— 所以 ccache 的天花板就是那 1.61s（不是 14s）。
-  #   ⚠️ 别再对这个数字有更大期待：本机同工程 `ndk-build` 全程 0.2s，
-  #      CI 14.4s ⇒ 主要差在 runner 的 IO/冷缓存，不是我们能改的。
-  #
-  # 判据：`NDK_CCACHE` 是 ndk-build 的官方开关（它把 CC/CXX 换成 ccache 包装）。
-  # 实测（本地 Termux + NDK r29，15 TU × 2 ABI）：
-  #     首跑 1.78s → 二跑 0.52s；**34/34 全命中（100% direct hit）**
-  #     `CCACHE_BASEDIR` 必须设（**跨工程路径**也能命中 —— 实测把工程搬走后仍命中）
-  #     `CCACHE_NOHASHDIR=1` 让不同的 build dir 路径不影响 hash
-  #
-  # ⚠️ **只在 ccache 真的存在时才开** —— 否则 ndk-build 会去 exec 一个不存在的
-  #    NDK_CCACHE，报 `ccache: not found` → 整条构建红。
-  if command -v ccache >/dev/null 2>&1 && [[ -z "${NDK_CCACHE:-}" ]]; then
-    export NDK_CCACHE="$(command -v ccache)"
-    export CCACHE_DIR="${CCACHE_DIR:-$HOME/.ccache}"
-    # ⚠️⚠️ BASEDIR **必须等于工程目录本身**（`$project`）—— 这条踩了两次：
-    #   ccache 的规则是「把 **基于 BASEDIR 的** 绝对路径改写成相对路径」。
-    #   工程在 `$WORK/project` = `/tmp/tmp.XXXX/project`（每次 run 随机）。
-    #      BASEDIR=$ROOT   → 路径不在它之下，原样进 hash          → **miss**
-    #      BASEDIR=/       → 相对化后是 `tmp/tmp.XXXX/project/...`
-    #                        （随机那段还在）                      → **miss**
-    #      BASEDIR=$project→ 变成 `jni/foo.c`（与路径无关）        → **34/34 全命中**
-    #   实测（本地 15 TU × 2 ABI，换一个新路径 + BASEDIR=新路径 → 34/34 direct hit）。
-    export CCACHE_BASEDIR="${CCACHE_BASEDIR:-$project}"
-    export CCACHE_NOHASHDIR=1
-    mkdir -p "$CCACHE_DIR" 2>/dev/null || true
-    # 打 BASEDIR 的**实际值** —— 云端排查时这条是唯一能看出「到底设对没」的线
-    # （BASEDIR 错一位就是全 miss，而且日志里其它地方看不出来）。
-    echo "  [ndk] ccache 已启用（$NDK_CCACHE，dir=$CCACHE_DIR，basedir=$CCACHE_BASEDIR）"
-  fi
   PATH="$ANDROID_NDK_HOME:$PATH" ndk-build -j"$(nproc)" -C "$project"
-  _ndk_rc=$?
-  # 打一份**本次**的命中统计（放在构建【之后】—— 放前面只能看到上一次的，
-  # 第一版就是这样，看到 "Hits: 0" 还以为是没命中）。
-  # 为什么需要它：ccache 没命中时日志里**看不出来**（每个 Compile 行照样打，
-  # 只是时间没变短）。有 stats 才能判断「这轮到底省了没有」。
-  # ⚠️ `--show-stats` 在 ccache 4.x；老版本不认 → `|| true`（别把构建搞红）。
-  if [[ -n "${NDK_CCACHE:-}" ]]; then
-    "$NDK_CCACHE" --show-stats 2>/dev/null | sed 's/^/    /' || true
-  fi
-  return $_ndk_rc
 }
