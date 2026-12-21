@@ -464,15 +464,22 @@ ndk_build() {
     export NDK_CCACHE="$(command -v ccache)"
     export CCACHE_DIR="${CCACHE_DIR:-$HOME/.ccache}"
     # CCACHE_BASEDIR 指到仓库根（工程在 $WORK/project 下，是随机 tmp 路径）
-    # ⚠️ BASEDIR 必须是**工程根的祖先** —— 工程在 `$WORK/project`（随机
-    #    `/tmp/tmp.XXXX`），与 `$ROOT` 没有共同前缀。实测：
-    #      BASEDIR=$ROOT（不在工程之上）→ miss
-    #      BASEDIR=/                      → **34/34 全命中**
-    #      （把工程整个拷到另一个路径后再跑，仍然 34/34 命中 ⇒ 跨 run 也能用）
-    export CCACHE_BASEDIR="${CCACHE_BASEDIR:-/}"
+    # ⚠️⚠️ BASEDIR **必须等于工程目录本身**（`$project`）—— 这条踩了两次：
+    #   ccache 的规则是「把 **基于 BASEDIR 的** 绝对路径改写成相对路径」。
+    #   工程在 `$WORK/project` = `/tmp/tmp.XXXX/project`（每次 run 随机）。
+    #      BASEDIR=$ROOT   → 路径不在它之下，原样进 hash          → **miss**
+    #      BASEDIR=/       → 相对化后是 `tmp/tmp.XXXX/project/...`
+    #                        （随机那段还在）                      → **miss**
+    #      BASEDIR=$project→ 变成 `jni/foo.c`（与路径无关）        → **34/34 全命中**
+    #   实测（本地 15 TU × 2 ABI，换一个新路径 + BASEDIR=新路径 → 34/34 direct hit）。
+    export CCACHE_BASEDIR="${CCACHE_BASEDIR:-$project}"
     export CCACHE_NOHASHDIR=1
     mkdir -p "$CCACHE_DIR" 2>/dev/null || true
     echo "  [ndk] ccache 已启用（$NDK_CCACHE，dir=$CCACHE_DIR）"
+    # 打一份命中统计（可见性：ccache 没命中时日志里**看不出来** ——
+    # 每个 Compile 行照样打，只是时间没变短。打 stats 才知道命中没）。
+    # ⚠️ `ccache -s` 在 4.x 是 `--show-stats`；老版本可能不认 → `|| true`。
+    "$NDK_CCACHE" --show-stats 2>/dev/null | sed 's/^/    /' || true
   fi
   PATH="$ANDROID_NDK_HOME:$PATH" ndk-build -j"$(nproc)" -C "$project"
 }

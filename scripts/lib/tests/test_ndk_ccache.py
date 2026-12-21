@@ -82,11 +82,11 @@ print()
 print('── T2 有 ccache 时导出三个变量 ──')
 check('T2 export NDK_CCACHE', 'export NDK_CCACHE=' in seg)
 check('T2 export CCACHE_DIR', 'CCACHE_DIR=' in seg)
-check('T2 CCACHE_BASEDIR 默认是 `/`（**不是** $ROOT）',
-      re.search(r'CCACHE_BASEDIR=["\']?\$\{CCACHE_BASEDIR:-/\}', seg) is not None,
-      '用 $ROOT 时工程不在它之下 → 必 miss（实测）')
-check('T2 注释解释了「为什么是 / 而不是 $ROOT」',
-      'BASEDIR' in seg and ('祖先' in seg or '前缀' in seg))
+check('T2 CCACHE_BASEDIR 默认是 **$project**（不是 / 也不是 $ROOT）',
+      re.search(r'CCACHE_BASEDIR=["\']?\$\{CCACHE_BASEDIR:-\$project\}', seg) is not None,
+      'BASEDIR=/ 时相对路径还带 tmp.XXXX → 必 miss（实测）')
+check('T2 注释解释了「为什么必须是 $project」',
+      'BASEDIR' in seg and ('工程目录' in seg or 'jni/foo.c' in seg))
 
 print()
 print('── T3 CCACHE_NOHASHDIR=1 ──')
@@ -123,7 +123,8 @@ with tempfile.TemporaryDirectory() as td:
     check('T5 fake ccache 被探测到 → NDK_CCACHE 指向它',
           'NDK_CCACHE=' + fake in r.stdout,
           r.stdout[-200:] + r.stderr[-200:])
-    check('T5 CCACHE_BASEDIR=/', 'CCACHE_BASEDIR=/' in r.stdout, r.stdout[-200:])
+    check('T5 CCACHE_BASEDIR 指向工程（project=空时是空）',
+          'CCACHE_BASEDIR=' in r.stdout, r.stdout[-200:])
 
     # 再跑一次：PATH 里没有 ccache → 不该设 NDK_CCACHE
     env2 = dict(os.environ)
