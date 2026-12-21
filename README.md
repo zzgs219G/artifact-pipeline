@@ -4,7 +4,7 @@ GitHub Actions 脚本集合，按配置顺序执行构建步骤。
 
 ## 文档导航
 
-> **完整的文档索引见 [docs/README.md](docs/README.md)**（所有 18 份文档一张表）。
+> **完整的文档索引见 [docs/README.md](docs/README.md)**（所有文档一张表）。
 > 下面是最常用的几条。
 
 | 你要做什么 | 读哪份 |
