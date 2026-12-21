@@ -226,7 +226,7 @@ source "$ROOT/scripts/lib/common.sh"
 # 这一段是不带 STEP 编号的前置：入口校验 + ensure_nox / ensure_dex2c 解压
 # + BYTE_LAYER 判据 + javacheck 前置轮。实测这段能到十几秒（解压 zip），
 # 不单独标出来会全部并进第一个 STEP 里，看不出是谁花的。
-log_mark "前置（校验 + 解压 nox/dex2c + 前置轮）"
+log_mark "前置（校验 + 解压 nox/dex2c）"
 # shellcheck source=../lib/lib-repack.sh
 source "$ROOT/scripts/lib/lib-repack.sh"
 # shellcheck source=../lib/lib-ndk.sh
@@ -1827,6 +1827,11 @@ fi
 #    那边 javacheck 走的是 smali 注入（`_stage_javacheck`），不涉及这个问题。
 JC_PRE_WRAPPER=""
 if [[ $BYTE_LAYER -eq 1 && $WANT_SIGCHECK -eq 1 ]]; then
+    # ⚠️ 必须在这里再打一个耗时锚点（2026-12-22 云端实测发现）：
+    #    没有它，这段 apktool 解包 + javacheck 注入会被算进【上一个】锚点 ——
+    #    实测构建里"STEP1 提取证书指纹 4.22s"就是这么来的（真值约 0.4s），
+    #    而 STEP2(dex2c) 根本还没开始。段名对了才看得出钱花在哪。
+    log_mark "前置轮（解包 + javacheck 提前插桩）"
     log_info "前置轮：先把 javacheck 的调用点插到 dex2c 之前（否则 onCreate 变 native 壳后插不进去）"
     # ① 解包（-r -s，与 STEP5 同一套参数）→ $WORK/jcpre
     repack_unpack "$WORK/jcpre" "$IN_APK"
