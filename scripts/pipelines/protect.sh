@@ -1811,12 +1811,19 @@ if [[ $BYTE_LAYER -eq 1 && $WANT_SIGCHECK -eq 1 ]]; then
     log_info "前置轮：先把 javacheck 的调用点插到 dex2c 之前（否则 onCreate 变 native 壳后插不进去）"
     # ① 解包（-r -s，与 STEP5 同一套参数）→ $WORK/jcpre
     repack_unpack "$WORK/jcpre" "$IN_APK"
-    # ② 只插 javacheck（3 个类 → classes2.dex + onCreate 调用点）
+    # ② 只插 javacheck（3 个类 → n+1 的 dex + onCreate 调用点）
+    #    ⚠️ 落点 dex 用 n+1（`lib-dex.next_dex_index`），**不是**硬编码
+    #       classes2.dex —— 多 dex 包那样会覆盖掉原 classes2.dex（实测
+    #       deepseek.apk：579 个类 → 2 个）。名字写文件给主轮复用（主轮是
+    #       前置轮的超集，必须写同一个 dex，否则 Guard 定义两次）。
     python3 "$ROOT/scripts/inject/inject-dex-bytes.py" "$WORK/jcpre" \
       --javacheck-only --so-name nc \
       --wrapper-out "$WORK/jc_wrapper.txt" \
+      --inject-dex-out "$WORK/jc_inject_dex.txt" \
       || { log_err "前置轮 javacheck 注入失败"; exit 1; }
     JC_PRE_WRAPPER="$(cat "$WORK/jc_wrapper.txt")"
+    JC_PRE_DEX="$(cat "$WORK/jc_inject_dex.txt")"
+    log_info "前置轮注入类落点: $JC_PRE_DEX"
     # ③ 用 dexpack 重打成 .apk（dex + manifest，0.04s）→ 给 dex2c 吃
     python3 "$ROOT/scripts/repack/dexpack.py" "$WORK/jcpre" "$WORK/jc-pre.apk" \
       || { log_err "前置轮 dexpack 失败"; exit 1; }
@@ -2986,7 +2993,10 @@ if [[ $BYTE_LAYER -eq 1 ]]; then
   if [[ -n "$JC_PRE_WRAPPER" ]]; then
     # 前置轮已插 javacheck（三 个类 + 调用点）→ 这里**跳过** javacheck，
     # 并指定同一个 wrapper 名字（否则可能算出另一个名）。
-    _bd_args+=(--no-javacheck --wrapper "$JC_PRE_WRAPPER")
+    # ⚠️ 还要指定**同一个落点 dex**：主轮是前置轮的超集（Guard/NcLink +
+    #    LoaderInit/ProviderInit）→ 必须覆盖前置轮那个文件，再建一个就是
+    #    Guard 定义两次（ART: duplicate class）。
+    _bd_args+=(--no-javacheck --wrapper "$JC_PRE_WRAPPER" --inject-dex "$JC_PRE_DEX")
   fi
   python3 "$ROOT/scripts/inject/inject-dex-bytes.py" "$WORK/decompiled" \
     --compiled "$WORK/project/jni/nc/compiled_methods.txt" --so-name nc \

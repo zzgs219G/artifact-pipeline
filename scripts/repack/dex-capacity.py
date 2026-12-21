@@ -152,18 +152,20 @@ def next_smali_dir_name(decompiled_dir: str) -> str:
 
     用"最大+1"而非"填补空缺"：n+1 是注入器通行做法——不碰任何已有 dex，
     也不去猜某个空 dex 是不是被别的壳/加固工具占着位置。
+
+    ⚠️ 「取最大+1」这件事的**单一真相**在 `lib-dex.next_dex_index`
+    （2026-12-21 抽出去的）：字节层路径（`-s` 解包，没有 smali 目录、直接写
+    `classesN.dex` 文件）也要用同一条规则。两边各写一份必然漂 ——
+    实测漂过一次：字节层硬编码 `classes2.dex`，多 dex 包的原 classes2.dex
+    被整个覆盖（579 个类变 2 个）。所以**规则放 lib-dex，这里只做名字换算**。
     """
-    max_idx = 1                       # classes.dex 视为 1
-    for name in list_smali_dirs(decompiled_dir):
-        dex = smali_dir_to_dex_name(name)
-        m = re.match(r'^classes(\d*)\.dex$', dex)
-        if m:
-            idx = int(m.group(1)) if m.group(1) else 1
-            max_idx = max(max_idx, idx)
-        else:
-            # classes-foo.dex 这类非常规命名：不下判断，直接抬高序号避开它
-            max_idx = max(max_idx, 2)
-    return f'smali_classes{max_idx + 1}'
+    names = [smali_dir_to_dex_name(n) for n in list_smali_dirs(decompiled_dir)]
+    # 非常规命名（如 classes-foo.dex）：不下判断，直接抬高序号避开它
+    odd = [n for n in names if _LD.dex_index_of(n) is None]
+    idx = _LD.next_dex_index(names)
+    if odd:
+        idx = max(idx, 3)
+    return f'smali_classes{max(idx, 2)}'
 
 
 def dir_method_count(smali_dir: str) -> int:

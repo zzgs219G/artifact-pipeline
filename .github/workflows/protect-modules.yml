@@ -382,6 +382,16 @@ jobs:
         if: steps.scope.outputs.code == 'true'
         run: python3 scripts/inject/tests/test_inject_direct_load.py
 
+      # 字节层注入的**落点 dex**（2026-12-21 实测 bug 的回归）：
+      # `inject-dex-bytes.py` 曾硬编码 `classes2.dex` 当注入类落点 →
+      # 多 dex 包的原 classes2.dex 被整个覆盖（deepseek.apk：549952 B /
+      # 579 个类 → 2876 B / 2 个类 = 业务类全丢，而日志全绿）。
+      # 现在落点走 lib-dex.next_dex_name（n+1），与 smali 路径同一条规则。
+      # 10 断言：落点规则来源 / 不再硬编码 / 跨轮共用的两个参数 / n+1 算术。
+      - name: 字节层注入落点 dex（10 断言，纯 stdlib）
+        if: steps.scope.outputs.code == 'true'
+        run: python3 scripts/inject/tests/test_inject_dex_bytes_target.py
+
       # lib-smali 是 smali 文本操作的**底层原语**（方法头解析 / 方法体切分 /
       # 寄存器行定位）。被 5+ 个模块依赖 —— 原语错了上层全错，且表现各不相同
       # （有的编不过、有的编过但语义错）。32 断言钉住整行锚定、方法名边界

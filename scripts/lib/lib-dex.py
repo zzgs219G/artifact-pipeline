@@ -59,6 +59,7 @@ API
 打包注意：`strings_of` 对大型 dex（30k+ 字符串）是 O(n) 次解包，
 单次约 0.1~0.3 秒。产物断言里只用 `has_string` 或按需切片，别在循环里反复调。
 """
+import re
 import struct
 
 # ── dex header 偏移（dex format 035~040 布局一致）─────────────────────
@@ -188,3 +189,56 @@ def has_string(data, needle):
         if data[start:end].decode('utf-8', 'replace') == needle:
             return True
     return False
+
+
+# ── 「下一个可用 dex 序号」的单一真相（2026-12-21）────────────────────
+#
+# 为什么放这里而不是留在 dex-capacity.py：
+#   · 注入类往哪个 dex 落，有**两条**路径：smali 路径（改 smali 目录，
+#     由 dex-capacity.pick_target_dir 决策）与字节层路径（`-s` 解包没有
+#     smali 目录，直接写 classesN.dex 文件）。
+#   · 两边都是「取现存最大序号 + 1」，规则必须只有一份 —— 否则哪天改了
+#     一边另一边就漂（2026-12-21 实测：字节层把注入类硬编码写进
+#     `classes2.dex`，**多 dex 包的原 classes2.dex 被整个覆盖**，
+#     579 个类变 2 个）。
+#   · ⚠️ 不能放在 dex-capacity.py（它是 smali 路径的模块，会 grep smali 文件
+#     统计 `.method`）—— 字节层 import 它就把 smali 路径的语义拉进来了。
+#     lib-dex.py 是**两条路径的公共下游**，放这里最干净。
+#
+# ⚠️ 语义刻意是「最大 +1」而不是「填补空缺」：
+#     不捡现成的空 dex —— 用户注入的往往是"已改过的包"，那里的空 dex 可能
+#     是某个壳/加固工具自己的 dex，动它可能踩到对方对 dex 体积/内容的校验。
+#     只增不改是注入器的通行做法，也是唯一零风险的选择。
+#     （与 dex-capacity.next_smali_dir_name 的注释同源，别各写一套说法。）
+
+DEX_NAME_RE = re.compile(r'^classes(\d*)\.dex$')
+
+
+def dex_index_of(name):
+    """`classes.dex` → 1，`classes2.dex` → 2。非常规命名 → None（调用方忽略它）。
+
+    `classes.dex` 的序号是 **1**（不是 0）—— 与 smali 侧 `smali` → 1 对齐。
+    """
+    m = DEX_NAME_RE.match(name)
+    if not m:
+        return None
+    return int(m.group(1)) if m.group(1) else 1
+
+
+def next_dex_index(names):
+    """给定已有 dex 文件名，返回「下一个可用序号」（= 最大 + 1；无 → 2）。
+
+    ⚠️ 无 dex 时返回 2 而不是 1：1 号是 `classes.dex`，**永远不新建它**
+    （那是主 dex，注入类不能把它整个换掉）。
+    """
+    mx = 1
+    for n in names:
+        i = dex_index_of(n)
+        if i is not None:
+            mx = max(mx, i)
+    return mx + 1
+
+
+def next_dex_name(names):
+    """下一可用 dex 文件名，如 `classes3.dex`。"""
+    return 'classes%d.dex' % next_dex_index(names)

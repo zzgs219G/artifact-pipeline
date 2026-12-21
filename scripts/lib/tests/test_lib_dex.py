@@ -180,6 +180,38 @@ dex = build_dex([long_s])
 check('200 字符串（2 字节 ULEB128）正确', M.strings_of(dex) == [long_s],
       repr(M.strings_of(dex)[0][:30]))
 
+print('\n═══ 6b. next_dex_index / next_dex_name（2026-12-21 抽出）═══')
+# 为什么测它：注入类往哪个 dex 落 —— smali 路径与字节层路径**共用**这条规则。
+# 曾各写一份并漂过一次：字节层硬编码 classes2.dex，多 dex 包的原 classes2.dex
+# 被整个覆盖（实测 deepseek.apk：579 个类 → 2 个）。
+check('只有 classes.dex → classes2.dex',
+      M.next_dex_name(['classes.dex']) == 'classes2.dex')
+check('classes.dex + classes2.dex → classes3.dex',
+      M.next_dex_name(['classes.dex', 'classes2.dex']) == 'classes3.dex')
+check('不连续取最大+1（classes7 → classes8）',
+      M.next_dex_name(['classes.dex', 'classes2.dex', 'classes7.dex']) == 'classes8.dex')
+check('两位数是数字序不是字典序（classes10 之后是 11）',
+      M.next_dex_name(['classes.dex', 'classes10.dex']) == 'classes11.dex')
+check('空列表 → 序号 2（classes.dex 永不新建）', M.next_dex_index([]) == 2)
+check('已存在空位不去捡（classes3 在 → 仍取最大+1）',
+      M.next_dex_name(['classes.dex', 'classes2.dex', 'classes3.dex']) == 'classes4.dex')
+check('非常规命名不影响判号', M.next_dex_name(['classes.dex', 'classes-foo.dex']) == 'classes2.dex')
+check('dex_index_of: classes.dex → 1', M.dex_index_of('classes.dex') == 1)
+check('dex_index_of: classes2.dex → 2', M.dex_index_of('classes2.dex') == 2)
+check('dex_index_of: 非 classes*.dex → None', M.dex_index_of('foo.dex') is None)
+
+# ⚠️ 单一真相：dex-capacity 必须委托给 lib-dex，不能自己再写一遍
+_dc = os.path.join(ROOT, 'scripts', 'repack', 'dex-capacity.py')
+with open(_dc, encoding='utf-8') as f:
+    _src = f.read()
+_nsd = _src[_src.find('def next_smali_dir_name'):]
+_nsd = _nsd[:_nsd.find('\ndef ', 5)] if '\ndef ' in _nsd[5:] else _nsd
+check('dex-capacity.next_smali_dir_name 委托 lib-dex.next_dex_index',
+      '_LD.next_dex_index' in _nsd,
+      '应调用 _LD.next_dex_index（规则单一真相）')
+check('dex-capacity 不再自己算 max_idx（旧实现已移除）',
+      'max_idx' not in _nsd)
+
 print('\n═══ 7. 真实 dex 冒烟（有则跑，无则跳过）═══')
 real = os.path.join(ROOT, 'scripts', 'lib', 'tests', 'fixtures', 'sample.dex')
 if os.path.isfile(real):

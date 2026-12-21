@@ -43,6 +43,7 @@ if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
 from scripts.lib import loader as _LL  # noqa: E402
+from scripts.lib import dex as _DEXLIB  # noqa: E402
 
 _BRIDGE_DIR = os.path.join(_ROOT, 'scripts', 'repack', 'dexbytes')
 _BRIDGE_CLASSES = os.path.join(_BRIDGE_DIR, 'classes')
@@ -113,6 +114,16 @@ def main():
     # 用同一份）。不给就按 `pick_wrapper_name` 自适应（两次调可能不一样）。
     wrapper_fixed = None
     wrapper_out = None   # 把算出来的 wrapper 名字写到这个文件（给 STEP5 复用）
+    # ── 注入类的落点 dex（2026-12-21）────────────────────────────────
+    # ⚠️ 以前是**硬编码 `classes2.dex`** —— 多 dex 包的原 classes2.dex 会被
+    #    整个覆盖（实测 deepseek.apk：579 个类 → 2 个）。现在取「最大序号+1」
+    #    （`lib-dex.next_dex_index`，与 smali 路径同一条规则）。
+    # ⚠️ 前置轮 + 主轮**必须同一个文件**（主轮是前置轮的超集：同样是
+    #    Guard/NcLink，再加 LoaderInit/ProviderInit）—— 各建一个就是
+    #    Guard 定义两次。用 `--inject-dex` / `--inject-dex-out` 传（同
+    #    `--wrapper` / `--wrapper-out` 那套）。
+    inject_dex_fixed = None
+    inject_dex_out = None
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -128,6 +139,10 @@ def main():
             wrapper_fixed = argv[i + 1]; i += 2
         elif a == '--wrapper-out':
             wrapper_out = argv[i + 1]; i += 2
+        elif a == '--inject-dex':
+            inject_dex_fixed = argv[i + 1]; i += 2
+        elif a == '--inject-dex-out':
+            inject_dex_out = argv[i + 1]; i += 2
         elif a == '--no-javacheck':
             want_javacheck = False; i += 1
         elif a == '--no-loadlib':
@@ -176,6 +191,24 @@ def main():
             fp.write(wrapper + '\n')
         print(f'   wrapper 名字已写 {wrapper_out}')
 
+    # ── 注入类的落点 dex：**最大序号 + 1**（`lib-dex.next_dex_index`）──
+    # ⚠️ 与 smali 路径的 `dex-capacity.next_smali_dir_name` 是**同一条规则**
+    #    （单一真相在 lib-dex，两边的编号算法不在各自文件里重写）。
+    # ⚠️ 已存在的 dex **一个都不碰** —— 尤其不能覆盖 `classes2.dex`：
+    #    实测 deepseek.apk（2 dex）跑旧代码后 classes2.dex 从 549952 B
+    #    （579 个类）变成 2876 B（2 个类）= 业务类全丢。
+    if inject_dex_fixed:
+        inject_dex = inject_dex_fixed
+        print(f'📦 注入类落点: {inject_dex}（--inject-dex 指定）')
+    else:
+        existing = sorted(n for n in os.listdir(dec)
+                          if n.endswith('.dex') and os.path.isfile(os.path.join(dec, n)))
+        inject_dex = _DEXLIB.next_dex_name(existing)
+        print(f'📦 注入类落点: {inject_dex}（已有 {",".join(existing) or "无"} → n+1）')
+    if inject_dex_out:
+        with open(inject_dex_out, 'w', encoding='utf-8') as fp:
+            fp.write(inject_dex + '\n')
+
     if javacheck_only:
         # 前置轮：**只**插 javacheck（3 个类 + 调用点）。
         # 不标 native、不插 loadLibrary / 第③层 / 第④层 —— 那些要等
@@ -192,11 +225,11 @@ def main():
             with open(os.path.join(tmp_smali, 'GuardHb.smali'), 'w', encoding='utf-8') as fp:
                 fp.write(jc.render_hb(wrapper))
             written += ['GuardHb.smali']
-        c2 = os.path.join(dec, 'classes2.dex')
+        c2 = os.path.join(dec, inject_dex)
         rc, _ = _run(
             ['java', '-cp', _cp_smali(), 'dexbytes.SmallDex', c2]
             + [os.path.join(tmp_smali, n) for n in written],
-            f'前置轮：汇编 {len(written)} 个 javacheck 类 → classes2.dex',
+            f'前置轮：汇编 {len(written)} 个 javacheck 类 → {inject_dex}',
         )
         if rc != 0:
             return 1
@@ -236,11 +269,11 @@ def main():
                 fp_out.write(content)
             written += [n]
 
-    c2 = os.path.join(dec, 'classes2.dex')
+    c2 = os.path.join(dec, inject_dex)
     rc, _ = _run(
         ['java', '-cp', _cp_smali(), 'dexbytes.SmallDex', c2]
         + [os.path.join(tmp_smali, n) for n in written],
-        f'汇编 {len(written)} 个注入类 → classes2.dex',
+        f'汇编 {len(written)} 个注入类 → {inject_dex}',
     )
     if rc != 0:
         return 1
