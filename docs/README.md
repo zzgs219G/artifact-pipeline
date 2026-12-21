@@ -29,6 +29,7 @@
 | **dpt 壳与 nc 的联动** | `壳防御改造方案.md` | 联动链设计 + 实施状态 |
 | **去签名校验（`scripts/uncheck/`）模块** | `签名校验接手文档.md` → `../scripts/uncheck/README.md` | 不是加固，是去校验 |
 | **Rust 核心（zipformat / axmlcore / injectneeded）** | `Rust重构待办.md`（含 §9 下一轮候选） | Rust 化 |
+| **smali 层 / dex 字节层的东西在哪**（两张实现分布图） | **`流程文档.md` §0.1c** | 两条层线：哪步走哪条、文件在哪、哪些共享 |
 | **字节层（DexPatcher，跳过 smali 往返）** | `待办-字节层接入.md` | 实测数字 + 坑（13 条） |
 | **AI 接手第一天的坑 / 踩过的血泪** | `AI接手文档.md` | 只写「不写下来一定会踩」的 |
 
