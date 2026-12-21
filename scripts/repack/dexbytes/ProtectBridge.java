@@ -56,6 +56,8 @@ public final class ProtectBridge {
 
         String dex = null, out = null, compiled = null, soName = "nc";
         boolean noLoadlib = false;
+        // --find-invoke <clsDesc> <tgtClass> <tgtName>：只读查询模式（详见 findInvoke）
+        String[] findInvokeArgs = null;
         // --strip-debug-info：剥掉全部 debug_info（apktool -r -s 下
         // --no-debug-info 不生效，dex 里仍有 887 个 debug_info）。
         boolean stripDebugInfo = false;
@@ -70,6 +72,10 @@ public final class ProtectBridge {
                 case "--so-name": soName = args[++i]; break;
                 case "--no-loadlib": noLoadlib = true; break;
                 case "--strip-debug-info": stripDebugInfo = true; break;
+                case "--find-invoke": {
+                    findInvokeArgs = new String[] { args[++i], args[++i], args[++i] };
+                    break;
+                }
                 case "--entry": {
                     String[] e = new String[3];
                     e[0] = args[++i]; e[1] = args[++i]; e[2] = args[++i];
@@ -98,6 +104,13 @@ public final class ProtectBridge {
                 default: fail("未知参数: " + args[i]);
             }
         }
+        // 只读查询模式：不写产物（只给 --dex 就够，--out 可省）
+        if (findInvokeArgs != null) {
+            if (dex == null) fail("--find-invoke 需要 --dex");
+            findInvoke(dex, findInvokeArgs[0], findInvokeArgs[1], findInvokeArgs[2]);
+            return;
+        }
+
         if (dex == null || out == null) {
             fail("用法: --dex <classes.dex> --out <classes.dex> "
                 + "[--compiled compiled_methods.txt] [--so-name nc] "
@@ -457,6 +470,73 @@ public final class ProtectBridge {
      * apktool.jar 里那个精简版没有）。
      */
     // ── compiled_methods.txt 解析（与 Dex2C 的 d2cbridge 同规则）──
+    // ── 只读查询：某类里有没有「指向某方法的 invoke」─────────────────────
+    //
+    // 用途：`protect.sh` 的 **NC_DIRECT_LOAD 产物断言**（第③层）。
+    //   要判定的事：`Lcom/android/support/loader/LoaderInit;` 的方法体里
+    //   必须有一条 **invoke-static** 调 `System->load(String)`。
+    //
+    // ⚠️ 为什么放这里（2026-12-22 用户：耗时降下来）：
+    //   此前那段断言用 **androguard 的 `DalvikVMFormat`** 把 classes.dex
+    //   **整个解析**一遍 —— 实测在 7.2MB / 32535 个方法的 dex 上 **2.73s**
+    //   （它构造时就把全部 class/method/instruction 建成 Python 对象）。
+    //   而 dexlib2 是**惰性**的：`new DexBackedDexFile` + 只扫目标类的
+    //   指令 —— 实测 **0.08s**（34 倍）。这条断言每出一包就跑一次，
+    //   白花 2.7s（其余 ~1s 是 import androguard）。
+    //
+    // 与和 androguard 版**判据完全等价**（逐条对齐，不许悄悄改语义）：
+    //   · 只看目标类（不扫别的类）
+    //   · 找 「invoke-* 且被调用的引用是 <targetClass>-><name>」
+    //   · invoke-static / invoke-static/range → direct++
+    //   · 其它 invoke 形态（virtual/direct/interface/super）→ reflect_chain++（报红）
+    //   · 另查 `reflect/Method;->invoke` 反射链 → reflect_chain++（报红）
+    //
+    // 输出（stdout，一行一条，方便 shell 侧 grep/计）：
+    //   CLASS <描述符>            （找到类）
+    //   DIRECT <n>                （直接调用数）
+    //   NONSTATIC <method> <op> <ref>   （非 static 形态 —— shell 侧据此报红）
+    //   REFLECT <method>          （出现 reflect/Method;->invoke）
+    //   NOCLASS                   （该 dex 里没有这个类）
+    // 退出码：0 = 扫完（无论有没有命中）；2 = 参数/结构错。
+    private static void findInvoke(String dexPath, String clsDesc, String tgtClass,
+                                   String tgtName) throws Exception {
+        byte[] b = Files.readAllBytes(new File(dexPath).toPath());
+        com.android.tools.smali.dexlib2.dexbacked.DexBackedDexFile f =
+            new com.android.tools.smali.dexlib2.dexbacked.DexBackedDexFile(null, b);
+        boolean found = false;
+        for (com.android.tools.smali.dexlib2.iface.ClassDef c : f.getClasses()) {
+            if (!c.getType().equals(clsDesc)) continue;
+            found = true;
+            System.out.println("CLASS " + clsDesc);
+            for (com.android.tools.smali.dexlib2.iface.Method m : c.getMethods()) {
+                com.android.tools.smali.dexlib2.iface.MethodImplementation mi =
+                    m.getImplementation();
+                if (mi == null) continue;
+                for (com.android.tools.smali.dexlib2.iface.instruction.Instruction in
+                        : mi.getInstructions()) {
+                    String op = in.getOpcode().name;   // 如 invoke-static / invoke-virtual/range
+                    if (!op.startsWith("invoke-")) continue;
+                    com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction ri =
+                        (com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction) in;
+                    String ref = String.valueOf(ri.getReference());
+                    // ref 形态：Lcls;->name(args)ret
+                    boolean isTgt = ref.startsWith(tgtClass + "->" + tgtName + "(");
+                    if (isTgt) {
+                        if (op.equals("invoke-static") || op.equals("invoke-static/range")) {
+                            System.out.println("DIRECT 1");
+                        } else {
+                            System.out.println("NONSTATIC " + m.getName() + " " + op + " " + ref);
+                        }
+                    }
+                    if (ref.startsWith("Ljava/lang/reflect/Method;->invoke(")) {
+                        System.out.println("REFLECT " + m.getName());
+                    }
+                }
+            }
+        }
+        if (!found) System.out.println("NOCLASS");
+    }
+
     private static List<Triple<String, String, String>> parseCompiled(String p) throws Exception {
         List<Triple<String, String, String>> out = new ArrayList<Triple<String, String, String>>();
         for (String raw : Files.readAllLines(new File(p).toPath(), StandardCharsets.UTF_8)) {

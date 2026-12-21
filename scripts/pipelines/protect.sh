@@ -4253,61 +4253,42 @@ if [[ "$NC_DIRECT_LOAD" == "1" && -f "$WORK/unsigned.apk" ]] \
    && _core_needs_so; then
   echo ""
   echo "🔍 NC_DIRECT_LOAD 产物断言"
-  ROOT="$ROOT" python3 - "$WORK/unsigned.apk" <<'PYRASSERT'
-import sys, zipfile, os, re, importlib.util
+  # ⚠️ 断言用 ProtectBridge --find-invoke（dexlib2 惰性读，实测 0.19s）
+  #    替代 androguard 的 DalvikVMFormat 全量解析（实测 2.73s）→ 省 ~2.7s。
+  #    ⚠️ class 必须先编出来 —— `_ensure_dexbytes_classes` 平时只在
+  #       `_use_byte_layer`（字节层）里被调，smali 路径不调 → 这里要补一次。
+  #       编不出来不阻断：下面那段会降级为警告（加强检查，不是必需依赖）。
+  _ensure_dexbytes_classes || true
+  ROOT="$ROOT" PROTECT_BRIDGE_CLS="$ROOT/scripts/repack/dexbytes/classes" \
+  python3 - "$WORK/unsigned.apk" <<'PYRASSERT'
+import sys, zipfile, os, re, subprocess, tempfile
 
 apk = sys.argv[1]
 DESC = 'Lcom/android/support/loader/LoaderInit;'
+TGT_CLS = 'Ljava/lang/System;'
+TGT_NAME = 'load'
 z = zipfile.ZipFile(apk)
 dexes = [n for n in z.namelist() if re.match(r'classes\d*\.dex$', n)]
 
-# dex 二进制读取走单一真相（2026-12-12）。此前这里手写了一份 strings_of，
-# 且带一个真实 bug：把 ULEB128 读出的「UTF-16 字符数」当「字节长度」用，
-# 中文串被截断 → 误判「中文日志没进产物」，白查半天。
+# ── dex 二进制读取走单一真相（2026-12-12）──
 # 详见 scripts/lib/lib-dex.py 头注。
+import importlib.util
 _LD_PATH = os.path.join(os.environ['ROOT'], 'scripts', 'lib', 'lib-dex.py')
 _spec = importlib.util.spec_from_file_location('lib_dex', _LD_PATH)
 _ld = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_ld)
 
-# androguard（**提前**到这里：选「定义该类的 dex」要用它的 class_defs）
-# ⚠️ 放在 try 里 —— 缺 androguard 时降级为警告（这条是加强检查，不是必需依赖）
-_dm = None
-_dm_import_err = None
-try:
-    sys.path.insert(0, os.path.join(os.environ.get('ROOT', '.'), 'tools', 'Dex2C'))
-    from androguard.core.bytecodes import dvm as _dm
-except ImportError as _e:
-    _dm_import_err = _e
-
-# ⚠️ 2026-12-21 修：**不能用 `has_string` 选 dex**。
-#   `has_string` 只看**字符串池**有没有这个名字 —— 而跨 dex 的 type/method
-#   **引用**也会把类名字符串放进池里：
-#     classes.dex  字符串池里有 LoaderInit;（因为 onCreate 里 invoke-static 引用了它）
-#     classes2.dex 才**定义**这个类（也自然有这个名字）
-#   于是「第一个命中就 break」在 zip 顺序为 classes.dex 在前时选到 classes.dex
-#   → 后面 androguard 在那个 dex 里找 LoaderInit 的方法 → 一个也没有
-#   → 误报「找不到直接调用 System.load」。
-#   **两次云端构建一次成一次败的唯一差别就是 zip 里两个 dex 的先后**（实测）：
-#     成功那次 zip 顺序 [classes2.dex, classes.dex]
-#     失败那次 zip 顺序 [classes.dex, classes2.dex]
-#   选「**定义**该类的 dex」要判 class_defs，不是判字符串池。
+# ── 选「**定义**该类的 dex」───────────────────────────────────────────
+# ⚠️ 不能用 `has_string` 选：字符串池不区分「引用」和「定义」——
+#    classes.dex 的池里有 LoaderInit;（因为 onCreate 里 invoke-static 引用了它），
+#    而**定义**它在 classes2.dex（2026-12-21 实测两次云端构建一成一败，
+#    唯一差别就是 zip 里两个 dex 的先后）。
+#    判 class_defs 才是对的 —— 用 lib-dex.classes_of（纯 Python，毫秒级）。
 found_class = None
-if _dm is not None:
-    for n in dexes:
-        try:
-            d = _dm.DalvikVMFormat(z.read(n))
-        except Exception:
-            continue
-        if any(c.get_name() == DESC for c in d.get_classes()):
-            found_class = n
-            break
-else:
-    # androguard 不可用 → 退回 has_string（会给个候选，但下面那段会降级跳过）
-    for n in dexes:
-        if _ld.has_string(z.read(n), DESC):
-            found_class = n
-            break
+for n in dexes:
+    if DESC in _ld.classes_of(z.read(n)):
+        found_class = n
+        break
 
 if not found_class:
     print(f"  ❌ 找不到注入类 {DESC}（没有任何 dex 的 class_defs 里定义它）")
@@ -4316,73 +4297,86 @@ if not found_class:
 print(f"  ✅ 注入类在 {found_class}")
 print(f"  ✅ 类定义在该 dex 的 class_defs 里")
 
-# ⚠️ 2026-12-12 重写这段。旧判据是
-#      if 'loadLibrary' in S and 'forName' not in S: → 报「像是直调形态」
-#   那是按【反射形态】写的。第③层改成直接调用 System.load 后 forName 已从
-#   产物里消失，`'forName' not in S` 恒真 → 只要同 dex 出现任何 loadLibrary
-#   （哪怕来自 xCrash 文案）就误报失败；提示语「像是直调形态」本身也已过时。
+# ── 「类方法里有没有 invoke-static System->load」─────────────────────
+# ⚠️ 2026-12-22 改：**不再用 androguard 的 DalvikVMFormat**。
+#    它构造时把整个 dex 建成 Python 对象 —— 实测 7.2MB / 32535 方法
+#    的 classes.dex 上 **2.73s**（+ import 0.26s）。而这条断言只是要找
+#    「LoaderInit 里有没有一条 invoke-static System->load」—— 一个类、
+#    5 个方法的事。换成 dexlib2 惰性读（ProtectBridge --find-invoke，
+#    同一份 jar 注入口已经在用）实测 **0.19s**（含 JVM 启动）→ 省 ~2.7s。
 #
-# ⚠️ 也不能改成「本 dex 不许有明文 nc / loadLibrary」：已实测，拿已知正常的
-#   加固包（样本.apk）数字符串池，classes.dex 里
-#     · "nc" 精确命中 1 次，邻居是 nb / nbsp / ncVerify / ncguard —— 业务串
-#     · "loadLibrary" 精确命中 1 次 —— xCrash 的报错文案
-#   字符串池**不记录来源**，无从区分 → 必然误报。
+# ⚠️ 判据与 androguard 版**逐条等价**，不许悄悄改语义：
+#    · 只看目标类；只认 invoke-* 形态的指令
+#    · invoke-static / invoke-static/range → direct++
+#    · 其它 invoke 形态（virtual/direct/interface/super）调同一个方法 → 报红
+#    · 另查 reflect/Method;->invoke 反射链 → 报红
+#    （「为什么必须是直接调用」见 2026-12-12 那次真机崩溃：反射走 APEX ns → JNI_ERR）
 #
-# ── 现在查真正可判定的东西：字节码里的方法调用（2026-12-12 加）──────────
-# 判据：LoaderInit 的方法里必须有一条【直接调用】System;->load 的指令。
-# 这是结构事实，不是字符串 —— 业务代码不会有「类名 LoaderInit + 方法名 load
-# + 恰好调 System.load」这种巧合，所以不会误报。
-#
-# 为什么值得单独断言：注入阶段的 45 条断言只看 smali **源码**。如果 d8 把
-# 密文常量优化掉、或注入某步静默失败，源码层面查不出来，构建照样全绿。
-# 这条是唯一的产物级把关。
-#
-# 同时钉住 2026-12-12 那次崩溃的写法：必须是 invoke-static（直接调用），
-# 出现 invoke-virtual/call 反射链（Class.forName→getMethod→invoke）即为错误。
+# ⚠️ 找不到 ProtectBridge.class / java 不可用 → 降级为警告（同原来 androguard
+#    缺失的处理：这是【加强检查】，注入阶段 45 条断言仍在把关）。
+PB_CLS = os.environ.get('PROTECT_BRIDGE_CLS', '')
+JAR = os.path.join(os.environ['ROOT'], 'tools')
+cp = ':'.join([
+    os.path.join(JAR, 'dexpatcher.jar'),
+    os.path.join(JAR, 'kotlin-stdlib.jar'),
+    os.path.join(JAR, 'smali-dexlib2.jar'),
+    PB_CLS,
+])
+def _which(prog):
+    for d in os.environ.get('PATH', '').split(os.pathsep):
+        p = os.path.join(d, prog)
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return None
+
+ready = bool(PB_CLS) and os.path.isdir(PB_CLS) and bool(_which('java'))
+
 rr = 0
-if _dm is None:
-    # androguard 不可用时降级为警告，不阻断构建 —— 这条是加强检查，
-    # 不是必需依赖（注入阶段的 45 条断言仍在把关，见 inject-direct-load.py）。
-    #
-    # ⚠️ 但要区分两种 ImportError：
-    #   · 找不到 androguard 本身 → 环境没装，属预期，跳过
-    #   · androguard 装了但它内部依赖（lxml 等）缺 → **是环境坏了**，
-    #     必须亮红。否则这道关会永久静默失效而没人发现 —— 那比没有更糟。
-    _e = _dm_import_err
-    if 'androguard' in str(_e).lower() and 'No module named' in str(_e):
-        print(f"  ⚠️ 跳过字节码检查（{_e}）；注入阶段断言仍在把关")
-    else:
-        print(f"  ❌ androguard 导入失败（不是「没装」，是环境有问题）: {_e}")
-        rr = 6
+if not ready:
+    print("  ⚠️ 跳过字节码检查（缺 ProtectBridge.class 或 java）；注入阶段断言仍在把关")
 else:
-    d = _dm.DalvikVMFormat(z.read(found_class))
-    direct, reflect_chain = 0, 0
-    for m in d.get_methods():
-        if m.get_class_name() != DESC:
-            continue
-        code = m.get_code()
-        if code is None:
-            continue
-        for ins in code.get_bc().get_instructions():
-            out = ins.get_output()
-            nm = ins.get_name()
-            if 'System;->load(' in out:
-                if nm in ('invoke-static', 'invoke-static/range'):
-                    direct += 1
-                else:
-                    # 反射链或其它形态 —— 2026-12-12 已证明会走 APEX ns → JNI_ERR
-                    reflect_chain += 1
-                    print(f"  ❌ {m.get_name()} 用 {nm} 调 System.load —— 必须直接调用")
-            if 'reflect/Method;->invoke(' in out:
-                reflect_chain += 1
-                print(f"  ❌ {m.get_name()} 里有 Method.invoke 反射链")
-    if direct == 0:
-        print(f"  ❌ {DESC} 里找不到直接调用 System;->load 的指令（密文被优化掉？注入没生效？）")
-        rr = 4
-    elif reflect_chain:
-        rr = 5
+    with tempfile.TemporaryDirectory() as td:
+        dp = os.path.join(td, 'classes.dex')
+        with open(dp, 'wb') as f:
+            f.write(z.read(found_class))
+        r = subprocess.run(
+            ['java', '-cp', cp, 'dexbytes.ProtectBridge',
+             '--dex', dp, '--find-invoke', DESC, TGT_CLS, TGT_NAME],
+            capture_output=True, text=True)
+    if r.returncode != 0:
+        print(f"  ❌ ProtectBridge --find-invoke 失败（rc={r.returncode}）: "
+              f"{r.stderr.strip()[:300]}")
+        rr = 6
     else:
-        print(f"  ✅ 直接调用 System;->load（{direct} 处，invoke-static）")
+        direct = 0
+        nonstatic = []
+        reflects = []
+        nocls = False
+        for ln in r.stdout.splitlines():
+            if ln.startswith('DIRECT '):
+                direct += 1
+            elif ln.startswith('NONSTATIC '):
+                nonstatic.append(ln[len('NONSTATIC '):])
+            elif ln.startswith('REFLECT '):
+                reflects.append(ln[len('REFLECT '):])
+            elif ln == 'NOCLASS':
+                nocls = True
+        if nocls:
+            print(f"  ❌ {found_class} 里找不到类 {DESC}")
+            rr = 4
+        else:
+            for x in nonstatic:
+                print(f"  ❌ {x} —— 必须直接调用（invoke-static）")
+            for x in reflects:
+                print(f"  ❌ {x} 里有 Method.invoke 反射链")
+            if direct == 0:
+                print(f"  ❌ {DESC} 里找不到直接调用 System;->load 的指令"
+                      f"（密文被优化掉？注入没生效？）")
+                rr = 4
+            elif nonstatic or reflects:
+                rr = 5
+            else:
+                print(f"  ✅ 直接调用 System;->load（{direct} 处，invoke-static）")
 
 # ⚠️ 必须显式退出：rr 不是 0 时让 shell 侧的红灯真的亮起来。
 #    （漏了这行的话，前面所有 ❌ 都只是打印，构建照样全绿 —— 正是本仓库

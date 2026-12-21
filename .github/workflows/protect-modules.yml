@@ -497,6 +497,15 @@ jobs:
         if: steps.scope.outputs.code == 'true'
         run: bash scripts/lib/tests/test-log-timing.sh
 
+      # NC_DIRECT_LOAD 产物断言改为 dexlib2 惰性读（2026-12-22）：
+      # 那段断言此前用 androguard 的 DalvikVMFormat 全量解析整个 classes.dex
+      # （实测 3.12s：import 0.13 + parse 2.99），而它只想知道「LoaderInit 里
+      # 有没有一条 invoke-static System->load」。换 dexlib2 惰性读 0.19s。
+      # 本套把「判据与原版逐条等价」+ 「protect.sh 不许再有 DalvikVMFormat」钉住。
+      - name: NC_DIRECT_LOAD 断言改 dexlib2 惰性读（9 断言，需 java）
+        if: steps.scope.outputs.code == 'true'
+        run: python3 scripts/repack/tests/test_find_invoke.py
+
       - name: 重复代码扫描（工具自检 + 分布打印）
         if: steps.scope.outputs.code == 'true'
         run: python3 scripts/dev/find-duplicates.py
