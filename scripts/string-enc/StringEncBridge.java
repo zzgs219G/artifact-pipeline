@@ -19,7 +19,7 @@ import com.android.tools.smali.dexlib2.iface.reference.StringReference;
 import com.android.tools.smali.dexlib2.immutable.ImmutableClassDef;
 import com.android.tools.smali.dexlib2.immutable.ImmutableMethod;
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableMethodReference;
-import com.android.tools.smali.dexlib2.writer.io.MemoryDataStore;
+import com.android.tools.smali.dexlib2.writer.io.FileDataStore;
 import com.android.tools.smali.dexlib2.writer.pool.DexPool;
 
 import java.io.File;
@@ -246,11 +246,21 @@ public final class StringEncBridge {
                 c.getSourceFile(), c.getAnnotations(), c.getStaticFields(),
                 c.getInstanceFields(), dm, vms));
         }
-        MemoryDataStore store = new MemoryDataStore(1024 * 1024);
-        pool.writeTo(store);
-        Files.write(new File(outPath).toPath(), store.getBuffer());
+        // ⚠️⚠️ 不要用 MemoryDataStore(容量) 然后整个 buffer 写出去 ——
+        // 它的容量是**固定的**（1MB）→ 写出来的文件尾部带一大段 0 填充。
+        // 实测（2026-12-22 云端产物）：classes2.dex 1,048,576 B 而 dex header
+        // 的 file_size 只有 8060 → **尾巴 1,040,516 字节是零填充**。
+        // 症状：宿主机上 dexlib2 还能读（它按 header 的 file_size 读），
+        // 但 ART 会报 "Invalid dex file size" / 装的包起不来。
+        // 改用 FileDataStore（写到 outPath 本身），dexlib2 自己按 file_size 写。
+        FileDataStore store = new FileDataStore(new File(outPath));
+        try {
+            pool.writeTo(store);
+        } finally {
+            store.close();
+        }
         System.out.println("应用 " + applied + " 个点（缺 " + missing + "）→ " + outPath
-            + " (" + store.getBuffer().length + " B)");
+            + " (" + new File(outPath).length() + " B)");
     }
 
     /**
