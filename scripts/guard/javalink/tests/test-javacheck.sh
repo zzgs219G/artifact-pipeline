@@ -466,7 +466,13 @@ source "$ROOT/scripts/lib/host-cc.sh"
 SELF_CC="$(nc_pick_host_cc || command -v clang || command -v gcc)"
 SELF_INC=()
 # jni.h 来源：优先 NDK sysroot；没有则用仓库内的最小桩
-_ndk_jni="$(find "${ANDROID_NDK_HOME:-/nonexistent}" -name jni.h -path '*sysroot*' 2>/dev/null | head -1)"
+# ⚠️ 2026-12-21：`find` 对不存在的目录返回 1，而本脚本是 `set -euo pipefail`
+#    → `$(find … | head -1)` 整个赋值**直接让脚本退出**。
+#    实测：本地无 NDK 时 [9/11] 卡在这里 → 后面 [10/11] [11/11] 两步
+#    （含 scan_class_names 断言）**本地从没跑过**（CI 有 NDK 所以不触发）。
+#    `|| true` 是为了让"没 NDK"变成「用最小桩」而不是「脚本死」。
+_ndk_jni="$(find "${ANDROID_NDK_HOME:-/nonexistent}" -name jni.h \
+              -path '*sysroot*' 2>/dev/null | head -1 || true)"
 if [[ -n "$_ndk_jni" ]]; then
   SELF_INC=(-I"$(dirname "$_ndk_jni")")
 fi
