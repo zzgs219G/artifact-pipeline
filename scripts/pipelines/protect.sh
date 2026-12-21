@@ -112,7 +112,19 @@ _core_needs_so() {
 #   5. **被注入的 `classes.dex` 三个池子还有余量** —— 见 `_dex_has_room`
 _use_byte_layer() {
   [[ $WANT_TRANSPILE -eq 1 ]] || return 1
-  [[ $WANT_STRINGENC -eq 0 && $WANT_ANTIDIFF -eq 0 ]] || return 1
+  # ⚠️ 2026-12-22：**stringenc 现在也能走字节层**（`encrypt-strings.py --dex-mode`，
+  #    实测 4.9s vs smali 往返 13.5s）。判据：
+  #      · 必须是纯 C 桩（STUB_IMPL=native，--stringenc 默认就是）——
+  #        Java 桩的 SEED 字段/<clinit> 回填在字节层没有实现，遇到就回退 smali
+  #      · 没有 LINK_STUB（dex2c 联动前置轮 —— 那一轮要提前解包/注入，走 smali）
+  #      · 没勾 anti-diff（它还只支持 smali）
+  [[ $WANT_ANTIDIFF -eq 0 ]] || return 1
+  if [[ $WANT_STRINGENC -eq 1 ]]; then
+    [[ "${STUB_IMPL:-native}" == "native" ]] || return 1
+    # ⚠️ 用 ${LINK_STUB:-0}：调用点（:1690）比 LINK_STUB 的赋值（:1762）早，
+    #    直接写 $LINK_STUB 在 set -u 下会炸。
+    [[ "${LINK_STUB:-0}" -eq 0 ]] || return 1
+  fi
   [[ "${WANT_PROFILEABLE:-0}" == "0" ]] || return 1
   local j
   for j in dexpatcher.jar kotlin-stdlib.jar smali-dexlib2.jar; do
@@ -1683,8 +1695,10 @@ if _use_byte_layer; then
 else
   # 说清为什么没启用 —— 否则「怎么没快」要靠猜
   if [[ $WANT_TRANSPILE -eq 1 ]]; then
-    if [[ $WANT_STRINGENC -eq 1 || $WANT_ANTIDIFF -eq 1 ]]; then
-      log_info "字节层未启用：stringenc / anti-diff 改 smali → 必须走反汇编解包"
+    if [[ $WANT_ANTIDIFF -eq 1 ]]; then
+      log_info "字节层未启用：anti-diff 改 smali → 必须走反汇编解包"
+    elif [[ $WANT_STRINGENC -eq 1 && "${STUB_IMPL:-native}" != "native" ]]; then
+      log_info "字节层未启用：stringenc 用 Java 桩（字节层只支持纯 C 桩）"
     elif [[ "${WANT_PROFILEABLE:-0}" == "1" ]]; then
       log_info "字节层未启用：profileable 需要文本 manifest → 走完整解码"
     else
@@ -4038,13 +4052,22 @@ if [[ $WANT_STRINGENC -eq 1 ]]; then
       printf '%s\n' "${_cstub_seed_hex,,}" > "$WORK/stub_seed.txt"
       log_info "纯 C 桩种子将写入壳 config（供 ncg_strkey 返回）: $_cstub_seed_hex"
     fi
+    # ⚠️ 2026-12-22：BYTE_LAYER=1 时走**字节层**（--dex-mode）——
+    #    不反汇编 → 省 apktool 往返（实测 4.9s vs 13.5s）。
+    #    ⚠️ 只有纯 C 桩支持（上面 WANT_NATIVE_STUB 分支就是它）。
+    _dexmode_arg=()
+    if [[ $BYTE_LAYER -eq 1 ]]; then
+      _dexmode_arg=(--dex-mode)
+      log_info "字符串加密走字节层（--dex-mode，不反汇编）"
+    fi
     python3 "$ROOT/scripts/string-enc/encrypt-strings.py" \
       "$WORK/decompiled" "$EFFECTIVE_STRING_RULES" "${STRING_ENC_ARGS[@]}" \
       --apk "$STEP5_APK" \
       --stub-impl native \
       --algo "$_algo_name" \
       --seed-hex "$_cstub_seed_hex" \
-      --stub-name "$_cstub_spec"
+      --stub-name "$_cstub_spec" \
+      ${_dexmode_arg[@]+"${_dexmode_arg[@]}"}
   # ── packer 联动（仅勾了 packer 时）：桩搬进壳 dex ──────────────────
   # ⚠️ 模块化红线：--emit-stub-dex 会【把桩从业务 dex 摘除】。不勾 packer 时
   #    绝不能让这件事发生——那时没有壳 dex 承载桩，摘除 = 运行期 ClassNotFound。

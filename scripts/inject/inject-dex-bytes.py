@@ -264,10 +264,21 @@ def main():
         inject_dex = inject_dex_fixed
         print(f'📦 注入类落点: {inject_dex}（--inject-dex 指定）')
     else:
+        # ⚠️ 2026-12-22：**先看本轮自建的 dex**（`lib-dex.inject_dex_with_room`）——
+        #    同一条流水线里 stringenc 的 `--dex-mode` 也要加类（C 桩），
+        #    两边各算一次 n+1 会得到 classes2.dex + classes3.dex 两份
+        #    （实测 run 50829180833：8060 B + 592 B）。smali 路径早就有这个
+        #    「本轮自建可复用」规则（`dex-capacity.pick_target_dir` 决策第 1 条），
+        #    字节层当时没接 —— 这是补齐，不是新规矩。
         existing = sorted(n for n in os.listdir(dec)
                           if n.endswith('.dex') and os.path.isfile(os.path.join(dec, n)))
-        inject_dex = _DEXLIB.next_dex_name(existing)
-        print(f'📦 注入类落点: {inject_dex}（已有 {",".join(existing) or "无"} → n+1）')
+        inject_dex = _DEXLIB.inject_dex_with_room(dec, need_methods=2000)
+        if inject_dex in existing:
+            print(f'📦 注入类落点: {inject_dex}（♻️ 复用本轮自建的 dex，'
+                  f'已有 {",".join(existing)}）')
+        else:
+            print(f'📦 注入类落点: {inject_dex}（已有 {",".join(existing) or "无"} → n+1）')
+        _DEXLIB.write_inject_marker(dec, inject_dex)
     if inject_dex_out:
         with open(inject_dex_out, 'w', encoding='utf-8') as fp:
             fp.write(inject_dex + '\n')

@@ -16,6 +16,7 @@ import os
 import re
 import secrets
 import struct
+import subprocess
 import sys
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -2168,6 +2169,166 @@ def inject_clinit_backfills(path: str, backfills) -> bool:
         fp.write('\n'.join(lines))
     return True
 
+def _bridge_cp():
+    """StringEncBridge 的 classpath（只 dexlib2 —— 它不需要 dexpatcher）。"""
+    return os.pathsep.join([
+        os.path.join(_ROOT, 'tools', 'smali-dexlib2.jar'),
+        os.path.join(_HERE, 'classes'),
+    ])
+
+def _bridge_classes():
+    """未编译时编译 StringEncBridge.java（幂等；返回是否可用）。
+
+    ⚠️ 还要确保 SmallDex.class 在（桩要汇编成 classesN+1.dex —— 字节层没有
+       smali 目录，桩只能进独立 dex，与 inject-dex-bytes.py 注入类同法）。
+       SmallDex 的 classpath 是 **apktool.jar**（精简 dexlib2），不能混
+       smali-dexlib2.jar —— 实测 `NoSuchMethodError: Opcodes.<init>(int)`。
+    """
+    src = os.path.join(_HERE, 'StringEncBridge.java')
+    cls = os.path.join(_HERE, 'classes')
+    dst = os.path.join(cls, 'dexbytes', 'StringEncBridge.class')
+    if not (os.path.isfile(dst) and os.path.getmtime(dst) >= os.path.getmtime(src)):
+        if not os.path.isfile(src):
+            return False
+        os.makedirs(cls, exist_ok=True)
+        r = subprocess.run(
+            ['javac', '-cp', os.path.join(_ROOT, 'tools', 'smali-dexlib2.jar'),
+             '-d', cls, src], capture_output=True, text=True)
+        if r.returncode != 0:
+            print(f'❌ 编译 StringEncBridge 失败: {r.stderr[:500]}', file=sys.stderr)
+            return False
+    # SmallDex（在 scripts/repack/dexbytes/ —— 共用那份，别另写一份）
+    sd_src = os.path.join(_ROOT, 'scripts', 'repack', 'dexbytes', 'SmallDex.java')
+    sd_cls = os.path.join(_ROOT, 'scripts', 'repack', 'dexbytes', 'classes')
+    sd_dst = os.path.join(sd_cls, 'dexbytes', 'SmallDex.class')
+    if os.path.isfile(sd_src) and not (
+            os.path.isfile(sd_dst) and os.path.getmtime(sd_dst) >= os.path.getmtime(sd_src)):
+        os.makedirs(sd_cls, exist_ok=True)
+        r = subprocess.run(['javac', '-cp', os.path.join(_ROOT, 'tools', 'apktool.jar'),
+                            '-d', sd_cls, sd_src], capture_output=True, text=True)
+        if r.returncode != 0:
+            print(f'❌ 编译 SmallDex 失败: {r.stderr[:500]}', file=sys.stderr)
+            return False
+    # MergeSmallDex（同目录，2026-12-22）：把桩并进本轮自建的注入 dex。
+    # ⚠️ classpath 用 **完整版** smali-dexlib2.jar（它用 DexPool.internClass），
+    #    不是 apktool.jar 的精简版（那边只有 DexBuilder，没有 internClass）。
+    mg_src = os.path.join(_ROOT, 'scripts', 'repack', 'dexbytes', 'MergeSmallDex.java')
+    mg_dst = os.path.join(sd_cls, 'dexbytes', 'MergeSmallDex.class')
+    if os.path.isfile(mg_src) and not (
+            os.path.isfile(mg_dst) and os.path.getmtime(mg_dst) >= os.path.getmtime(mg_src)):
+        os.makedirs(sd_cls, exist_ok=True)
+        r = subprocess.run(
+            ['javac', '-cp', os.path.join(_ROOT, 'tools', 'smali-dexlib2.jar'),
+             '-d', sd_cls, mg_src], capture_output=True, text=True)
+        if r.returncode != 0:
+            print(f'❌ 编译 MergeSmallDex 失败: {r.stderr[:500]}', file=sys.stderr)
+            return False
+    return True
+
+
+def encrypt_dex_mode(decompiled_dir, includes, excludes, exclude_methods,
+                     seed_int, algo):
+    """字节层字符串加密（2026-12-22）：直接改 decompiled/ 里的 classes*.dex。
+
+    ⚠️ 为什么要有这条（用户 2026-12-22）：smali 路径要 apktool 反汇编（4.02s）
+       + smali→dex 汇编（9.5s）= 13.5s。本条直接改 dex 字节（实测 5.6s）。
+
+    流程：enum（枚举全部 const-string → sites.tsv）
+        → Python 侧判规则 / 排除 / 已加密（→ plan.tsv）
+        → apply（改字面量 + 插 invoke-static/range + move-result-object）
+
+    ⚠️ 幂等：字节层没有 smali 的 CLASS_MARK 注释。用「下一条是不是本桩的
+       invoke-static」判（`already` 列，由桥算出，与 smali 路径逐行前瞻同义）。
+    ⚠️ 字段常量（R8 折叠的 static final String）不在本条处理 —— 只在 smali
+       路径做（`inject_clinit_backfills`）。测试基线里 static String 字段 67 个、
+       有初值的 8 个 → 可接受。
+    ⚠️ 桩类怎么进 dex：字节层没有 smali 目录，得用 SmallDex 汇编成独立 dex
+       （classesN+1.dex，与 inject-dex-bytes.py 注入类同一做法）。
+       本函数只写 .smali 到临时目录 → SmallDex 汇编 → 落 classesN+1.dex。
+    """
+    import base64 as _b64
+    import glob as _glob
+    import subprocess as _sp
+
+    if not _bridge_classes():
+        return None
+    dexes = sorted(_glob.glob(os.path.join(decompiled_dir, 'classes*.dex')))
+    if not dexes:
+        print('❌ 字节层 stringenc：解包目录里没有 classes*.dex', file=sys.stderr)
+        return None
+
+    # ── ① enum：所有 dex 的 const-string ──────────────────────────────
+    sites_all = []
+    for dp in dexes:
+        out = dp + '.sites.tsv'
+        r = _sp.run(['java', '-cp', _bridge_cp(), 'dexbytes.StringEncBridge',
+                     '--dex', dp, '--mode', 'enum', '--sites', out,
+                     '--stub-desc', STUB_DESC], capture_output=True, text=True)
+        if r.returncode != 0:
+            print(f'❌ enum 失败: {r.stderr[:400]}', file=sys.stderr)
+            return None
+        with open(out, encoding='utf-8') as fp:
+            for line in fp:
+                if line.strip():
+                    sites_all.append((dp, line.rstrip('\n').split('\t')))
+        os.unlink(out)
+
+    # ── ② 判规则 / 排除 / 已加密 → plan ────────────────────────────────
+    plans = {}   # dex 路径 → [plan 行]
+    idx = 0
+    n_enc = n_cls = 0
+    cls_seen = set()
+    for dp, p in sites_all:
+        if len(p) < 6:
+            continue
+        cls_desc, mname, proto, insn_idx, lit_b64, already = p[:6]
+        cls_dot = desc_to_dot(cls_desc)
+        if any(x.search(cls_desc) for x in excludes):
+            continue
+        if not any(x.search(cls_desc) for x in includes):
+            continue
+        if is_system_class(cls_dot) or cls_dot == STUB_DOT:
+            continue
+        if exclude_methods and (cls_desc, mname, proto) in exclude_methods:
+            continue
+        if already == '1':
+            continue
+        try:
+            plain = _b64.b64decode(lit_b64).decode('utf-8')
+        except UnicodeDecodeError:
+            continue
+        if is_instrumentation_string(plain) or not plain:
+            continue
+        enc = plain.encode('utf-8')
+        payload = encrypt_payload_v2(seed_int, idx, enc, algo)
+        idx += len(enc)
+        plans.setdefault(dp, []).append(
+            '\t'.join([cls_desc, mname, proto, insn_idx, payload]))
+        n_enc += 1
+        if cls_desc not in cls_seen:
+            cls_seen.add(cls_desc)
+            n_cls += 1
+
+    if n_enc == 0:
+        return 0, 0
+
+    # ── ③ apply ────────────────────────────────────────────────────────
+    for dp, lines in plans.items():
+        pf = dp + '.plan.tsv'
+        with open(pf, 'w', encoding='utf-8') as fp:
+            fp.write('\n'.join(lines) + '\n')
+        r = _sp.run(['java', '-cp', _bridge_cp(), 'dexbytes.StringEncBridge',
+                     '--dex', dp, '--out', dp, '--mode', 'apply',
+                     '--plan', pf, '--stub-desc', STUB_DESC,
+                     '--stub-method', STUB_DECRYPT_METHOD],
+                    capture_output=True, text=True)
+        os.unlink(pf)
+        if r.returncode != 0:
+            print(f'❌ apply 失败: {r.stderr[:400]}', file=sys.stderr)
+            return None
+    return n_enc, n_cls
+
+
 def main():
     argv = sys.argv[1:]
     # 子命令:clean(按组件标记清残留,幂等) | encrypt(默认)
@@ -2293,6 +2454,10 @@ def main():
     ap.add_argument('--apk', metavar='PATH', default=None,
                     help='原始 APK(报错五十九): 给了就从 dex header 读权威方法数,'
                          '据此决定解密桩落在哪个 dex;不给则按扫描估算(保守上浮)')
+    ap.add_argument('--dex-mode', action='store_true',
+                    help='字节层路径（2026-12-22）：直接改 classes*.dex，不反汇编。'
+                         '省 apktool 往返（实测 13.5s → 5.6s）。'
+                         '⚠️ 只支持纯 C 桩（native），且不处理字段常量回填')
     args = ap.parse_args(argv)
 
     global STUB_IMPL
@@ -2444,6 +2609,85 @@ def main():
     # S2:密钥流是 O(1) 现算的,不存在"表"也就没有表长/扩容概念;
     # 全局 offset 只是"已分配区段"的水位线(每条密文按需消耗 len 字节)。
     seed_int = int.from_bytes(seed, 'big')
+
+    # ── 字节层分支（2026-12-22）───────────────────────────────────────
+    # ⚠️ 只支持纯 C 桩：Java 桩的写法（SEED 字段 + <clinit> 回填）在字节层
+    #    没有对应实现 → 遇到就 fail-fast，别静默走回 smali（那会"以为快"）。
+    if args.dex_mode:
+        if STUB_IMPL != 'native':
+            print('❌ --dex-mode 只支持 --stub-impl native（纯 C 桩）', file=sys.stderr)
+            return 1
+        got = encrypt_dex_mode(args.decompiled, includes, excludes,
+                               exclude_methods, seed_int, args.algo)
+        if got is None:
+            return 1
+        total_str, total_cls = got
+        if total_str:
+            # 桩：先写 smali 到临时目录 → SmallDex 汇编 → classesN+1.dex
+            import native_stub as _ns
+            import glob as _glob
+            import tempfile as _tf
+            with _tf.TemporaryDirectory() as _td:
+                _stub_smali = os.path.join(_td, 'Stub.smali')
+                _txt = _ns.render_native_stub(STUB_DESC, STUB_DECRYPT_METHOD,
+                                              seed.hex())
+                with open(_stub_smali, 'w', encoding='utf-8') as fp:
+                    fp.write(_txt)
+                # ⚠️ 2026-12-22：**落点先看「本轮自建的注入 dex」**
+                #    （`lib-dex.inject_dex_with_room`）——同一条流水线里
+                #    inject-dex-bytes.py 已建 classes2.dex（4 个注入类，
+                #    method_ids 才 72，余量 65464）→ 桩应该**并进它**，
+                #    不要再建 classes3.dex（实测 run 50829180833 就是这么
+                #    多出一份 592 B 的 —— 该合）。smali 路径早有这条规则
+                #    （dex-capacity.pick_target_dir 决策第 1 条）。
+                import importlib.util as _ilu
+                _ldp = os.path.join(_ROOT, 'scripts', 'lib', 'lib-dex.py')
+                _lds = _ilu.spec_from_file_location('lib_dex', _ldp)
+                _ld = _ilu.module_from_spec(_lds)
+                _lds.loader.exec_module(_ld)
+                _target = _ld.inject_dex_with_room(args.decompiled, 2000)
+                _tp = os.path.join(args.decompiled, _target)
+                _cp_sm = os.pathsep.join([
+                    os.path.join(_ROOT, 'tools', 'apktool.jar'),
+                    os.path.join(_ROOT, 'scripts', 'repack', 'dexbytes', 'classes'),
+                ])
+                _cp_mg = os.pathsep.join([
+                    os.path.join(_ROOT, 'tools', 'smali-dexlib2.jar'),
+                    os.path.join(_ROOT, 'scripts', 'repack', 'dexbytes', 'classes'),
+                ])
+                if os.path.isfile(_tp):
+                    # 目标 dex 已存在（本轮注入类建的）→ 先汇编成临时小 dex，
+                    # 再把它**合并**进去（MergeSmallDex），最后删掉临时小 dex。
+                    _tmp = _tp + '.stub.dex'
+                    r = subprocess.run(
+                        ['java', '-cp', _cp_sm, 'dexbytes.SmallDex', _tmp, _stub_smali],
+                        capture_output=True, text=True)
+                    if r.returncode != 0:
+                        print(f'❌ 桩汇编失败: {r.stderr[:400]}', file=sys.stderr)
+                        return 1
+                    r = subprocess.run(
+                        ['java', '-cp', _cp_mg, 'dexbytes.MergeSmallDex', _tp, _tmp],
+                        capture_output=True, text=True)
+                    os.unlink(_tmp)
+                    if r.returncode != 0:
+                        print(f'❌ 桩合并失败: {r.stderr[:400]}', file=sys.stderr)
+                        return 1
+                    if not args.quiet:
+                        print(f'  ♻️ 桩已并入本轮自建的 {_target}（不再新建 dex）')
+                else:
+                    # 本轮没建过注入 dex（比如没勾 sigcheck 的那几种组合）→
+                    # 自己建一个（n+1，走 lib-dex 的同一规则）。
+                    r = subprocess.run(
+                        ['java', '-cp', _cp_sm, 'dexbytes.SmallDex', _tp, _stub_smali],
+                        capture_output=True, text=True)
+                    if r.returncode != 0:
+                        print(f'❌ 桩汇编失败: {r.stderr[:400]}', file=sys.stderr)
+                        return 1
+                    _ld.write_inject_marker(args.decompiled, _target)
+        if not args.quiet:
+            print(f'✅ 字符串加密完成(字节层): {total_str} 条 / {total_cls} 个类'
+                  f' (seed={seed.hex()}, 桩={"已注入" if total_str else "未用"})')
+        return 0
 
     total_str, total_cls, idx = 0, 0, 0
     skipped_system = skipped_excluded = skipped_stub = 0

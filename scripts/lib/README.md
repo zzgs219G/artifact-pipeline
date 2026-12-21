@@ -26,6 +26,8 @@
 | 找某个类的 `.smali` 文件（含多 dex 目录） | `apk-common.find_smali_file(dir, desc)` | 遍历 `smali*/` 目录 |
 | 枚举全部 smali 目录 / 目录名 ↔ dex 名 | `apk-common.iter_smali_dirs` / `smali_dir_to_dex_name` | `SMALI_DIR_RE` 副本 |
 | 判断某个类定义在哪个 dex | `lib-dex.classes_of` / `find_class_dex` | 字符串池搜 |
+| **注入类该放进哪个 dex**（是否复用本轮自建的） | `lib-dex.inject_dex_with_room(dir, need)` + `write_inject_marker` | 自己 `len(dexes)+1` / 硬编码 `classes2.dex` |
+| **把一个 dex 的类并进另一个** | `dexbytes.MergeSmallDex`（java -cp smali-dexlib2.jar） | 自己拼 dex 字节 |
 | dex header 的各类计数 | `lib-dex.header_counts` | `struct.unpack_from('<I', d, 0x58)` |
 | 读 dex 字符串池 / 查串在不在 | `lib-dex.strings_of` / `has_string` | 自己解 ULEB128 |
 | 解二进制 AXML（chunk / 字符串池 / 元素） | `axml-read.iter_chunks` / `read_string_pool` | `struct.unpack` |
@@ -58,7 +60,7 @@
 | 文件 | 管什么 | 谁用 |
 |---|---|---|
 | `apk-common.py` | APK **解包目录**操作：`SMALI_DIR_RE` / `iter_smali_dirs` / `smali_dir_to_dex_name` / `find_smali_file` / `install_smali_class` / `read_manifest_text` | 所有注入器 |
-| `lib-dex.py` | **DEX 二进制**读取：`header_counts` / `strings_of` / `has_string` / `classes_of` / `superclass_of` / `next_dex_index` / `next_dex_name` | `dex-capacity` / `dex-rebalance` / `protect.sh` / `inject-dex-bytes` |
+| `lib-dex.py` | **DEX 二进制**读取：`header_counts` / `strings_of` / `has_string` / `classes_of` / `superclass_of` / `next_dex_index` / `next_dex_name` / `inject_dex_with_room` / `read_inject_marker` / `write_inject_marker` | `dex-capacity` / `dex-rebalance` / `protect.sh` / `inject-dex-bytes` |
 | `lib-smali.py` | **smali 文本**原语：方法头解析 / 方法体切分 / 寄存器行 / `.method` 边界 | 注入器 / anti-diff / stringenc |
 | `lib-smali-params.py` | smali 参数槽计数（`count_param_slots` / `max_param_index`） | anti-diff / stringenc |
 | `manifest.py` | **AndroidManifest** 解析（纯 stdlib 兜底 + androguard 对拍） | 注入器 / uncheck |
