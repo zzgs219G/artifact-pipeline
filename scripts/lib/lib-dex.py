@@ -65,12 +65,18 @@ import struct
 # ── dex header 偏移（dex format 035~040 布局一致）─────────────────────
 # 位于 header 固定的 112 字节内，全部小端 u32。
 OFF_STRING_IDS_SIZE = 0x38   # 56
+OFF_STRING_IDS_OFF = 0x3C    # 60  string_ids 表的文件偏移
 OFF_TYPE_IDS_SIZE = 0x40     # 64
-OFF_PROTO_IDS_SIZE = 0x44    # 68
+OFF_TYPE_IDS_OFF = 0x44      # 68  type_ids 表的文件偏移
+OFF_PROTO_IDS_SIZE = 0x48    # 72   ⚠️ 0x44 是 type_ids_off 不是 proto_ids_size
+OFF_PROTO_IDS_OFF = 0x4C     # 76
 OFF_FIELD_IDS_SIZE = 0x50    # 80
 OFF_METHOD_IDS_SIZE = 0x58   # 88
+OFF_METHOD_IDS_OFF = 0x5C    # 92
 OFF_CLASS_DEFS_SIZE = 0x60   # 96
-OFF_STRING_IDS_OFF = 0x3C    # 60  string_ids 表的文件偏移
+OFF_CLASS_DEFS_OFF = 0x64    # 100 class_defs 表的文件偏移
+# class_def_item 是 32 字节，class_idx 在第 0 个 u32（偏移 0）
+CLASS_DEF_WIDTH = 32
 
 HEADER_PROBE = 112           # 读这么多就够拿到全部计数
 
@@ -242,3 +248,64 @@ def next_dex_index(names):
 def next_dex_name(names):
     """下一可用 dex 文件名，如 `classes3.dex`。"""
     return 'classes%d.dex' % next_dex_index(names)
+
+
+# ── 「类 → 在哪个 dex」的定位（2026-12-21）───────────────────────────
+#
+# 为什么需要：**字节层路径只改一个 dex**（`inject-dex-bytes.py` 原来只拿
+# `classes.dex` 喂给 ProtectBridge）。而注入点（Application / LAUNCHER 的
+# onCreate）**不一定在 classes.dex**：
+#   实测 Epic_1.9.1 → MainActivity/App 都在 classes2.dex
+#        云镜_3.2.6 → MainActivity 在 classes2.dex
+# 结果两处 `inject-call` 全被跳过（"不存在或无方法体"），日志还打 ✅。
+#
+# smali 路径没这个问题：`apk-common.find_smali_file` 会遍历全部 smali 目录。
+# 这里 ≡ 它的 dex 版。
+#
+# ⚠️ 必须看 **class_defs**（「定义该类的 dex」），**不能**用字符串池
+#    —— 跨 dex 的引用也会把类名放进字符串池（protect.sh:4239 记过这个坑）。
+
+
+def classes_of(data):
+    """列出 dex 里**定义**的类描述符（如 `Lcom/foo/Bar;`）。非 dex → [].
+
+    读 class_defs 表：每个 class_def_item 32 字节，第 0 个 u32 是 class_idx
+    （type_ids 下标）→ 再经该 type 的 descriptor_idx 查 string_ids。
+    全在 header 与几张表里，不解析内容，毫秒级。
+    """
+    counts = header_counts(data)
+    if not counts:
+        return []
+    n_types = counts['type_ids_size']
+    n_defs = counts['class_defs_size']
+    type_off = struct.unpack_from('<I', data, OFF_TYPE_IDS_OFF)[0]
+    defs_off = struct.unpack_from('<I', data, OFF_CLASS_DEFS_OFF)[0]
+    str_off = struct.unpack_from('<I', data, OFF_STRING_IDS_OFF)[0]
+
+    out = []
+    for k in range(n_defs):
+        try:
+            class_idx = struct.unpack_from('<I', data, defs_off + k * CLASS_DEF_WIDTH)[0]
+            if class_idx >= n_types:
+                continue
+            desc_str_idx = struct.unpack_from('<I', data, type_off + class_idx * 4)[0]
+            item_off = struct.unpack_from('<I', data, str_off + desc_str_idx * 4)[0]
+            _u16, start = _read_uleb128(data, item_off)
+            end = data.find(b'\x00', start)
+            if end < 0:
+                continue
+            out.append(data[start:end].decode('utf-8', 'replace'))
+        except (struct.error, IndexError, ValueError):
+            continue
+    return out
+
+
+def find_class_dex(dexes, class_desc):
+    """给定 {dex 名: bytes}（或可迭代的 (名, bytes)），返回**定义**该类的 dex 名。
+
+    找不到返回 None。判据是 class_defs（不是字符串池 —— 见上面的说明）。
+    """
+    for name, data in dexes.items() if isinstance(dexes, dict) else dexes:
+        if class_desc in classes_of(data):
+            return name
+    return None

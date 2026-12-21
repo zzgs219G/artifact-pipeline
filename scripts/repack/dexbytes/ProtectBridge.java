@@ -65,6 +65,7 @@ public final class ProtectBridge {
         boolean stripDebugInfo = false;
         final List<String[]> entries = new ArrayList<String[]>();
         final List<String[]> calls = new ArrayList<String[]>();
+        final List<String[]> ensureEntries = new ArrayList<String[]>();
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
                 case "--dex": dex = args[++i]; break;
@@ -77,6 +78,15 @@ public final class ProtectBridge {
                     String[] e = new String[3];
                     e[0] = args[++i]; e[1] = args[++i]; e[2] = args[++i];
                     entries.add(e);
+                    break;
+                }
+                case "--ensure-entry": {
+                    // --ensure-entry <cls> <method> <sig> <superDesc>
+                    // 目标类**没有**这个方法时，新建一个覆写（invoke-super + return-void）。
+                    // 与 smali 版 inject-javacheck._create_oncreate_override 同语义。
+                    String[] e = new String[4];
+                    e[0] = args[++i]; e[1] = args[++i]; e[2] = args[++i]; e[3] = args[++i];
+                    ensureEntries.add(e);
                     break;
                 }
                 case "--inject-call": {
@@ -122,6 +132,12 @@ public final class ProtectBridge {
             } else {
                 System.out.println("    ⏭️ --no-loadlib：跳过第①层（仅用于验证第③层能否独立兜底）");
             }
+        }
+
+        // ── ②b 缺入口方法时新建覆写（--ensure-entry）──
+        // ⚠️ 必须在 ③ / ④ **之前**：新建的 onCreate 才能被后面的注入当目标。
+        if (!ensureEntries.isEmpty()) {
+            buf = ensureEntryMethods(buf, ensureEntries);
         }
 
         // ── ③ 第③层：每个 return-void 前插 LoaderInit->load ──
@@ -263,6 +279,99 @@ public final class ProtectBridge {
      * {@code register vN has type Undefined}（dex 合法、dexlib2 能读）。
      * 与 {@code inject-direct-load.py} 的「先 move-object、再每个 return 前插」同构。
      */
+    /**
+     * 目标类没有某个方法时，新建一个覆写（`invoke-super` + `return-void`）。
+     *
+     * <p>为什么需要（2026-12-21）：smali 路径的
+     * {@code inject-javacheck._create_oncreate_override} 会给**没有 onCreate**
+     * 的入口类补一个覆写；字节层这边没有这一步 → 实测 云镜_3.2.6：
+     * MainActivity 没有 onCreate（继承自 {@code Lcom/yj/obf/c20;}）→
+     * 那处 javacheck / 第③层注入全被跳过。
+     *
+     * <p>方法体：{@code invoke-super {p0, p1}, <super>->&lt;method&gt;<sig>} +
+     * {@code return-void}；{@code registers_size} = ins_size + 1（多留 1 个
+     * 局部寄存器给第③层的 {@code move-object vN, p0} —— smali 版 `.locals 1` 同因）。
+     */
+    private static byte[] ensureEntryMethods(byte[] dex, List<String[]> ensures) throws Exception {
+        for (String[] e : ensures) {
+            String cls = e[0], name = e[1], sig = e[2], superDesc = e[3];
+            if (dexpatcher.DexPatcher.INSTANCE.codeHeader(dex, cls, name, sig) != null) {
+                continue;      // 已有（且有方法体）→ 不动
+            }
+            List<String> params = parseSigParams(sig);
+            String ret = sig.substring(sig.indexOf(')') + 1);
+            int insSize = params.size() + 1;   // +1 = this（非 static）
+            // 方法体：invoke-super {p0,p1,...}, super->name+sig ; return-void
+            StringBuilder regList = new StringBuilder("{p0");
+            for (int k = 1; k <= params.size(); k++) regList.append(",p").append(k);
+            regList.append("}");
+            String smali = "invoke-super " + regList + ", " + superDesc + "->" + name + sig;
+            kotlin.Pair<List<dexpatcher.SmaliCallParser.Call>,
+                dexpatcher.SmaliCallParser.Errors> parsed =
+                dexpatcher.SmaliCallParser.INSTANCE.parseAll(smali);
+            List<dexpatcher.SmaliCallParser.Call> cs = parsed.getFirst();
+            if (cs.isEmpty()) {
+                System.out.println("    ⚠️ 无法解析 " + smali + " → " + parsed.getSecond());
+                continue;
+            }
+            int regs = insSize + 1;            // +1 局部寄存器给第③层
+            dexpatcher.InstructionEncoder.Result er =
+                dexpatcher.InstructionEncoder.INSTANCE.encode(
+                    cs.get(0), dexpatcher.InstructionEncoder.PLACEHOLDER, regs, insSize);
+            if (!(er instanceof dexpatcher.InstructionEncoder.Result.Ok)) {
+                System.out.println("    ⚠️ 无法编码 " + smali + " → "
+                    + ((dexpatcher.InstructionEncoder.Result.Failed) er).getReason());
+                continue;
+            }
+            dexpatcher.InstructionEncoder.Result.Ok ok =
+                (dexpatcher.InstructionEncoder.Result.Ok) er;
+            short[] insns = new short[ok.getInsns().length + 1];
+            System.arraycopy(ok.getInsns(), 0, insns, 0, ok.getInsns().length);
+            insns[insns.length - 1] = 0x0e;    // return-void
+
+            dexpatcher.DexClassBuilder.TargetMethod t =
+                new dexpatcher.DexClassBuilder.TargetMethod(cls,
+                    new dexpatcher.DexClassBuilder.Method(
+                        name, params, ret, 0x1, insns,
+                        java.util.Collections.singletonList(ok.getMethodIdxWord()),
+                        java.util.Collections.singletonList(0),   // -> extraRefs[0]
+                        null, null));
+            dexpatcher.DexClassBuilder.Result r =
+                dexpatcher.DexClassBuilder.INSTANCE.addMethodsToClasses(
+                    dex, java.util.Collections.singletonList(t),
+                    java.util.Collections.singletonList(
+                        new dexpatcher.DexClassBuilder.Ref(superDesc, name, params, ret)),
+                    java.util.Collections.<String>emptyList());
+            if (!(r instanceof dexpatcher.DexClassBuilder.Result.Ok)) {
+                System.out.println("    ⚠️ 新建覆写 " + cls + "." + name + " 失败: "
+                    + ((dexpatcher.DexClassBuilder.Result.Failed) r).getReason());
+                continue;
+            }
+            dex = ((dexpatcher.DexClassBuilder.Result.Ok) r).getDex();
+            System.out.println("    " + cls + "." + name + sig + " 不存在 → 新建覆写"
+                + "（invoke-super → " + superDesc + "）✅");
+        }
+        return dex;
+    }
+
+    /** 解析方法签名的参数类型列表：`(Landroid/os/Bundle;I)V` → [Landroid/os/Bundle;, I] */
+    private static List<String> parseSigParams(String sig) {
+        List<String> out = new ArrayList<String>();
+        String inner = sig.substring(1, sig.indexOf(')'));
+        int i = 0;
+        while (i < inner.length()) {
+            int st = i;
+            while (i < inner.length() && inner.charAt(i) == '[') i++;
+            if (inner.charAt(i) == 'L') {
+                i = inner.indexOf(';', i) + 1;
+            } else {
+                i++;
+            }
+            out.add(inner.substring(st, i));
+        }
+        return out;
+    }
+
     private static byte[] insertDirectLoad(byte[] dex, List<String[]> entries) throws Exception {
         for (String[] e : entries) {
             String cls = e[0], name = e[1], sig = e[2];

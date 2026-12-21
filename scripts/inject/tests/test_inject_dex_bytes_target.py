@@ -83,6 +83,40 @@ check('只有 classes.dex → classes2.dex（单 dex 行为不变）',
 check('空目录 → classes2.dex（绝不新建 classes.dex）',
       LD.next_dex_name([]) == 'classes2.dex')
 
+print('\n⑤ 跨 dex 定位（2026-12-21 修）：注入点类 → 所在 dex')
+# 曾经：inject-dex-bytes.py 只把 classes.dex 喂给 ProtectBridge，而注入点
+# 不一定在 classes.dex（Epic_1.9.1 MainActivity/App 都在 classes2.dex、
+# 云镜_3.2.6 MainActivity 在 classes2.dex）→ 两处全被"跳过"但日志 ✅。
+check('有 _dex_of_class（按 class_defs 找类所在 dex）', 'def _dex_of_class(' in SRC)
+check('_dex_of_class 用 _DEXLIB.classes_of（不是字符串池）',
+      '_DEXLIB.classes_of(' in SRC)
+check('主轮按 dex 分组后逐个调 ProtectBridge（不再只喂 classes.dex）',
+      'for dn, jobs in sorted(per_dex.items()):' in SRC
+      and "'--dex', dp, '--out', dp" in SRC)
+check('_group_sites 找不到类就返回 None（调用方据此报错退出，不是 ⚠️ 装绿）',
+      'def _group_sites(' in SRC
+      and 'return None' in SRC.split('def _group_sites')[1][:1200]
+      and '❌' in SRC.split('def _group_sites')[1][:1200])
+check('调用方在 groups is None 时 return 2',
+      'if groups is None:' in SRC and 'return 2' in SRC)
+check('_dex_of_class 找不到 → None（不静默当成 classes.dex）',
+      'return None' in SRC.split('def _dex_of_class')[1][:1500])
+
+print('\n⑥ 缺 onCreate 时新建覆写（--ensure-entry，2026-12-21 修）')
+# smali 路径的 inject-javacheck._create_oncreate_override 同语义。
+# 实测 云镜_3.2.6：MainActivity 没有 onCreate（继承自 Lcom/yj/obf/c20;）
+check('有 --ensure-entry 参数', "'--ensure-entry'" in SRC)
+check('有 _super_of（读 class_defs 的 superclass_idx）', 'def _super_of(' in SRC)
+_pb = os.path.join(ROOT, 'scripts', 'repack', 'dexbytes', 'ProtectBridge.java')
+with open(_pb, encoding='utf-8') as f:
+    _pbsrc = f.read()
+check('ProtectBridge 有 ensureEntryMethods', 'ensureEntryMethods' in _pbsrc)
+check('新建的方法体含 invoke-super + return-void',
+      'invoke-super " + regList' in _pbsrc and '0x0e' in _pbsrc)
+check('--ensure-entry 在 --entry/--inject-call 之前跑',
+      _pbsrc.find('if (!ensureEntries.isEmpty())') < _pbsrc.find('if (!entries.isEmpty())'),
+      'ensure 必须早于第③层/调用点，否则新建的 onCreate 用不上')
+
 print('\n' + '─' * 50)
 print(f'通过 {_pass}，失败 {_fail}')
 sys.exit(0 if _fail == 0 else 1)

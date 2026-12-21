@@ -109,7 +109,7 @@ _core_needs_so() {
 #   2. 没勾 stringenc / anti-diff（它们改 smali）
 #   3. 没勾 profileable（它要文本 manifest）
 #   4. tools/ 下三个 jar + 桥接 class 都在（缺一个就回落 smali 路径，不报错）
-#   5. **方法的 dex 距离 65536 上限还够** —— 见 `_dex_has_room`
+#   5. **被注入的 `classes.dex` 三个池子还有余量** —— 见 `_dex_has_room`
 _use_byte_layer() {
   [[ $WANT_TRANSPILE -eq 1 ]] || return 1
   [[ $WANT_STRINGENC -eq 0 && $WANT_ANTIDIFF -eq 0 ]] || return 1
@@ -127,46 +127,56 @@ _use_byte_layer() {
   return 0
 }
 
-# _dex_has_room — 原包的 dex 方法表还有余量装得下注入吗？
+# _dex_has_room — **被注入的那个 dex** 还有余量装得下吗？
 #
 # 【为什么必须有这条】`-s`（不反汇编）模式下 **`dex-rebalance.py` 被跳过**
 # （它扫 `smali*/` 目录，而 -s 解包没有 smali 目录）。
-# dex 的 `method_ids_size` 是 16 位硬上限 65536；注入我们自己的方法
-# 之后超限 → 回编报
+# dex 的 `method_ids_size` / `type_ids_size` / `field_ids_size` 三个池子
+# 都是 16 位硬上限 65536；注入我们自己的方法之后超限 → 回编报
 #     `Unsigned short value out of range: 65536`
 # 而报错类名**毫无诊断价值**（谁最后被写谁中枪）——实际接管这个大坑。
 #
-# 所以：**包的方法数贴顶 → 不走字节层**，回到 smali 路径（那边有 rebalance）。
+# 所以：**装不下的包 → 不走字节层**，回到 smali 路径（那边有 rebalance）。
 #
-# 判据：直接读 APK 里每个 dex 的 header `method_ids_size`（只读 112 字节，
-# 毫秒级），跟 `dex-rebalance.py` 的阈值（55000）比。
+# ⚠️ 阈值不用 55000（2026-12-21 改）：那是 `dex-rebalance.py` 的**重排**阈值
+#    （它按「定义数 × 系数」估算容量，余量要留很大）。这里能精确算 ——
+#    **单坑实测增量**：
+#        只有 javacheck 调用点              method +3 / type +2 / field +0
+#        第③层 + javacheck（两处）          method +1 / type +1 / field +0
+#        两者都含 loadLibrary（样本实测）   method 37153 → 37156（+3）
+#    所有场景都 ≤ 3 → 取 **16** 当余量（5 倍多）。
+#    实测 55 个包：阈值 55000 → 24 个回退；阈值 65520 → 11 个。
+#
+# 判据：直接读 APK 里每个 dex 的 header（只读 112 字节，毫秒级）。
 # ⚠️ 为什么不用 `dex-rebalance.py --check`：它的 **rc 恒为 0**
 #    （`return 0 if check_only(...) in (0, 2) else 1` —— 0 和 2 都返回 0），
 #    拿不到「需要重排」这个事实。直接读 header 更简单。
-# ⚠️ 阈值写 55000 要与 dex-rebalance.py 的 DEFAULT_THRESHOLD 一致 ——
-#    它是「留 10536 余量」的经验值；我们这里用同一个数，意味着
-#    「rebalance 会管的包，字节层也不碰」。
+DEX_INJECT_NEED=16          # 单坑实测增量 ≈ 3，取 16 当余量（5 倍多）
 _dex_has_room() {
   [[ -f "$IN_APK" ]] || return 0
   local rc=0
-  python3 - "$IN_APK" "$ROOT/scripts/lib/lib-dex.py" >/dev/null 2>&1 <<'PY' || rc=$?
+  python3 - "$IN_APK" "$ROOT/scripts/lib/lib-dex.py" "$DEX_INJECT_NEED" \
+      >/dev/null 2>&1 <<'PY' || rc=$?
 import sys, zipfile, importlib.util
-apk, ldp = sys.argv[1], sys.argv[2]
+apk, ldp, need = sys.argv[1], sys.argv[2], int(sys.argv[3])
 _spec = importlib.util.spec_from_file_location('lib_dex', ldp)
 _ld = importlib.util.module_from_spec(_spec); _spec.loader.exec_module(_ld)
-THRESHOLD = 55000   # 与 dex-rebalance.py 的 DEFAULT_THRESHOLD 一致
+LIMIT = 65536 - need
 with zipfile.ZipFile(apk) as z:
     for n in z.namelist():
         if not n.endswith('.dex') or '/' in n:
             continue
         c = _ld.header_counts(z.read(n)[:112])
-        if c and c['method_ids_size'] > THRESHOLD:
+        if not c:
+            continue
+        if max(c['method_ids_size'], c['type_ids_size'],
+               c['field_ids_size']) > LIMIT:
             sys.exit(2)
 sys.exit(0)
 PY
   # rc: 0 = 余量充足 / 2 = 贴顶 / 其它 = 判断不了（倾向放行）
   if [[ $rc -eq 2 ]]; then
-    log_warn "字节层未启用：原包的 dex 方法表贴顶（需 dex-rebalance 重排，-s 模式不支持）"
+    log_warn "字节层未启用：有 dex 三个池子贴顶（余量 < $DEX_INJECT_NEED；需 dex-rebalance 重排，-s 模式不支持）"
     return 1
   fi
   return 0

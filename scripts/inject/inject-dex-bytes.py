@@ -86,6 +86,94 @@ def _load(mod_name, path):
     return _LL.import_by_path(mod_name, path)
 
 
+def _dex_of_class(dec, desc):
+    """类描述符 → 定义它的 dex 文件名（如 `classes2.dex`）；找不到 → None。
+
+    ⚠️ 2026-12-21 新增。**以前完全没有这一步** —— `inject-dex-bytes.py` 只把
+       `classes.dex` 喂给 ProtectBridge，而注入点（Application / LAUNCHER 的
+       onCreate）不一定在 classes.dex 里：
+         实测 Epic_1.9.1   → MainActivity / App 都在 classes2.dex
+             云镜_3.2.6   → MainActivity 在 classes2.dex
+       结果两处 `--inject-call` 全被跳过（ProtectBridge 打 `⚠️ … 不存在或
+       无方法体`，仍 return 0），日志还是 ✅ —— 防护是空的却看不出来。
+
+    smali 路径没这个问题：`apk-common.find_smali_file` 会遍历全部 smali 目录。
+    这里 ≡ 它的 dex 版。
+
+    ⚠️ 判据是 **class_defs**（定义该类的 dex），不能用字符串池 —— 跨 dex 的
+       引用也会把类名放进字符串池（`protect.sh:4239` 记过这个坑）。
+    """
+    for n in sorted(x for x in os.listdir(dec) if x.endswith('.dex')):
+        p = os.path.join(dec, n)
+        if not os.path.isfile(p):
+            continue
+        with open(p, 'rb') as fp:
+            if desc in _DEXLIB.classes_of(fp.read()):
+                return n
+    return None
+
+
+def _super_of(dec, dexname, class_desc):
+    """类的父类描述符（`L...;`）；读不到 → None。
+
+    读 class_defs 的 superclass_idx（偏移 8）→ type_ids → string_ids。
+    用途：`--ensure-entry` 新建覆写时要写 `invoke-super {p0…}, <super>->onCreate…`。
+    """
+    p = os.path.join(dec, dexname)
+    try:
+        with open(p, 'rb') as fp:
+            d = fp.read()
+    except OSError:
+        return None
+    import struct as _st
+    try:
+        n_defs = _st.unpack_from('<I', d, _DEXLIB.OFF_CLASS_DEFS_SIZE)[0]
+        defs_off = _st.unpack_from('<I', d, _DEXLIB.OFF_CLASS_DEFS_OFF)[0]
+        type_off = _st.unpack_from('<I', d, _DEXLIB.OFF_TYPE_IDS_OFF)[0]
+        str_off = _st.unpack_from('<I', d, _DEXLIB.OFF_STRING_IDS_OFF)[0]
+
+        def _desc(type_idx):
+            ds = _st.unpack_from('<I', d, type_off + type_idx * 4)[0]
+            io = _st.unpack_from('<I', d, str_off + ds * 4)[0]
+            while d[io] & 0x80:
+                io += 1
+            io += 1
+            e = d.index(b'\0', io)
+            return d[io:e].decode('utf-8', 'replace')
+
+        for k in range(n_defs):
+            base = defs_off + k * _DEXLIB.CLASS_DEF_WIDTH
+            ci = _st.unpack_from('<I', d, base)[0]
+            if _desc(ci) != class_desc:
+                continue
+            si = _st.unpack_from('<I', d, base + 8)[0]
+            return _desc(si)
+    except Exception:
+        return None
+    return None
+
+
+def _group_sites(dec, sites, what):
+    """把 [(类, 方法, 签名)] 按「类所在的 dex」分组。
+
+    返回 {dex 名: [site...]}。**找不到类的 site 直接报错退出** ——
+    以前这里只打 `⚠️ 跳过` 然后照样 return 0（真 bug 装成绿）。
+    """
+    out = {}
+    missing = []
+    for site in sites:
+        dexname = _dex_of_class(dec, site[0])
+        if dexname is None:
+            missing.append(site[0])
+            continue
+        out.setdefault(dexname, []).append(site)
+    if missing:
+        print(f'❌ {what}: 这些类在任何 dex 的 class_defs 里都找不到 → '
+              f'{missing}', file=sys.stderr)
+        return None
+    return out
+
+
 def main():
     argv = sys.argv[1:]
     dec = None
@@ -234,18 +322,36 @@ def main():
         if rc != 0:
             return 1
         # 插调用点（LAUNCHER + Application，同主轮）
-        jc_sites = [(l, '(Landroid/os/Bundle;)V') for l in (info.get('launchers') or [])]
+        # ⚠️ 按「类所在的 dex」分组：注入点不一定在 classes.dex（见 _dex_of_class）
+        jc_sites = [(l, 'onCreate', '(Landroid/os/Bundle;)V')
+                    for l in (info.get('launchers') or [])]
         if info.get('app_class'):
-            jc_sites.append((info['app_class'], '()V'))
+            jc_sites.append((info['app_class'], 'onCreate', '()V'))
         spec_line = f'invoke-static {{p0}}, {wrapper}->c(Landroid/content/Context;)V'
-        cmd = ['java', '-cp', _cp_bytes(), 'dexbytes.ProtectBridge',
-               '--dex', dex_path, '--out', dex_path]
-        for site_cls, site_sig in jc_sites:
-            cmd += ['--inject-call', site_cls, 'onCreate', site_sig, spec_line]
-        rc, _ = _run(cmd, '前置轮：javacheck 调用点')
+        groups = _group_sites(dec, jc_sites, '前置轮：javacheck 调用点')
+        if groups is None:
+            shutil.rmtree(tmp_smali, ignore_errors=True)
+            return 2
+        for dexname, sites in groups.items():
+            dp = os.path.join(dec, dexname)
+            cmd = ['java', '-cp', _cp_bytes(), 'dexbytes.ProtectBridge',
+                   '--dex', dp, '--out', dp]
+            for site_cls, mname, site_sig in sites:
+                # ⚠️ 先 `--ensure-entry`：目标类可能**没有 onCreate**（继承而来）
+                #    —— smali 路径的 `_create_oncreate_override` 会补一个覆写，
+                #    字节层原来没有 → 实测 云镜_3.2.6：MainActivity 没有
+                #    onCreate（父类 `Lcom/yj/obf/c20;`）→ 那处注入全被跳过。
+                sup = _super_of(dec, dexname, site_cls)
+                if sup:
+                    cmd += ['--ensure-entry', site_cls, mname, site_sig, sup]
+                cmd += ['--inject-call', site_cls, mname, site_sig, spec_line]
+            rc, _ = _run(cmd, f'前置轮：javacheck 调用点（{dexname}）')
+            if rc != 0:
+                shutil.rmtree(tmp_smali, ignore_errors=True)
+                return 1
         shutil.rmtree(tmp_smali, ignore_errors=True)
-        print('✅ 前置轮（javacheck-only）完成')
-        return 0 if rc == 0 else 1
+        print(f'✅ 前置轮（javacheck-only）完成（注入点分布在 {sorted(groups)}）')
+        return 0
 
     tmp_smali = os.path.join(dec, '.dexbytes-smali')
     os.makedirs(tmp_smali, exist_ok=True)
@@ -278,7 +384,7 @@ def main():
     if rc != 0:
         return 1
 
-    # ── 2. 主 dex：标 native + loadLibrary（第①层）+ 第③层 + javacheck 调用点 ──
+    # ── 2. 主轮：标 native + loadLibrary（第①层）+ 第③层 + javacheck 调用点 ──
     #
     # ⚠️ `--compiled` 是「标 native」的输入（compiled_methods.txt）；
     #    第①层的 loadLibrary 与它绑在一起（mark-native 的语义：标 native 的类
@@ -290,35 +396,106 @@ def main():
     # ⚠️ 2026-12-21：**javacheck 调用点也合进这一次调用**（原先每个注入点
     #    单独启一次 java → 每次 1s 的 JVM 冷启动。`ProtectBridge` 本来就能
     #    一次吃多个 `--inject-call`，只是之前没这样调）。省 ~1.5s。
-    cmd = ['java', '-cp', _cp_bytes(), 'dexbytes.ProtectBridge',
-           '--dex', dex_path, '--out', dex_path, '--so-name', so_name]
-    if compiled and os.path.isfile(compiled):
-        cmd += ['--compiled', compiled]
-        if not want_loadlib:
-            cmd += ['--no-loadlib']
-    if strip_debug_info:
-        cmd += ['--strip-debug-info']
+    #
+    # ⚠️⚠️ 2026-12-21 修：按「类所在的 dex」分组，**逐个 dex 调用** ——
+    #    ProtectBridge 一次只吃一个 dex（`--dex X --out X`）。原来固定只喂
+    #    `classes.dex`，而注入点**不一定在它里面**：
+    #        Epic_1.9.1 → MainActivity/App 都在 classes2.dex（两处全被跳过）
+    #        云镜_3.2.6 → MainActivity 在 classes2.dex（一半跳过）
+    #    跳过的表现只是 `⚠️ … 不存在或无方法体`，退出码仍是 0 → 日志全绿。
+    #
+    # 每轮要做的事按 dex 分三组：
+    #   · `--compiled` / 第①层 loadLibrary：类在 compiled_methods.txt 里，按它分
+    #   · `--entry`（第③层）：app_class + launchers 所在的 dex
+    #   · `--inject-call`（javacheck）：同上
+    # 同一个 dex 的这些参数合并成**一次**调用。
+    per_dex = {}    # {dex 名: {'entry': [...], 'call': [...], 'compiled': bool}}
     if want_direct:
-        # 第③层的注入点：Application.onCreate()V + LAUNCHER.onCreate(Bundle)V
-        if info.get('app_class'):
-            cmd += ['--entry', info['app_class'], 'onCreate', '()V']
-        for l in (info.get('launchers') or []):
-            cmd += ['--entry', l, 'onCreate', '(Landroid/os/Bundle;)V']
+        for (cls, mname, sig) in [
+            (info.get('app_class'), 'onCreate', '()V'),
+            *((l, 'onCreate', '(Landroid/os/Bundle;)V')
+              for l in (info.get('launchers') or [])),
+        ]:
+            if not cls:
+                continue
+            dn = _dex_of_class(dec, cls)
+            if dn is None:
+                print(f'❌ 第③层入口类 {cls} 在任何 dex 的 class_defs 里都找不到',
+                      file=sys.stderr)
+                shutil.rmtree(tmp_smali, ignore_errors=True)
+                return 2
+            per_dex.setdefault(dn, {}).setdefault('entry', []).append((cls, mname, sig))
     if want_javacheck:
-        # ⚠️ 与 inject-javacheck.py 对齐：LAUNCHER + Application 都插（它的
-        #    candidates 是 `launchers + [app_class]`）。<clinit> 不碰
-        #    （static、没有 p0）。
-        # ⚠️ 应用类用 `()V` 签名（Application.onCreate 无参），
-        #    LAUNCHER 用 Bundle 签名。
-        jc_sites = [(l, '(Landroid/os/Bundle;)V') for l in (info.get('launchers') or [])]
-        if info.get('app_class'):
-            jc_sites.append((info['app_class'], '()V'))
         spec_line = f'invoke-static {{p0}}, {wrapper}->c(Landroid/content/Context;)V'
-        for site_cls, site_sig in jc_sites:
-            cmd += ['--inject-call', site_cls, 'onCreate', site_sig, spec_line]
-    rc, _ = _run(cmd, 'dex 字节层（标 native / loadLibrary / 第③层 / javacheck 调用点）')
-    if rc != 0:
-        return 1
+        for (cls, mname, sig) in [
+            *((l, 'onCreate', '(Landroid/os/Bundle;)V')
+              for l in (info.get('launchers') or [])),
+            (info.get('app_class'), 'onCreate', '()V'),
+        ]:
+            if not cls:
+                continue
+            dn = _dex_of_class(dec, cls)
+            if dn is None:
+                print(f'❌ javacheck 调用点类 {cls} 在任何 dex 的 class_defs 里都找不到',
+                      file=sys.stderr)
+                shutil.rmtree(tmp_smali, ignore_errors=True)
+                return 2
+            per_dex.setdefault(dn, {}).setdefault('call', []).append(
+                (cls, mname, sig, spec_line))
+    # `--compiled`（标 native + loadLibrary）按 compiled_methods.txt 里的类分 dex
+    if compiled and os.path.isfile(compiled):
+        by_dex = {}
+        with open(compiled, encoding='utf-8') as fp:
+            for line in fp:
+                line = line.strip()
+                if not line or ';' not in line:
+                    continue
+                cls = line[:line.index(';') + 1]
+                dn = _dex_of_class(dec, cls)
+                if dn is None:
+                    # dex2c 转译出的类必然在原包里；找不到说明 compiled 文件脏了
+                    print(f'❌ compiled_methods 里的类 {cls} 在任何 dex 里都找不到',
+                          file=sys.stderr)
+                    shutil.rmtree(tmp_smali, ignore_errors=True)
+                    return 2
+                by_dex.setdefault(dn, []).append(line)
+        for dn, lines in by_dex.items():
+            per_dex.setdefault(dn, {})['compiled_lines'] = lines
+
+    if not per_dex:
+        per_dex = {'classes.dex': {}}    # 都没要做的：仍跑一次（剥 debug_info 要走它）
+
+    for dn, jobs in sorted(per_dex.items()):
+        dp = os.path.join(dec, dn)
+        cmd = ['java', '-cp', _cp_bytes(), 'dexbytes.ProtectBridge',
+               '--dex', dp, '--out', dp, '--so-name', so_name]
+        lines = jobs.get('compiled_lines')
+        if lines:
+            cf = os.path.join(dec, '.dexbytes-compiled.txt')
+            with open(cf, 'w', encoding='utf-8') as fp:
+                fp.write('\n'.join(lines) + '\n')
+            cmd += ['--compiled', cf]
+            if not want_loadlib:
+                cmd += ['--no-loadlib']
+        if strip_debug_info:
+            cmd += ['--strip-debug-info']
+        for (cls, mname, sig) in jobs.get('entry', []):
+            sup = _super_of(dec, dn, cls)
+            if sup:
+                cmd += ['--ensure-entry', cls, mname, sig, sup]
+            cmd += ['--entry', cls, mname, sig]
+        for (cls, mname, sig, spec_line) in jobs.get('call', []):
+            sup = _super_of(dec, dn, cls)
+            if sup:
+                cmd += ['--ensure-entry', cls, mname, sig, sup]
+            cmd += ['--inject-call', cls, mname, sig, spec_line]
+        rc, _ = _run(cmd, f'dex 字节层（{dn}）')
+        if rc != 0:
+            return 1
+    try:
+        os.remove(os.path.join(dec, '.dexbytes-compiled.txt'))
+    except OSError:
+        pass
 
     # ── 3. 第④层 AXML 注册 ContentProvider ─────────────────────────
     pkg = info.get('package') or ''
