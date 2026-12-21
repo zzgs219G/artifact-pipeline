@@ -2979,6 +2979,10 @@ if [[ $BYTE_LAYER -eq 1 ]]; then
   [[ "$NC_LOADLIB" == "1" ]] || _bd_args+=(--no-loadlib)
   [[ "$NC_DIRECT_LOAD" == "1" ]] || _bd_args+=(--no-direct)
   [[ "$NC_PROVIDER_LOAD" == "1" ]] || _bd_args+=(--no-provider)
+  # ⚠️ `-s` 模式（不反汇编）下 `--no-debug-info` **不生效** —— 实测 dex 里仍有
+  #    887 个 debug_info（`xiApplication.onCreate` 带 502 个）。想跟 `-r` 的产物
+  #    体积对齐（~65KB）就在字节层剥掉。`NC_STRIP_DEBUG_INFO=0` 可关（排障用）。
+  [[ "${NC_STRIP_DEBUG_INFO:-1}" == "1" ]] && _bd_args+=(--strip-debug-info)
   if [[ -n "$JC_PRE_WRAPPER" ]]; then
     # 前置轮已插 javacheck（三 个类 + 调用点）→ 这里**跳过** javacheck，
     # 并指定同一个 wrapper 名字（否则可能算出另一个名）。

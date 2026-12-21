@@ -60,6 +60,9 @@ public final class ProtectBridge {
 
         String dex = null, out = null, compiled = null, soName = "nc";
         boolean noLoadlib = false;
+        // --strip-debug-info：剥掉全部 debug_info（apktool -r -s 下
+        // --no-debug-info 不生效，dex 里仍有 887 个 debug_info）。
+        boolean stripDebugInfo = false;
         final List<String[]> entries = new ArrayList<String[]>();
         final List<String[]> calls = new ArrayList<String[]>();
         for (int i = 0; i < args.length; i++) {
@@ -69,6 +72,7 @@ public final class ProtectBridge {
                 case "--compiled": compiled = args[++i]; break;
                 case "--so-name": soName = args[++i]; break;
                 case "--no-loadlib": noLoadlib = true; break;
+                case "--strip-debug-info": stripDebugInfo = true; break;
                 case "--entry": {
                     String[] e = new String[3];
                     e[0] = args[++i]; e[1] = args[++i]; e[2] = args[++i];
@@ -126,6 +130,25 @@ public final class ProtectBridge {
             buf = insertDirectLoad(buf, entries);
             System.out.println("[3] 第③层直调注入共 " + entries.size()
                 + " 个入口，用时 " + (System.nanoTime() - t1) / 1_000_000 + "ms");
+        }
+
+        // ── ⑤ 剥 debug_info（--strip-debug-info）──
+        if (stripDebugInfo) {
+            long t1 = System.nanoTime();
+            PoolInjector.Result sr = PoolInjector.INSTANCE.addMethodRefs(
+                buf,
+                Collections.<PoolInjector.MethodRefRequest>emptyList(),
+                null, null,
+                Collections.<String>emptyList(),
+                true);
+            if (sr instanceof PoolInjector.Result.Ok) {
+                buf = ((PoolInjector.Result.Ok) sr).getDex();
+                System.out.println("[5] 剥 debug_info ✅（"
+                    + (System.nanoTime() - t1) / 1_000_000 + "ms）");
+            } else {
+                System.out.println("[5] ⚠️ 剥 debug_info 失败: "
+                    + ((PoolInjector.Result.Failed) sr).getReason());
+            }
         }
 
         // ── ④ javacheck 调用点（方法头插一条 invoke）──
@@ -275,7 +298,7 @@ public final class ProtectBridge {
                 beforeRet, 1, 0, null, null);
             PoolInjector.Result r = PoolInjector.INSTANCE.addMethodRefs(
                 dex, Collections.singletonList(ref), patch, null,
-                Collections.<String>emptyList());
+                Collections.<String>emptyList(), false);
             if (r instanceof PoolInjector.Result.Ok) {
                 dex = ((PoolInjector.Result.Ok) r).getDex();
                 System.out.println("    " + cls + "." + name + ": move-object v" + newLocal

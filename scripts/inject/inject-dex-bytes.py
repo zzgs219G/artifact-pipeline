@@ -96,6 +96,9 @@ def main():
     want_loadlib = True          # 对应 NC_LOADLIB（第①层）
     want_direct = True           # 对应 NC_DIRECT_LOAD（第③层）
     want_provider = True         # 对应 NC_PROVIDER_LOAD（第④层）
+    # `-s`（不反汇编）解包时 `--no-debug-info` **不生效**（实测 dex 里有 887 个
+    # debug_info）→ 想跟 `-r --no-debug-info` 的产物体积对齐（~65KB）就在字节层剥。
+    strip_debug_info = False
     # ── 前置轮模式（「先插桩再 dex2c」，2026-12-21）──────────────────
     # `--javacheck-only`：**只**做 javacheck（判 3 个类 + 插调用点），
     # 不标 native、不插 loadLibrary/第③层/第④层。
@@ -133,6 +136,8 @@ def main():
             want_direct = False; i += 1
         elif a == '--no-provider':
             want_provider = False; i += 1
+        elif a == '--strip-debug-info':
+            strip_debug_info = True; i += 1
         elif a.startswith('--'):
             print(f'❌ 未知参数 {a}', file=sys.stderr)
             return 2
@@ -258,6 +263,8 @@ def main():
         cmd += ['--compiled', compiled]
         if not want_loadlib:
             cmd += ['--no-loadlib']
+    if strip_debug_info:
+        cmd += ['--strip-debug-info']
     if want_direct:
         # 第③层的注入点：Application.onCreate()V + LAUNCHER.onCreate(Bundle)V
         if info.get('app_class'):
