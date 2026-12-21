@@ -111,7 +111,11 @@ with tempfile.TemporaryDirectory() as td:
         'ROOT="' + ROOT + '"',
         'project=""',
         'ANDROID_NDK_HOME=/nonexistent',
-    ] + [l if 'ndk-build' not in l else 'true' for l in seg.split('\n')[:60]] + [
+        # 片段里有 `return $_ndk_rc` → 必须包在函数里（顶层 return 非法）
+        '_run() {',
+    ] + [l if 'ndk-build' not in l else 'true' for l in seg.split('\n')[:80]] + [
+        '}',
+        '_run',
         'echo "NDK_CCACHE=${NDK_CCACHE:-}"',
         'echo "CCACHE_BASEDIR=${CCACHE_BASEDIR:-}"',
         'echo "CCACHE_NOHASHDIR=${CCACHE_NOHASHDIR:-}"',

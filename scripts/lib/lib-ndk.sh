@@ -463,7 +463,6 @@ ndk_build() {
   if command -v ccache >/dev/null 2>&1 && [[ -z "${NDK_CCACHE:-}" ]]; then
     export NDK_CCACHE="$(command -v ccache)"
     export CCACHE_DIR="${CCACHE_DIR:-$HOME/.ccache}"
-    # CCACHE_BASEDIR 指到仓库根（工程在 $WORK/project 下，是随机 tmp 路径）
     # ⚠️⚠️ BASEDIR **必须等于工程目录本身**（`$project`）—— 这条踩了两次：
     #   ccache 的规则是「把 **基于 BASEDIR 的** 绝对路径改写成相对路径」。
     #   工程在 `$WORK/project` = `/tmp/tmp.XXXX/project`（每次 run 随机）。
@@ -476,10 +475,16 @@ ndk_build() {
     export CCACHE_NOHASHDIR=1
     mkdir -p "$CCACHE_DIR" 2>/dev/null || true
     echo "  [ndk] ccache 已启用（$NDK_CCACHE，dir=$CCACHE_DIR）"
-    # 打一份命中统计（可见性：ccache 没命中时日志里**看不出来** ——
-    # 每个 Compile 行照样打，只是时间没变短。打 stats 才知道命中没）。
-    # ⚠️ `ccache -s` 在 4.x 是 `--show-stats`；老版本可能不认 → `|| true`。
-    "$NDK_CCACHE" --show-stats 2>/dev/null | sed 's/^/    /' || true
   fi
   PATH="$ANDROID_NDK_HOME:$PATH" ndk-build -j"$(nproc)" -C "$project"
+  _ndk_rc=$?
+  # 打一份**本次**的命中统计（放在构建【之后】—— 放前面只能看到上一次的，
+  # 第一版就是这样，看到 "Hits: 0" 还以为是没命中）。
+  # 为什么需要它：ccache 没命中时日志里**看不出来**（每个 Compile 行照样打，
+  # 只是时间没变短）。有 stats 才能判断「这轮到底省了没有」。
+  # ⚠️ `--show-stats` 在 ccache 4.x；老版本不认 → `|| true`（别把构建搞红）。
+  if [[ -n "${NDK_CCACHE:-}" ]]; then
+    "$NDK_CCACHE" --show-stats 2>/dev/null | sed 's/^/    /' || true
+  fi
+  return $_ndk_rc
 }
