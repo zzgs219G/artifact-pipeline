@@ -50,7 +50,8 @@ if _ROOT_ not in sys.path:
     sys.path.insert(0, _ROOT_)
 
 from scripts.lib import (smali as _LIB_SMALI, apk as _APK, loader as _LL,
-                         smali_params as _LIB_SMALI_PARAMS)   # noqa: E402
+                         smali_params as _LIB_SMALI_PARAMS,
+                         manifest as _manifest_mod)   # noqa: E402
 
 # ── APK 目录操作原语（2026-12-13 抽出，单一真相）─────────────────────
 # 此前 SMALI_DIR_RE 在本文件 + dex-capacity + inject-javacheck + uncheck×2
@@ -280,33 +281,22 @@ def inject_loadlib_to_class(class_name, decompiled_dir, so_name='nc'):
 
 
 def _find_launcher_from_axml(manifest_path, package_name):
-    """二进制 AXML 路径:用 dcc 内置 androguard 的 AXMLPrinter 转文本后复用
-    现有正则逻辑。裸 AXML 不是 zip,不能喂给 APK();必须走 AXMLPrinter。
-    成功返回 smali 格式类名列表;androguard 不可用/解析失败返回 None(降级)。"""
+    """二进制 AXML 路径：转文本后复用现有正则逻辑。
+
+    ⚠️ 2026-12-21：改用 `scripts/lib/manifest.py` 的 `axml_to_text`
+      （纯 stdlib）。原先是 `androguard AXMLPrinter` —— 它依赖 lxml
+      （Termux 常缺，报错六），而自研的在 lib 里早就有了。
+    成功返回 smali 格式类名列表；解析失败返回 None（降级）。"""
     if os.path.getsize(manifest_path) < 8:
         return None
     with open(manifest_path, 'rb') as fp:
         head = fp.read(4)
     if head != b'\x03\x00\x08\x00':     # 非二进制 AXML → 交给文本正则分支
         return None
-    _AG_DIR = _ensure_dcc_dir()
-    if _AG_DIR not in sys.path:
-        sys.path.insert(0, _AG_DIR)
-    try:
-        from androguard.core.bytecodes.axml import AXMLPrinter
-        with open(manifest_path, 'rb') as fp:
-            xml_bytes = AXMLPrinter(fp.read()).get_xml()
-        content = xml_bytes.decode('utf-8', 'replace') \
-            if isinstance(xml_bytes, bytes) else str(xml_bytes)
-    except ImportError as e:
-        # 常见根因(报错六):dcc 内置 androguard 的 AXMLPrinter 依赖 lxml,
-        # runner 系统 python 不带 → pip3 install -r tools/dcc/requirements.txt
-        print(f'⚠️ androguard 不可用({_AG_DIR}): {e};'
-              f'若提示缺 lxml,请先 pip3 install -r tools/dcc/requirements.txt;'
-              f'降级文本解析(仅对文本 XML 有效,二进制 AXML 必失败)', file=sys.stderr)
-        return None
-    except Exception as e:
-        print(f'⚠️ AXML 解析失败: {type(e).__name__}: {e},降级文本解析', file=sys.stderr)
+    content = _manifest_mod.axml_to_text(open(manifest_path, 'rb').read())
+    if content is None:
+        print(f'⚠️ AXML 解析失败（manifest.axml_to_text 返回 None），降级文本解析',
+              file=sys.stderr)
         return None
     return _find_launchers_in_text(content, package_name)
 

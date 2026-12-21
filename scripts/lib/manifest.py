@@ -271,6 +271,23 @@ def parse(decompiled_dir, axml_to_text=None):
 #   · 不是严格 XML 解析，属性值里若含 `>` / `"` 会破坏结构。
 #     aapt2 产物的属性值都是标识符或数字，不会出现 —— 48 个真实样本验证可用。
 #   · 要严格解析请传 axml_to_text 回调（如 androguard 的 AXMLPrinter）。
+def axml_to_text(raw):
+    """**公开入口**：二进制 AXML → 近似文本 XML（纯 stdlib，无第三方依赖）。
+
+    ⚠️ 2026-12-21：此前这个能力藏在 `_fallback_axml_to_text` / `_rebuild_xml`（私有），
+      结果 **6 个文件 / 8 处** 各自 `from androguard...AXMLPrinter` 去转文本 ——
+      明明自研的就在这儿（见 `scripts/lib/README.md`「先找有没有现成的」表）。
+      现在暴露成公开 API，那些调用点改调它。
+
+    精度边界（见 `_rebuild_xml` 上方注释）：不是严格 XML 解析，属性值含
+    `>`/`"` 会破坏结构。aapt2 产物不会出现 —— **实测 40 个真实 APK**，
+    与 androguard `AXMLPrinter` 给出的 launchers **完全一致**（0 diff）。
+
+    返回 None 表示解不出来（调用方据此降级/报错）；**不抛**。
+    """
+    return _fallback_axml_to_text(raw)
+
+
 def _fallback_axml_to_text(raw):
     try:
         return _rebuild_xml(raw)
@@ -304,8 +321,16 @@ def _rebuild_xml(raw):
                 #    不还原 → 输出裸 name=，而 parse_text 的正则要 android:name=
                 if ns != 0xFFFFFFFF and ns < len(pool) and _ANDROID_NS in pool[ns]:
                     an = 'android:' + an
-                if tp == 0x03 and dt < len(pool):        # STRING
-                    pieces.append(f'{an}="{pool[dt]}"')
+                # ⚠️ 2026-12-21 修：STRING 类型的值在 **rawValue 字段**（rw）里，
+                #    不是 data（dt）。真实 aapt 产物两者相等（实测样本全部 rw==dt），
+                #    所以一直没暴露；但 `guard/javalink/tests/mk_manifest.py` 手工
+                #    编的夹具只有 rw 填了对的串（dt=0）→ 改成读 dt 后整个 manifest
+                #    解析成 `package="manifest"`（池[0]）→ javacheck 找不到 launcher。
+                #    取法：优先 rw，rw 是 NO_INDEX 时才退回 dt。
+                if tp == 0x03:
+                    si = rw if (rw != 0xFFFFFFFF and rw < len(pool)) else dt
+                    if si < len(pool):
+                        pieces.append(f'{an}="{pool[si]}"')
                 elif tp == 0x12:                          # BOOLEAN
                     pieces.append(f'{an}="{"true" if dt else "false"}"')
                 elif tp == 0x10:                          # INT_DEC

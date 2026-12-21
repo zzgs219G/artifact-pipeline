@@ -100,16 +100,18 @@ def _read_manifest_text(decompiled_dir):
     if len(raw) < 8:
         return None
     if raw[:4] == b'\x03\x00\x08\x00':          # 二进制 AXML(报错五:全程保持二进制)
-        dcc_dir = _ensure_dcc_dir()
-        if dcc_dir not in sys.path:
-            sys.path.insert(0, dcc_dir)
+        # ⚠️ 2026-12-21：改走 `scripts/lib/manifest.py` 的 `axml_to_text`
+        #    （纯 stdlib）。原先是 androguard AXMLPrinter（依赖 lxml）。
         try:
-            from androguard.core.bytecodes.axml import AXMLPrinter
-            xml_bytes = AXMLPrinter(raw).get_xml()
+            from scripts.lib import manifest as _manifest_mod
+            text = _manifest_mod.axml_to_text(raw)
         except Exception as e:
             print(f'❌ AXML 解析失败: {type(e).__name__}: {e}', file=sys.stderr)
             return None
-        return xml_bytes.decode('utf-8', 'replace') if isinstance(xml_bytes, bytes) else str(xml_bytes)
+        if text is None:
+            print('❌ AXML 解析失败: manifest.axml_to_text 返回 None', file=sys.stderr)
+            return None
+        return text
     return raw.decode('utf-8', 'replace')        # 文本 XML(调试/旧流程)
 
 

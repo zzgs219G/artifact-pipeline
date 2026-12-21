@@ -30,6 +30,7 @@
 | 读 dex 字符串池 / 查串在不在 | `lib-dex.strings_of` / `has_string` | 自己解 ULEB128 |
 | 解二进制 AXML（chunk / 字符串池 / 元素） | `axml-read.iter_chunks` / `read_string_pool` | `struct.unpack` |
 | 解析 AndroidManifest | `manifest.parse` / `parse_text` | 自己写 AXML 解析 |
+| **二进制 AXML → 文本**（不要用 androguard 的 `AXMLPrinter`） | `manifest.axml_to_text(raw)` （纯 stdlib；androguard 版要 lxml） | `from androguard...AXMLPrinter` |
 | 解析 APK Signing Block / 取证书 DER | `apk-signing.extract_apk_cert` | `struct.unpack` |
 | 定位 ZIP 的 EOCD（**含 comment 里假签名**） | `zip-format.find_eocd` | `data.rfind(b'PK\x05\x06')` |
 | 按路径 import 一个带连字符的脚本 | `loader.import_by_path` / `import_by_relpath` | `importlib` 三行 |

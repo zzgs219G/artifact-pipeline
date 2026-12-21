@@ -1184,18 +1184,13 @@ def read_app_package_name(decompiled_dir: str):
     text = None
     if head == b'\x03\x00\x08\x00':          # 二进制 AXML
         try:
-            # 复用 inject-loadlib 的 androguard 导入路径（含 dcc 载体定位）
-            # 按路径加载走 lib-loader 单一真相（2026-12-10 去重）
-            mod = _LL.import_by_path(
-                'inject_loadlib',
-                os.path.join(_HERE, '..', 'inject', 'inject-loadlib.py'))
-            ag_dir = mod._ensure_dcc_dir()
-            if ag_dir not in sys.path:
-                sys.path.insert(0, ag_dir)
-            from androguard.core.bytecodes.axml import AXMLPrinter
+            # ⚠️ 2026-12-21：改走 lib 的 `manifest.axml_to_text`（纯 stdlib）。
+            #    原先是 androguard AXMLPrinter（依赖 lxml，Termux 常缺）。
+            from scripts.lib import manifest as _manifest_mod
             with open(manifest, 'rb') as fp:
-                xml = AXMLPrinter(fp.read()).get_xml()
-            text = xml.decode('utf-8', 'replace') if isinstance(xml, bytes) else str(xml)
+                text = _manifest_mod.axml_to_text(fp.read())
+            if text is None:
+                raise ValueError('manifest.axml_to_text 返回 None')
         except Exception as e:
             print(f'⚠️ 读 Manifest 包名失败: {type(e).__name__}: {e}', file=sys.stderr)
             return None

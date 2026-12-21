@@ -146,6 +146,37 @@ if os.path.isfile(apk):
 else:
     print('  ⏭️ 缺 scripts/样本.apk')
 
+print('\n═══ 5b. axml_to_text 公开 API + STRING 取 rawValue（2026-12-21 修 bug）═══')
+check('axml_to_text 是公开 API', hasattr(M, 'axml_to_text'))
+
+if os.path.isfile(apk):
+    raw = zipfile.ZipFile(apk).read('AndroidManifest.xml')
+    t = M.axml_to_text(raw)
+    check('axml_to_text(样本) 非空', bool(t))
+    check('axml_to_text 里 package 正确',
+          'package="com.xixin.box"' in (t or ''), (t or '')[:120])
+
+    # ⚠️ 2026-12-21 修的真 bug：STRING 类型的值在 **rawValue**（rw）里，不是 data。
+    #    真实 aapt 产物 rw == dt（所以一直没暴露）；但 `mk_manifest.py` 手工
+    #    编的夹具只有 rw 填对 → 读 dt 会得到 pool[0]（"manifest"）→
+    #    javacheck 找不到 LAUNCHER（实测：`package="manifest" launchers=[]`）。
+    #    用那份夹具做判据（它 rw != dt）。
+    mk = os.path.join(ROOT, 'scripts', 'guard', 'javalink', 'tests', 'mk_manifest.py')
+    if os.path.isfile(mk):
+        import subprocess, tempfile
+        with tempfile.TemporaryDirectory() as td:
+            fx = os.path.join(td, 'AndroidManifest.xml')
+            rc = subprocess.run(['python3', mk, fx], capture_output=True).returncode
+            if rc == 0:
+                fxr = open(fx, 'rb').read()
+                t2 = M.axml_to_text(fxr)
+                check('夹具（rw != dt）：package 取自 rawValue',
+                      'package="com.test.jc"' in (t2 or ''), (t2 or '')[:120])
+                check('夹具：不得出现 package="manifest"（读 dt 的症状）',
+                      'package="manifest"' not in (t2 or ''))
+                check('夹具：android:name 是 com.test.jc.App',
+                      'com.test.jc.App' in (t2 or ''), (t2 or '')[:160])
+
 print('\n═══ 6. axml_to_text 回调异常时回退到兜底 ═══')
 if os.path.isfile(apk):
     raw = zipfile.ZipFile(apk).read('AndroidManifest.xml')

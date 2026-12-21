@@ -148,15 +148,21 @@ def read_manifest_text(decompiled_dir, load_axml_printer=None):
     if raw[:4] != b'\x03\x00\x08\x00':          # 文本 XML
         return raw.decode('utf-8', 'replace')
 
+    # ⚠️ 2026-12-21：默认改走 `scripts/lib/manifest.py` 的 `axml_to_text`
+    #    （纯 stdlib）。原先是 `androguard AXMLPrinter` —— 它依赖 lxml
+    #    （Termux 常缺，见报错六）。`load_axml_printer` 参数保留（调用方兼容）。
     try:                                        # 二进制 AXML
         if load_axml_printer is not None:
             printer = load_axml_printer()
-        else:
-            from androguard.core.bytecodes.axml import AXMLPrinter as printer
-        out = printer(raw).get_xml()
+            out = printer(raw).get_xml()
+            return out.decode('utf-8', 'replace') if isinstance(out, bytes) else str(out)
     except Exception:
         return None
-    return out.decode('utf-8', 'replace') if isinstance(out, bytes) else str(out)
+    try:
+        from scripts.lib import manifest as _manifest_mod
+        return _manifest_mod.axml_to_text(raw)
+    except Exception:
+        return None
 
 # ── androguard 供应目录（dex2c.zip 幂等解压）──────────────────────────
 #

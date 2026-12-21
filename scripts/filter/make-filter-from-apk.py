@@ -72,15 +72,14 @@ def _read_manifest_text(apk_path):
     不保证暴露原始文件路径（实测 getattr(filename) 拿不到），
     传对象会导致静默返回空串 → 修正逻辑被跳过 → 又抽回 alias 类。
     """
+    # ⚠️ 2026-12-21：改走 lib 的 `manifest.axml_to_text`（纯 stdlib）。
+    #    原先是 androguard AXMLPrinter —— 它依赖 lxml（Termux 常缺，报错六）。
     import zipfile
-    dcc_dir = _ensure_dcc_dir()
-    if dcc_dir not in sys.path:
-        sys.path.insert(0, dcc_dir)          # ← 漏了这行会 ModuleNotFoundError
-    from androguard.core.bytecodes.axml import AXMLPrinter
+    from scripts.lib import manifest as _manifest_mod
     with zipfile.ZipFile(apk_path) as zf:
         raw = zf.read('AndroidManifest.xml')
-    out = AXMLPrinter(raw).get_xml()
-    return out.decode('utf-8', 'replace') if isinstance(out, bytes) else str(out)
+    t = _manifest_mod.axml_to_text(raw)
+    return t if t else ''
 
 
 def main() -> int:

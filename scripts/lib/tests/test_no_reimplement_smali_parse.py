@@ -72,11 +72,20 @@ PATTERNS = {
         r"re\.(?:match|search|compile)\(\s*r?['\"][^'\"]*\\\.method"),
     '自己定义参数槽计数函数': re.compile(
         r'^def\s+_?(?:count_)?param_(?:words|slots|regs)\b', re.M),
+    # ⚠️ 2026-12-21 新增：AXML 也有一份自研库（lib/manifest.py 的 axml_to_text）
+    #    —— 6 个文件 / 8 处还在 import androguard 的 AXMLPrinter（它依赖 lxml，
+    #      Termux 常缺）。已全部改成调 lib；这里钉住「不许再长回来」。
+    'AXML 仍在用 androguard AXMLPrinter': re.compile(
+        r'from androguard\.core\.bytecodes\.axml import AXMLPrinter'),
 }
 
 # 扫描范围：**注入器 / 改写器**（这些都需要 smali 文本解析）
 TARGETS = [
     'scripts/guard/javalink/inject-javacheck.py',
+    # ⚠️ 2026-12-21 加：这些也曾 import androguard AXMLPrinter（现已改 lib）
+    'scripts/lib/apk-common.py',
+    'scripts/filter/make-filter-from-apk.py',
+    'scripts/repack/audit-inject-layers.py',
     'scripts/uncheck/inject.py',
     'scripts/inject/inject-loadlib.py',
     'scripts/inject/inject-direct-load.py',

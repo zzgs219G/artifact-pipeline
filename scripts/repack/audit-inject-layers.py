@@ -177,8 +177,9 @@ def _guess_entry(dec):
     try:
         raw = open(mf, 'rb').read()
         if raw[:4] == b'\x03\x00\x08\x00':
-            from androguard.core.bytecodes.axml import AXMLPrinter
-            text = AXMLPrinter(raw).get_xml().decode('utf-8', 'replace')
+            # ⚠️ 2026-12-21：走 lib 的 axml_to_text（纯 stdlib，不依赖 lxml）
+            from scripts.lib import manifest as _manifest_mod
+            text = _manifest_mod.axml_to_text(raw)
         else:
             text = raw.decode('utf-8', 'replace')
     except Exception:
