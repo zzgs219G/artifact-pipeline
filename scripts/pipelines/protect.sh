@@ -186,13 +186,31 @@ PY
 #
 # 产物落在 `scripts/repack/dexbytes/classes/`（**不进 git**，`.gitignore` 的
 # `*.class` 会忽略它 —— 这正是想要的：改了 .java 必然重编）。
+# _ensure_protect_bridge_class — 只编 ProtectBridge.java（**不**编 SmallDex）
+#
+# 为什么单拆一个（2026-12-22）：smali 路径下的 NC_DIRECT_LOAD 产物断言也要用
+# ProtectBridge（`--find-invoke` 只读查询）。此前这条路径从不编 dexbytes
+# 的 class → CI 上每次都要 javac 两个文件（实测 1.0s + 0.57s）。
+# 断言只需要 ProtectBridge，SmallDex 是字节层专用 → 只编前者，省 0.6s。
+_ensure_protect_bridge_class() {
+  local src="$ROOT/scripts/repack/dexbytes"
+  local cls="$src/classes"
+  if [[ -f "$cls/dexbytes/ProtectBridge.class" ]] \
+     && [[ "$cls/dexbytes/ProtectBridge.class" -nt "$src/ProtectBridge.java" ]]; then
+    return 0
+  fi
+  mkdir -p "$cls" || return 1
+  javac -cp "$ROOT/tools/dexpatcher.jar:$ROOT/tools/kotlin-stdlib.jar:$ROOT/tools/smali-dexlib2.jar" \
+        -d "$cls" "$src/ProtectBridge.java" 2>/dev/null || return 1
+  return 0
+}
+
 _ensure_dexbytes_classes() {
   local src="$ROOT/scripts/repack/dexbytes"
   local cls="$src/classes"
-  local j
-  # 三个 .java 都有对应的 .class 且比源码新 → 不必重编
-  if [[ -f "$cls/dexbytes/ProtectBridge.class" && -f "$cls/dexbytes/SmallDex.class" ]] \
-     && [[ "$cls/dexbytes/ProtectBridge.class" -nt "$src/ProtectBridge.java" ]] \
+  # 两个 .java 都有对应的 .class 且比源码新 → 不必重编
+  _ensure_protect_bridge_class || return 1
+  if [[ -f "$cls/dexbytes/SmallDex.class" ]] \
      && [[ "$cls/dexbytes/SmallDex.class" -nt "$src/SmallDex.java" ]]; then
     return 0
   fi
@@ -200,8 +218,6 @@ _ensure_dexbytes_classes() {
   # ⚠️ 两个 classpath 不能混：ProtectBridge 用**完整** dexlib2（有 Opcodes.forApi）；
   #    SmallDex 用 **apktool.jar 的精简版**（SmaliBuilder 依赖 Opcodes(int) 构造器）。
   #    实测混用会 `NoSuchMethodError: Opcodes.<init>(int)`。
-  javac -cp "$ROOT/tools/dexpatcher.jar:$ROOT/tools/kotlin-stdlib.jar:$ROOT/tools/smali-dexlib2.jar" \
-        -d "$cls" "$src/ProtectBridge.java" 2>/dev/null || return 1
   javac -cp "$ROOT/tools/apktool.jar" -d "$cls" "$src/SmallDex.java" 2>/dev/null || return 1
   return 0
 }
@@ -4258,7 +4274,7 @@ if [[ "$NC_DIRECT_LOAD" == "1" && -f "$WORK/unsigned.apk" ]] \
   #    ⚠️ class 必须先编出来 —— `_ensure_dexbytes_classes` 平时只在
   #       `_use_byte_layer`（字节层）里被调，smali 路径不调 → 这里要补一次。
   #       编不出来不阻断：下面那段会降级为警告（加强检查，不是必需依赖）。
-  _ensure_dexbytes_classes || true
+  _ensure_protect_bridge_class || true
   ROOT="$ROOT" PROTECT_BRIDGE_CLS="$ROOT/scripts/repack/dexbytes/classes" \
   python3 - "$WORK/unsigned.apk" <<'PYRASSERT'
 import sys, zipfile, os, re, subprocess, tempfile
