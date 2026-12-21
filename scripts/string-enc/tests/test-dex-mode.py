@@ -135,6 +135,41 @@ try:
               len(dd) == fs, f'len={len(dd)} file_size={fs}')
 
     print()
+    print('── T1c 「本轮自建 dex 可复用」：桩不新建 classes3.dex ──')
+    # 2026-12-22：两处注入各算一次 n+1 → 实测产物有 classes2.dex(8060B,
+    # 4 个注入类) + classes3.dex(592B, C 桩)。两处同类 → 该合。
+    # 判据：marker(`dex-capacity.json`) 记着 classes2.dex 时，桩**并进它**，
+    #       解包目录里**没有** classes3.dex。
+    DEC2 = os.path.join(TD, 'dec2')
+    os.makedirs(DEC2)
+    with zipfile.ZipFile(APK) as z:
+        with open(os.path.join(DEC2, 'classes.dex'), 'wb') as f:
+            f.write(z.read('classes.dex'))
+        # 复刻「注入类那份 dex」—— 直接拿样本的 classes.dex 改个名当 classes2.dex
+        with open(os.path.join(DEC2, 'classes2.dex'), 'wb') as f:
+            f.write(z.read('classes.dex'))
+    import json as _json
+    with open(os.path.join(DEC2, 'dex-capacity.json'), 'w', encoding='utf-8') as f:
+        _json.dump({'version': 1, 'inject_dir': 'classes2.dex'}, f)
+    RULES2 = os.path.join(TD, 'rules2.txt')
+    with open(RULES2, 'w', encoding='utf-8') as f:
+        f.write('com.xixin.**\n')
+    r3 = subprocess.run([sys.executable, ENC, DEC2, RULES2, '--dex-mode',
+                         '--stub-impl', 'native', '--seed-hex', '0123456789abcdef',
+                         '--stub-name', 'nc.t:dd', '--quiet'],
+                        capture_output=True, text=True)
+    check('T1c 跑通（rc=0）', r3.returncode == 0, r3.stderr[-200:])
+    dexes2 = sorted(x for x in os.listdir(DEC2) if x.endswith('.dex'))
+    check('T1c 没有新建 classes3.dex（桩并进了 classes2.dex）',
+          'classes3.dex' not in dexes2, str(dexes2))
+    if 'classes2.dex' in dexes2:
+        d2 = open(os.path.join(DEC2, 'classes2.dex'), 'rb').read()
+        n2 = struct.unpack_from('<I', d2, 0x60)[0]
+        # 本夹具的 classes2.dex 是「样本 classes.dex 改个名」当替身（6933 类）
+        # → 合并后应为 6933 + 1（桩）= 6934。判据只认「多了 1 个类」。
+        check('T1c classes2.dex 类数 +1（桩在里面）', n2 == 6933 + 1, f'{n2}')
+
+    print()
     print('── T2 幂等（再跑一次 = 0 条）──')
     r2 = subprocess.run(ARGS, capture_output=True, text=True)
     check('T2 二次跑通（rc=0）', r2.returncode == 0, r2.stderr[-200:])

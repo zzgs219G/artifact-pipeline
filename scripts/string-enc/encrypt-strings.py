@@ -2619,18 +2619,57 @@ def main():
                                               seed.hex())
                 with open(_stub_smali, 'w', encoding='utf-8') as fp:
                     fp.write(_txt)
-                _dexes = sorted(_glob.glob(os.path.join(args.decompiled, 'classes*.dex')))
-                _next = 'classes%d.dex' % (len(_dexes) + 1) if _dexes else 'classes2.dex'
-                _out = os.path.join(args.decompiled, _next)
-                r = subprocess.run(
-                    ['java', '-cp', os.pathsep.join([
-                        os.path.join(_ROOT, 'tools', 'apktool.jar'),
-                        os.path.join(_ROOT, 'scripts', 'repack', 'dexbytes', 'classes'),
-                     ]), 'dexbytes.SmallDex', _out, _stub_smali],
-                    capture_output=True, text=True)
-                if r.returncode != 0:
-                    print(f'❌ 桩汇编失败: {r.stderr[:400]}', file=sys.stderr)
-                    return 1
+                # ⚠️ 2026-12-22：**落点先看「本轮自建的注入 dex」**
+                #    （`lib-dex.inject_dex_with_room`）——同一条流水线里
+                #    inject-dex-bytes.py 已建 classes2.dex（4 个注入类，
+                #    method_ids 才 72，余量 65464）→ 桩应该**并进它**，
+                #    不要再建 classes3.dex（实测 run 50829180833 就是这么
+                #    多出一份 592 B 的 —— 该合）。smali 路径早有这条规则
+                #    （dex-capacity.pick_target_dir 决策第 1 条）。
+                import importlib.util as _ilu
+                _ldp = os.path.join(_ROOT, 'scripts', 'lib', 'lib-dex.py')
+                _lds = _ilu.spec_from_file_location('lib_dex', _ldp)
+                _ld = _ilu.module_from_spec(_lds)
+                _lds.loader.exec_module(_ld)
+                _target = _ld.inject_dex_with_room(args.decompiled, 2000)
+                _tp = os.path.join(args.decompiled, _target)
+                _cp_sm = os.pathsep.join([
+                    os.path.join(_ROOT, 'tools', 'apktool.jar'),
+                    os.path.join(_ROOT, 'scripts', 'repack', 'dexbytes', 'classes'),
+                ])
+                _cp_mg = os.pathsep.join([
+                    os.path.join(_ROOT, 'tools', 'smali-dexlib2.jar'),
+                    os.path.join(_ROOT, 'scripts', 'repack', 'dexbytes', 'classes'),
+                ])
+                if os.path.isfile(_tp):
+                    # 目标 dex 已存在（本轮注入类建的）→ 先汇编成临时小 dex，
+                    # 再把它**合并**进去（MergeSmallDex），最后删掉临时小 dex。
+                    _tmp = _tp + '.stub.dex'
+                    r = subprocess.run(
+                        ['java', '-cp', _cp_sm, 'dexbytes.SmallDex', _tmp, _stub_smali],
+                        capture_output=True, text=True)
+                    if r.returncode != 0:
+                        print(f'❌ 桩汇编失败: {r.stderr[:400]}', file=sys.stderr)
+                        return 1
+                    r = subprocess.run(
+                        ['java', '-cp', _cp_mg, 'dexbytes.MergeSmallDex', _tp, _tmp],
+                        capture_output=True, text=True)
+                    os.unlink(_tmp)
+                    if r.returncode != 0:
+                        print(f'❌ 桩合并失败: {r.stderr[:400]}', file=sys.stderr)
+                        return 1
+                    if not args.quiet:
+                        print(f'  ♻️ 桩已并入本轮自建的 {_target}（不再新建 dex）')
+                else:
+                    # 本轮没建过注入 dex（比如没勾 sigcheck 的那几种组合）→
+                    # 自己建一个（n+1，走 lib-dex 的同一规则）。
+                    r = subprocess.run(
+                        ['java', '-cp', _cp_sm, 'dexbytes.SmallDex', _tp, _stub_smali],
+                        capture_output=True, text=True)
+                    if r.returncode != 0:
+                        print(f'❌ 桩汇编失败: {r.stderr[:400]}', file=sys.stderr)
+                        return 1
+                    _ld.write_inject_marker(args.decompiled, _target)
         if not args.quiet:
             print(f'✅ 字符串加密完成(字节层): {total_str} 条 / {total_cls} 个类'
                   f' (seed={seed.hex()}, 桩={"已注入" if total_str else "未用"})')

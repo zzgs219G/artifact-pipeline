@@ -389,3 +389,73 @@ def superclass_of(data, class_desc):
 
 
 NO_INDEX = 0xFFFFFFFF
+
+
+# ── 「本轮自建的注入 dex」标记（2026-12-22）─────────────────────────────
+#
+# 问题：同一条流水线里**两处注入各算一次 n+1** →
+#   inject-dex-bytes.py 建 classes2.dex（4 个注入类，8060 B）
+#   encrypt-strings.py --dex-mode 再建 classes3.dex（C 桩，592 B）
+# 实测产物就是这么两份（run 50829180833）。
+#
+# smali 路径**没有**这个问题：`dex-capacity.pick_target_dir` 的决策第 1 条
+# 就是「本轮已自建的注入 dex 仍有余量 → 复用它」（marker 文件 dex-capacity.json
+# 记 inject_dir）。字节层两处新增点都没走它、也没写 marker。
+#
+# 本函数组给字节层用同一个 marker（同一份文件、同一个 key `inject_dir`），
+# 只是值从「smali 目录名」变成「dex 文件名」（字节层没有 smali 目录）。
+# ⚠️ 与 `dex-capacity.pick_target_dir` 的 smali 版本**互不干扰**：字节层路径
+#    整条链上都没有 smali 目录（`apktool d -r -s`），两者不会同时写。
+#
+# ⚠️ 判据必须包含「余量够」：自建的 dex 也可能被写满（贴顶 65536）。
+#    ⚠️ 只复用**本轮自己建的**（marker 记的）—— 绝不去捡别人的空 dex
+#    （`dex-capacity.py:265` 说过：那可能是壳/其它工具的，动它可能踩到校验）。
+
+INJECT_MARKER_FILE = 'dex-capacity.json'
+
+
+def read_inject_marker(decompiled_dir):
+    """读「本轮自建的注入 dex 文件名」；没有 → ''。"""
+    import json as _json
+    import os as _os
+    try:
+        with open(_os.path.join(decompiled_dir, INJECT_MARKER_FILE),
+                  encoding='utf-8') as fp:
+            return (_json.load(fp).get('inject_dir') or '').strip()
+    except (OSError, ValueError):
+        return ''
+
+
+def write_inject_marker(decompiled_dir, dex_name):
+    """记下「本轮自建的注入 dex 文件名」（下次注入据此复用，不再建 n+2）。"""
+    import json as _json
+    import os as _os
+    with open(_os.path.join(decompiled_dir, INJECT_MARKER_FILE), 'w',
+              encoding='utf-8') as fp:
+        _json.dump({'version': 1, 'inject_dir': dex_name}, fp, indent=1)
+        fp.write('\n')
+
+
+def inject_dex_with_room(decompiled_dir, need_methods, exclude=()):
+    """本轮可用的注入 dex：**先看 marker（本轮自建的）**，再看 n+1。
+
+    返回 dex 文件名（如 `classes2.dex`）。纯决策，不建文件 —— 调用方建完
+    后要调 `write_inject_marker`。
+
+    ⚠️ `need_methods` 传「本次要加的方法数 + 余量」，判据是
+       `method_ids_size + need <= 65536`（读 header，毫秒级）。
+    """
+    import os as _os
+    own = read_inject_marker(decompiled_dir)
+    if own and own not in exclude:
+        p = _os.path.join(decompiled_dir, own)
+        try:
+            with open(p, 'rb') as fp:
+                c = header_counts(fp.read(HEADER_PROBE))
+            if c and c['method_ids_size'] + need_methods <= 65536:
+                return own
+        except OSError:
+            pass
+    names = [n for n in _os.listdir(decompiled_dir)
+             if n.endswith('.dex') and _os.path.isfile(_os.path.join(decompiled_dir, n))]
+    return next_dex_name(names)
