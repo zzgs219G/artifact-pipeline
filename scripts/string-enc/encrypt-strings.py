@@ -2209,19 +2209,33 @@ def _bridge_classes():
         if r.returncode != 0:
             print(f'❌ 编译 SmallDex 失败: {r.stderr[:500]}', file=sys.stderr)
             return False
-    # MergeSmallDex（同目录，2026-12-22）：把桩并进本轮自建的注入 dex。
-    # ⚠️ classpath 用 **完整版** smali-dexlib2.jar（它用 DexPool.internClass），
-    #    不是 apktool.jar 的精简版（那边只有 DexBuilder，没有 internClass）。
-    mg_src = os.path.join(_ROOT, 'scripts', 'repack', 'dexbytes', 'MergeSmallDex.java')
-    mg_dst = os.path.join(sd_cls, 'dexbytes', 'MergeSmallDex.class')
-    if os.path.isfile(mg_src) and not (
-            os.path.isfile(mg_dst) and os.path.getmtime(mg_dst) >= os.path.getmtime(mg_src)):
-        os.makedirs(sd_cls, exist_ok=True)
+    # MergeSmallDex + ProtectBridge（**同 classpath**：完整版 smali-dexlib2）
+    # ⚠️ 2026-12-22：**一次 javac 编两个** —— 用户问「还有什么能优化」时量出来的：
+    #    CI 上「前置」段 5.39s 里 ~6.8s 是三次 javac（ProtectBridge 3.3s +
+    #    SmallDex 1.8s + MergeSmallDex 1.8s）。MergeSmallDex 与 ProtectBridge
+    #    同一个 classpath → 合并成一次（实测 3 次 6.8s → 2 次 1.8s，**省 ~5s**）。
+    #    ⚠️ SmallDex 不能合并：它要 apktool.jar 的精简 dexlib2（Opcodes(int)）。
+    #    ⚠️ MergeSmallDex 用完整版（DexPool.internClass）—— 精简版只有 DexBuilder。
+    sd_cls2 = os.path.join(_ROOT, 'scripts', 'repack', 'dexbytes', 'classes')
+    need = []
+    for nm in ('MergeSmallDex', 'ProtectBridge'):
+        src2 = os.path.join(_ROOT, 'scripts', 'repack', 'dexbytes', nm + '.java')
+        dst2 = os.path.join(sd_cls2, 'dexbytes', nm + '.class')
+        if os.path.isfile(src2) and not (
+                os.path.isfile(dst2) and os.path.getmtime(dst2) >= os.path.getmtime(src2)):
+            need.append(src2)
+    if need:
+        os.makedirs(sd_cls2, exist_ok=True)
         r = subprocess.run(
-            ['javac', '-cp', os.path.join(_ROOT, 'tools', 'smali-dexlib2.jar'),
-             '-d', sd_cls, mg_src], capture_output=True, text=True)
+            ['javac',
+             '-cp', os.pathsep.join([
+                 os.path.join(_ROOT, 'tools', 'dexpatcher.jar'),
+                 os.path.join(_ROOT, 'tools', 'kotlin-stdlib.jar'),
+                 os.path.join(_ROOT, 'tools', 'smali-dexlib2.jar'),
+             ]),
+             '-d', sd_cls2] + need, capture_output=True, text=True)
         if r.returncode != 0:
-            print(f'❌ 编译 MergeSmallDex 失败: {r.stderr[:500]}', file=sys.stderr)
+            print(f'❌ 编译 dexbytes 桥失败: {r.stderr[:500]}', file=sys.stderr)
             return False
     return True
 

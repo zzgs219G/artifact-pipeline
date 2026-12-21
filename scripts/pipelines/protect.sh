@@ -204,16 +204,29 @@ PY
 # ProtectBridge（`--find-invoke` 只读查询）。此前这条路径从不编 dexbytes
 # 的 class → CI 上每次都要 javac 两个文件（实测 1.0s + 0.57s）。
 # 断言只需要 ProtectBridge，SmallDex 是字节层专用 → 只编前者，省 0.6s。
+# ⚠️⚠️ 2026-12-22：**一次 javac 编译两个**（ProtectBridge + MergeSmallDex）——
+#   用户问「还有什么能优化」时量出来的：CI 上「前置」段 5.39s，**6.8s 的 javac**！
+#   3 个 .java 分 3 次 javac（ProtectBridge 3.3s + SmallDex 1.8s + MergeSmallDex 1.8s）。
+#   MergeSmallDex 与 ProtectBridge **同一个 classpath**（完整版 dexlib2）→ 可合并成一次
+#   （实测：3 次 6.8s → 2 次 1.8s，**省 ~5s**）。
+#   （SmallDex 不能合并 —— 它要 apktool.jar 的精简版 dexlib2，混用会
+#    `NoSuchMethodError: Opcodes.<init>(int)`。）
 _ensure_protect_bridge_class() {
   local src="$ROOT/scripts/repack/dexbytes"
   local cls="$src/classes"
-  if [[ -f "$cls/dexbytes/ProtectBridge.class" ]] \
-     && [[ "$cls/dexbytes/ProtectBridge.class" -nt "$src/ProtectBridge.java" ]]; then
+  local need=()
+  [[ -f "$cls/dexbytes/ProtectBridge.class" ]] \
+    && [[ "$cls/dexbytes/ProtectBridge.class" -nt "$src/ProtectBridge.java" ]] \
+    || need+=("$src/ProtectBridge.java")
+  [[ -f "$cls/dexbytes/MergeSmallDex.class" ]] \
+    && [[ "$cls/dexbytes/MergeSmallDex.class" -nt "$src/MergeSmallDex.java" ]] \
+    || need+=("$src/MergeSmallDex.java")
+  if [[ ${#need[@]} -eq 0 ]]; then
     return 0
   fi
   mkdir -p "$cls" || return 1
   javac -cp "$ROOT/tools/dexpatcher.jar:$ROOT/tools/kotlin-stdlib.jar:$ROOT/tools/smali-dexlib2.jar" \
-        -d "$cls" "$src/ProtectBridge.java" 2>/dev/null || return 1
+        -d "$cls" "${need[@]}" 2>/dev/null || return 1
   return 0
 }
 
