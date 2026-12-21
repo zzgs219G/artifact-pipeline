@@ -60,7 +60,13 @@ _spec.loader.exec_module(LD)
 print('① 落点规则用的是 lib-dex 的公共实现（不是自己算一遍）')
 check('inject-dex-bytes 引了 lib-dex 的 dex 模块',
       'from scripts.lib import dex as _DEXLIB' in SRC)
-check('落点调 _DEXLIB.next_dex_name', '_DEXLIB.next_dex_name(' in SRC)
+# ⚠️ 2026-12-22：落点从「永远 n+1」改成「先看本轮自建的可复用」
+#    （`_DEXLIB.inject_dex_with_room`，同一份 lib-dex）—— 同一条流水线里
+#    有两处注入（inject-dex-bytes + stringenc --dex-mode），各算一次 n+1
+#    会得到 classes2.dex + classes3.dex 两份（实测 run 50829180833）。
+#    判据：落点必须走 lib-dex 的公共实现（不是自己算）。
+check('落点调 _DEXLIB 的公共实现（inject_dex_with_room / next_dex_name）',
+      ('_DEXLIB.inject_dex_with_room(' in SRC) or ('_DEXLIB.next_dex_name(' in SRC))
 
 print('\n② 不再硬编码 classes2.dex 当落点')
 # 允许注释/文档里提到 classes2.dex（历史说明），但**代码**里不能有它当落点
