@@ -7,6 +7,47 @@
 
 ---
 
+## ⚠️ 写注入器 / 改 smali 之前：先在这张表里找「有没有现成的」
+
+> **你正在手写的那段逻辑，很可能这里已经有了。**
+> 搜一下你要做的事 → 如果命中，**import 它，别自己写一份**。
+> （2026-12-21 实测：`inject-javacheck.py` 与 `uncheck/inject.py` 各写了
+>  一份 `.method` 头解析 / `.locals` 正则 / 参数槽计数，而它们在这表里 ——
+>  只是没人告诉它们。）
+
+| 我要做的事 | 用这个 | 不要自己写 |
+|---|---|---|
+| 解析 `.method` 头（名字 / 修饰符 / static / native / 签名） | `lib-smali.parse_method_header(line)` → dict | `re.match(r'\.method…')` |
+| 找 `.registers N` / `.locals N` 那一行 | `lib-smali.find_regs_line(lines, start)` | `re.match(r'^\.locals\s+(\d+)')` |
+| 数参数占多少寄存器槽（J/D 占 2，this 占 1） | `lib-smali-params.count_param_slots(sig)` | 自己写 `_param_words` / `_count_param_regs` |
+| 找方法体的行范围（`.method` → `.end method`） | `lib-smali.method_body_range(text, hdr)` | 手写循环找 `.end method` |
+| 枚举一个 smali 文件里的所有方法 | `lib-smali.iter_methods(text)` | 手写 `for` + `startswith('.method')` |
+| 找某个类的 `.smali` 文件（含多 dex 目录） | `apk-common.find_smali_file(dir, desc)` | 遍历 `smali*/` 目录 |
+| 枚举全部 smali 目录 / 目录名 ↔ dex 名 | `apk-common.iter_smali_dirs` / `smali_dir_to_dex_name` | `SMALI_DIR_RE` 副本 |
+| 判断某个类定义在哪个 dex | `lib-dex.classes_of` / `find_class_dex` | 字符串池搜 |
+| dex header 的各类计数 | `lib-dex.header_counts` | `struct.unpack_from('<I', d, 0x58)` |
+| 读 dex 字符串池 / 查串在不在 | `lib-dex.strings_of` / `has_string` | 自己解 ULEB128 |
+| 解二进制 AXML（chunk / 字符串池 / 元素） | `axml-read.iter_chunks` / `read_string_pool` | `struct.unpack` |
+| 解析 AndroidManifest | `manifest.parse` / `parse_text` | 自己写 AXML 解析 |
+| 解析 APK Signing Block / 取证书 DER | `apk-signing.extract_apk_cert` | `struct.unpack` |
+| 定位 ZIP 的 EOCD（**含 comment 里假签名**） | `zip-format.find_eocd` | `data.rfind(b'PK\x05\x06')` |
+| 按路径 import 一个带连字符的脚本 | `loader.import_by_path` / `import_by_relpath` | `importlib` 三行 |
+| 挑 host 编译器（CI 裸 clang 编的是 ARM） | `shell: host-cc.sh` 的 `nc_pick_host_cc` | `command -v clang` |
+| 写 Android.mk | `shell: lib-ndk.sh` 的 `ndk_write_mk` | `cat > Application.mk` |
+| 调 apktool 解包 / 回编 | `shell: lib-repack.sh` 的 `repack_unpack` / `repack_build` | `java -jar apktool.jar` |
+| 日志 / 路径规范化 / `finish_apk` | `shell: common.sh` | 自己写 `log_info` |
+
+**怎么判断该不该自己写**（`../AGENTS.md` §2.9 的判据）：
+**换一个调用方，答案是否完全一样？** 一样 → 用现存库。
+**不确定有没有** → `grep -rn "<关键词>" scripts/lib/ scripts/lib/*.py`，
+或查上面这张表。**别先写再问**。
+
+⚠️ 例外：**有理由的**不同实现要写注释说明为什么（例：
+`encrypt-strings.py:2141` 的正则**刻意不**走 `lib-smali.REGS_RE`，
+因为要匹配的形态与 `.locals N` 整行锚定不同）。
+
+---
+
 ## A 类：APK / DEX 解析读写（一整套，同一件事的不同层）
 
 **「APK 这种文件格式怎么读、怎么改」的全部底层能力。**

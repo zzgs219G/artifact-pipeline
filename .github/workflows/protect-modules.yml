@@ -400,6 +400,16 @@ jobs:
         if: steps.scope.outputs.code == 'true'
         run: python3 scripts/lib/tests/test_lib_smali.py
 
+      # 2026-12-21：审计发现 inject-javacheck.py / uncheck/inject.py 各手写了一份
+      # .method 头解析 / .locals 正则 / 参数槽计数（lib-smali / lib-smali-params
+      # 里早有）。加这张「先找有没有现成的」表（scripts/lib/README.md）
+      # + 本测试：扫 8 个注入器/改写器有没有再出现手写指纹（如实报数，不判红）。
+      # 已核过的合理例外：encrypt-strings 的 4 处 .method 正则（只匹配自己
+      # 生成的桩模板）。
+      - name: 不许再自写 smali 文本解析（审计；如实报数）
+        if: steps.scope.outputs.code == 'true'
+        run: python3 scripts/lib/tests/test_no_reimplement_smali_parse.py
+
       # lib-dex（2026-12-12）：dex 二进制读取的单一真相。此前 3 处各写一份，
       # 其中「读字符串池」那份有真实 bug —— 把 ULEB128 读出的「UTF-16 字符数」
       # 当「字节长度」用，中文串被截断 → 误判「产物里没有中文日志」。

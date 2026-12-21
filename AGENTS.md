@@ -56,6 +56,8 @@ configs/v1/config-schema.json 参数 schema（唯一真相，App 读它渲染 UI
 | 改 `docs/` 或本文件 | §4 尾（数字会漂）+ 跑 `test-docs-paths.py` |
 | 换一个 `tools/*.zip` | §1.1（只跑 `release-nox.sh`） |
 | 想统一重复代码 | §2.9（换调用方答案一样吗） |
+| **要写 smali 文本解析 / 参数槽 / 找 smali 文件 / 读 dex** | **`scripts/lib/README.md` 的「先找有没有现成的」表**（20 项：该用哪个库，别自己写） |
+| **要用 scripts/lib 里的东西** | 同上（A/B 两类边界 + `_ALIASES` 别名表） |
 | 接 / 改 **字节层（DexPatcher，跳过 smali 往返）** | `docs/待办-字节层接入.md`（实测数字 + 未改完的 `protect.sh` 行号表） |
 | **不知道该读哪份文档** | **`docs/README.md`**（文档总索引：我要干什么 → 读哪份） |
 | **想知道「还有什么没做」** | **`docs/待办.md`**（当前所有待办：高优先级 / 文档治理 / 字节层遗留） |
