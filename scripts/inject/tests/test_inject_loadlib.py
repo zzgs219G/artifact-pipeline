@@ -105,9 +105,12 @@ check("语义：不认 res", _apk.SMALI_DIR_RE.match('res') is None)
 
 
 # ══════════════════════════════════════════════════════════════════════
-# ② _count_param_regs —— 决定 .registers 模式下 v0 是否可用
+# ② 参数槽计数 —— 决定 .registers 模式下 v0 是否可用
 # ══════════════════════════════════════════════════════════════════════
-print("② _count_param_regs（J/D 占 2 个寄存器）")
+# ⚠️ 2026-12-21：本文件的 `_count_param_regs` 已删（接入
+#    lib-smali-params.count_param_slots）。这一组断言保留（它钉的是
+#    参数槽语义），改为直接测 lib；并加一条「本文件不得再自写一个」。
+print("② 参数槽计数（J/D 占 2 个寄存器）—— 走 lib-smali-params")
 
 cases = [
     ("", 0),
@@ -123,9 +126,16 @@ cases = [
     ("Landroid/os/Bundle;I", 2),
     ("IJLjava/lang/String;D", 6),  # 1+2+1+2
 ]
+import importlib.util as _u2
+_sp = _u2.spec_from_file_location('lib_smali_params',
+                                  os.path.join(ROOT, 'scripts/lib/lib-smali-params.py'))
+_SP = _u2.module_from_spec(_sp); _sp.loader.exec_module(_SP)
 for sig, want in cases:
-    got = IL._count_param_regs(sig)
+    # count_param_slots 吃 .method 行；这里拼一个 static 的（不含 this）
+    got = _SP.count_param_slots('.method public static x(' + sig + ')V')
     check(f"({sig}) → {want}", got == want, f"实际 {got}")
+check("本文件不再自写 _count_param_regs（走 lib）",
+      not hasattr(IL, '_count_param_regs'))
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -133,7 +143,7 @@ for sig, want in cases:
 # ══════════════════════════════════════════════════════════════════════
 print("③ _inject_into_method_body（寄存器不足必须跳过，不能硬插）")
 
-CLINIT = IL._CLINIT_HEADER_RE
+CLINIT = IL._is_clinit   # ⚠️ 2026-12-21: 正则 → 谓词（parse_method_header）
 
 # 3a. 正常 .locals 1 → 头插
 body = (".method static constructor <clinit>()V\n"
@@ -172,7 +182,7 @@ body_r = (".method static foo(I)V\n"
           "    .registers 2\n\n"
           "    return-void\n"
           ".end method\n")
-new_r, st_r = IL._inject_into_method_body(body_r, re.compile(r'^\.method\s[^\n]*\bfoo\(', re.M), "nc")
+new_r, st_r = IL._inject_into_method_body(body_r, lambda h: h and h['name'] == 'foo', "nc")
 check(".registers 2 / 1 参数 → prepended", st_r == "prepended", st_r)
 
 # 3e. .registers 恰好等于参数数 → 无局部 → 必须跳过
@@ -181,7 +191,7 @@ body_r0 = (".method static foo(I)V\n"
            "    return-void\n"
            ".end method\n")
 new_r0, st_r0 = IL._inject_into_method_body(
-    body_r0, re.compile(r'^\.method\s[^\n]*\bfoo\(', re.M), "nc")
+    body_r0, lambda h: h and h['name'] == 'foo', "nc")
 check(".registers 1 / 1 参数 → no-local-register", st_r0 == "no-local-register", st_r0)
 
 # 3f. virtual 方法：this 占 1 个
@@ -189,14 +199,14 @@ body_v = (".method public onCreate(Landroid/os/Bundle;)V\n"
           "    .registers 3\n\n"
           "    return-void\n"
           ".end method\n")
-new_v, st_v = IL._inject_into_method_body(body_v, IL._ONCREATE_HEADER_RE, "nc")
+new_v, st_v = IL._inject_into_method_body(body_v, IL._is_oncreate, "nc")
 check("virtual .registers 3 / this+1 参数 → prepended", st_v == "prepended", st_v)
 
 body_v0 = (".method public onCreate(Landroid/os/Bundle;)V\n"
            "    .registers 2\n\n"
            "    return-void\n"
            ".end method\n")
-new_v0, st_v0 = IL._inject_into_method_body(body_v0, IL._ONCREATE_HEADER_RE, "nc")
+new_v0, st_v0 = IL._inject_into_method_body(body_v0, IL._is_oncreate, "nc")
 check("virtual .registers 2 / this+1 参数 → 跳过", st_v0 == "no-local-register", st_v0)
 
 # 3g. 方法不存在
@@ -209,6 +219,19 @@ body_nr = (".method static constructor <clinit>()V\n"
            ".end method\n")
 new_nr, st_nr = IL._inject_into_method_body(body_nr, CLINIT, "nc")
 check("缺寄存器声明 → no-registers", st_nr == "no-registers", st_nr)
+
+# 3i. ⚠️ 2026-12-21 修：R8 合成方法名里带括号 → 旧正则**误命中** onCreate
+#     `.method public static access$000(Lcom/A;->onCreate(Landroid/os/Bundle;)V)V`
+#     方法名其实是 access$000（参数里的 onCreate 是别人的方法引用），
+#     旧的 `_ONCREATE_HEADER_RE = r'^\.method\s[^\n]*\bonCreate\('` 会匹配上。
+body_r8 = (".method public static access$000(Lcom/A;->onCreate(Landroid/os/Bundle;)V)V\n"
+           "    .locals 1\n\n"
+           "    return-void\n"
+           ".end method\n")
+new_r8, st_r8 = IL._inject_into_method_body(body_r8, IL._is_oncreate, "nc")
+check("R8 合成名（参数里含 onCreate）不误命中 → no-method",
+      st_r8 == "no-method", st_r8)
+check("R8 合成名 · 内容零改动", new_r8 == body_r8)
 
 
 # ══════════════════════════════════════════════════════════════════════

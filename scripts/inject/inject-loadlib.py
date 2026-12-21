@@ -49,7 +49,8 @@ _ROOT_ = os.path.dirname(os.path.dirname(_HERE_))
 if _ROOT_ not in sys.path:
     sys.path.insert(0, _ROOT_)
 
-from scripts.lib import smali as _LIB_SMALI, apk as _APK, loader as _LL   # noqa: E402
+from scripts.lib import (smali as _LIB_SMALI, apk as _APK, loader as _LL,
+                         smali_params as _LIB_SMALI_PARAMS)   # noqa: E402
 
 # ── APK 目录操作原语（2026-12-13 抽出，单一真相）─────────────────────
 # 此前 SMALI_DIR_RE 在本文件 + dex-capacity + inject-javacheck + uncheck×2
@@ -72,50 +73,47 @@ def _ensure_dcc_dir():
     return _APK.ensure_dcc_dir(_AG_DIR)
 
 
-def _count_param_regs(args_sig):
-    """统计方法参数描述符占用的寄存器数(J/D 各占 2 个寄存器)。
-    args_sig 为方法签名 () 内的描述符串,如 'Landroid/os/Bundle;'。"""
-    n = 0
-    i = 0
-    while i < len(args_sig):
-        c = args_sig[i]
-        if c == 'L':
-            i = args_sig.index(';', i) + 1
-            n += 1
-        elif c == '[':
-            while i < len(args_sig) and args_sig[i] == '[':
-                i += 1
-            if i < len(args_sig) and args_sig[i] == 'L':
-                i = args_sig.index(';', i)
-            n += 1
-            i += 1
-        elif c in 'JD':
-            n += 2
-            i += 1
-        else:
-            n += 1
-            i += 1
-    return n
+# ⚠️ 2026-12-21：**不再用「正则匹配 .method 头」来选方法**。
+#    原来有两条：
+#      _CLINIT_HEADER_RE = r'^\.method\s[^\n]*\bconstructor\s+<clinit>\(\)'
+#      _ONCREATE_HEADER_RE = r'^\.method\s[^\n]*\bonCreate\('
+#    后者**会误命中 R8 合成方法** —— 实测：
+#      .method public static access$000(Lcom/A;->onCreate(Landroid/os/Bundle;)V)V
+#        方法名其实是 `access$000`（参数里的 onCreate 是**别人的方法引用**），
+#        但 `onCreate\(` 这个子串匹配上了 → 会往这个方法里插 loadLibrary。
+#    现在改用 lib-smali 的 parse_method_header（拿真名），判据是 **name == 目标**。
 
 
-_CLINIT_HEADER_RE = re.compile(
-    r'^\.method\s[^\n]*\bconstructor\s+<clinit>\(\)', re.M)
-_ONCREATE_HEADER_RE = re.compile(r'^\.method\s[^\n]*\bonCreate\(', re.M)
+def _is_clinit(h):
+    """parse_method_header 的 h → 是不是 <clinit>。"""
+    return h is not None and h['name'] == '<clinit>'
+    # 注意：旧正则还要求有 `constructor` 修饰符。实际的 smali 里 <clinit> 的
+    # 写法是 `.method static constructor <clinit>()V`（baksmali 输出）——
+    # 按 name 判更稳（不依赖修饰符顺序）。
 
 
-def _method_span(content, header_re):
-    """header_re 命中的方法 → (方法头行起始偏移, .end method 行结束偏移)。
-    找不到返回 None。"""
-    m = header_re.search(content)
-    if not m:
-        return None
-    end = content.find('.end method', m.start())
-    if end == -1:
-        return None
-    return m.start(), end + len('.end method')
+def _is_oncreate(h):
+    """parse_method_header 的 h → 是不是 onCreate（**按方法名**，不看参数里）。"""
+    return h is not None and h['name'] == 'onCreate'
 
 
-def _inject_into_method_body(content, header_re, so_name):
+def _method_span(content, want):
+    """找 want(h) 为真的那个方法 → (方法头行起始偏移, .end method 行结束偏移)。
+
+    @param want 谓词：收 parse_method_header 的 dict，返回 bool。
+                用 `_is_clinit` / `_is_oncreate`（或自定义 lambda）。
+    找不到返回 None。
+
+    ⚠️ 2026-12-21：走 `lib-smali.iter_methods` + `parse_method_header`。
+    """
+    for m, body_start, body_end in _LIB_SMALI.iter_methods(content):
+        if want(_LIB_SMALI.parse_method_header(m.group(0))):
+            # 方法头行的起始字符偏移 → 需 return 字符偏移（不是行号）
+            return m.start(), body_end + len('.end method')
+    return None
+
+
+def _inject_into_method_body(content, want, so_name):
     """向【已有】方法体开头头插 System.loadLibrary。
 
     寄存器策略:插桩指令用 v0。v0 必须是局部寄存器(非参数):
@@ -128,7 +126,7 @@ def _inject_into_method_body(content, header_re, so_name):
     返回 (new_content, status):
       prepended / already / no-method / no-registers / no-local-register
     """
-    span = _method_span(content, header_re)
+    span = _method_span(content, want)
     if not span:
         return content, 'no-method'
     body = content[span[0]:span[1]]
@@ -146,13 +144,13 @@ def _inject_into_method_body(content, header_re, so_name):
         if total < 1:
             return content, 'no-local-register'
     else:
+        # ⚠️ 2026-12-21：参数槽计数走 lib-smali-params.count_param_slots
+        #    （此前这里有一份 _count_param_regs，与 lib 逐行相同）。
+        #    count_param_slots 已经含 this（非 static 时），不用再 +1。
         first_line = body[:body.index('\n')]
-        pm = re.search(r'\(([^)]*)\)', first_line)
-        if not pm:
-            return content, 'no-local-register'
-        p_regs = _count_param_regs(pm.group(1))
-        if not re.search(r'\bstatic\b', first_line):
-            p_regs += 1                      # virtual 方法 this 占 1 个
+        p_regs = _LIB_SMALI_PARAMS.count_param_slots(first_line)
+        if p_regs is None:
+            return content, 'no-local-register' 
         if total <= p_regs:
             return content, 'no-local-register'
 
@@ -194,7 +192,7 @@ def inject_loadlib_to_entrypoints(class_name, decompiled_dir, so_name='nc'):
 
     # <clinit>:有则头插,无则新建(与 inject_loadlib_to_class 相同逻辑)
     content, clinit_status = _inject_into_method_body(
-        content, _CLINIT_HEADER_RE, so_name)
+        content, _is_clinit, so_name)
     if clinit_status == 'no-method':
         clinit = ('.method static constructor <clinit>()V\n'
                   '    .registers 1\n\n'
@@ -207,7 +205,7 @@ def inject_loadlib_to_entrypoints(class_name, decompiled_dir, so_name='nc'):
 
     # onCreate:类未 override(继承父类)时 no-method,不强插 —— clinit 那份仍在
     content, oncreate_status = _inject_into_method_body(
-        content, _ONCREATE_HEADER_RE, so_name)
+        content, _is_oncreate, so_name)
 
     with open(smali_path, 'w') as fp:
         fp.write(content)
