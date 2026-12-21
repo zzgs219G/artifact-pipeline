@@ -173,8 +173,11 @@ def process_smali(smali_path, targets):
     # 插 System.loadLibrary:复用签名校验方案已验证的插桩模块
     # (inject-loadlib.py 的 _inject_into_method_body:寄存器检查 +
     # 按方法体幂等,勿再手写一份容易出错的)
+    # ⚠️ 2026-12-21：`_inject_into_method_body` 的第 2 个参数从「正则」改成
+    #    「谓词」（inject-loadlib 接 lib-smali.parse_method_header 时改的）。
+    #    原传 `_inject_loadlib._CLINIT_HEADER_RE` → 该常量已删 → AttributeError。
     content, status = _inject_loadlib._inject_into_method_body(
-        content, _inject_loadlib._CLINIT_HEADER_RE, SO_NAME)
+        content, _inject_loadlib._is_clinit, SO_NAME)
     if status == 'no-method':
         # 类没有 <clinit> → 在 .class 行后新建一个
         clinit = ('.method static constructor <clinit>()V\n'
