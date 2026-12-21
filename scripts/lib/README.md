@@ -38,6 +38,7 @@
 | 写 Android.mk | `shell: lib-ndk.sh` 的 `ndk_write_mk` | `cat > Application.mk` |
 | 调 apktool 解包 / 回编 | `shell: lib-repack.sh` 的 `repack_unpack` / `repack_build` | `java -jar apktool.jar` |
 | 日志 / 路径规范化 / `finish_apk` | `shell: common.sh` | 自己写 `log_info` |
+| 给一段流程**记耗时**、出耗时表 | `shell: common.sh` 的 `log_mark <段名>` / `log_timing_summary`（`log_step` 会自动打点） | 自己 `date +%s` 前后相减、自己拼 Markdown 表 |
 
 **怎么判断该不该自己写**（`../AGENTS.md` §2.9 的判据）：
 **换一个调用方，答案是否完全一样？** 一样 → 用现存库。
@@ -79,7 +80,7 @@
 | 文件 | 管什么 | 备注 |
 |---|---|---|
 | `lib-loader.py` | **Python 按文件路径 import 模块**（本仓库脚本名带连字符，`import inject-loadlib` 是语法错）；统一 fail-fast | 纯语言层工具 |
-| `common.sh` | shell 流水线库：日志 / `normalize_path` / `ensure_nox` / `ensure_dex2c` / `module_cd_run` / `finish_apk` | 被 `protect.sh` `source` |
+| `common.sh` | shell 流水线库：日志 / `normalize_path` / `ensure_nox` / `ensure_dex2c` / `module_cd_run` / `finish_apk` / **分段耗时 `log_mark` + `log_timing_summary`**（2026-12-22，见 `docs/流程文档.md` §3.17） | 被 `protect.sh` `source` |
 | `lib-ndk.sh` | `ndk_write_mk`（**唯一** mk 模板）/ `ndk_build` | 同上 |
 | `lib-repack.sh` | `repack_unpack` / `repack_build` / `repack_install_so`（apktool 解包/回编的 shell 封装） | 同上（**这一份其实偏 A 类**，属 APK 领域） |
 | `host-cc.sh` | 挑「能在本机执行产物」的编译器（CI 裸 clang 会转发到 NDK aarch64） | 纯构建环境 |

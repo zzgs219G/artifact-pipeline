@@ -490,6 +490,13 @@ jobs:
         if: steps.scope.outputs.code == 'true'
         run: bash scripts/pipelines/tests/test-stage-functions.sh
 
+      # 分段耗时（2026-12-22）：protect.sh 的 8 个 log_step 自动打点 →
+      # 表写进 $GITHUB_STEP_SUMMARY（run 页面顶部，不用翻日志）。
+      # 纯 bash，15 断言，耗时 <1s（含真的 sleep 0.3 核对秒数量级）。
+      - name: 分段耗时（log_mark / log_timing_summary 的红线）
+        if: steps.scope.outputs.code == 'true'
+        run: bash scripts/lib/tests/test-log-timing.sh
+
       - name: 重复代码扫描（工具自检 + 分布打印）
         if: steps.scope.outputs.code == 'true'
         run: python3 scripts/dev/find-duplicates.py

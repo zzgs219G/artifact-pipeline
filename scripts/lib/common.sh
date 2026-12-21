@@ -19,11 +19,90 @@ fi
 MODULE_TAG="${MODULE_TAG:-pipeline}"
 
 log()      { echo "━━━ [$MODULE_TAG] $* ━━━"; }
-log_step() { echo "━━━ [$MODULE_TAG] $1/$2 $3 ━━━"; }
+log_step() { echo "━━━ [$MODULE_TAG] $1/$2 $3 ━━━"; log_mark "STEP$1 $3"; }
 log_info() { echo "ℹ️ [$MODULE_TAG] $*"; }
 log_warn() { echo "⚠️ [$MODULE_TAG] $*"; }
 log_err()  { echo "❌ [$MODULE_TAG] $*" >&2; }
 log_done() { echo "✅ [$MODULE_TAG] $*"; }
+
+# ── 分段耗时（2026-12-22）──────────────────────────────────────────────
+# 为什么要它：一次出包 100+ 秒，里面 8 个 STEP 各花多少【日志完全看不出】——
+#   log_step 只打标题、没有时间戳，想看耗时只能靠感觉（用户原话：
+#   "很多个耗时的东西被弄到一个任务里……想看耗时详情就必须去看日志"）。
+#   本函数组把「每段花了多久」变成两处可见：run 页面顶部的一张表
+#   （$GITHUB_STEP_SUMMARY）+ 日志末尾一份表。
+#
+# 打点方式：log_step 自动打一个点 —— 所以 protect.sh 里那 8 处 log_step
+#   就是【全部】锚点，无需手动埋点。想再细分某个 STEP 内部，多调一次
+#   log_mark <段名> 即可（只进表，不多打一行日志）。
+#   每段耗时 = 下一个点的时刻 − 本点时刻（最后一段算到 log_timing_summary）。
+#
+# ⚠️ 用 EPOCHREALTIME（bash 5 内建变量，微秒）而不是 `date +%s`：后者每次
+#    fork 进程（实测 ~8ms），点多就是几十毫秒纯开销。
+# ⚠️ 只在【同一个 shell】里累计：log_mark 在子 shell 里调不会回来（正常用法
+#    都是主 shell 调，不存在这个问题）。
+# ⚠️ 本函数组对调用方零约束：没调 log_timing_summary → 什么都不输出。
+_TM_LABELS=(); _TM_US=(); _TM_PRINTED=0; _TM_NOW=0
+# _tm_now — 把当前时刻（微秒）写进 $_TM_NOW（**不 fork**，所以能随便多点）
+_tm_now() {
+  local t="${EPOCHREALTIME:-}"
+  if [[ -n "$t" ]]; then
+    _TM_NOW=$(( ${t//[.,]/} ))   # 有些 locale 小数点是逗号
+  else
+    _TM_NOW=$(( $(date +%s) * 1000000 ))
+  fi
+  return 0
+}
+_tm_now; _TM_T0=$_TM_NOW
+# log_mark <段名> — 记「这一段开始」
+log_mark() {
+  _tm_now
+  _TM_LABELS[${#_TM_LABELS[@]}]="$1"
+  _TM_US[${#_TM_US[@]}]=$_TM_NOW
+  return 0
+}
+# _tm_us_to_s <微秒> → "12.34s"
+_tm_us_to_s() { printf '%d.%02ds' $(( $1 / 1000000 )) $(( ($1 % 1000000) / 10000 )); }
+
+# log_timing_summary — 把耗时分布打到日志 + $GITHUB_STEP_SUMMARY（幂等）
+#
+# ⚠️ 永远 return 0：它是展示层，不能因为"打表失败"把一次成功的构建变红。
+#    （protect.sh 开了 set -e，函数里任何非零返回都会杀流水线。）
+log_timing_summary() {
+  [[ ${#_TM_LABELS[@]} -gt 0 && $_TM_PRINTED -eq 0 ]] || return 0
+  _TM_PRINTED=1
+  local n=${#_TM_LABELS[@]} now i end dur total_us head_us
+  _tm_now; now=$_TM_NOW
+  total_us=$(( now - _TM_T0 ))
+  (( total_us > 0 )) || total_us=1
+  # 首个打点之前的时间（source 到第一次 log_mark）。单独列一行 ——
+  # 不列的话"合计"会大于各行之和，看起来像数错了。
+  head_us=$(( _TM_US[0] - _TM_T0 ))
+  local -a md=()
+  md+=("" "## ⏱️ 分段耗时" "")
+  md+=("| 段 | 耗时 | 占比 |" "|---|---:|---:|")
+  echo ""
+  echo "⏱️ 分段耗时（总计 $(_tm_us_to_s $total_us)）"
+  if (( head_us >= 50000 )); then
+    md+=("| （首个打点前） | $(_tm_us_to_s $head_us) | $(( head_us * 100 / total_us ))% |")
+    echo "  $(_tm_us_to_s $head_us)  （首个打点前）"
+  fi
+  for (( i=0; i<n; i++ )); do
+    if (( i+1 < n )); then end=${_TM_US[i+1]}; else end=$now; fi
+    dur=$(( end - ${_TM_US[i]} ))
+    if (( dur < 0 )); then dur=0; fi
+    echo "  $(_tm_us_to_s $dur)  ${_TM_LABELS[i]}"
+    md+=("| ${_TM_LABELS[i]} | $(_tm_us_to_s $dur) | $(( dur * 100 / total_us ))% |")
+  done
+  md+=("| **合计** | **$(_tm_us_to_s $total_us)** | 100% |")
+  if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+    # ⚠️ 用 `{ ...; } 2>/dev/null` 包住：重定向失败时是 **bash 自己**先往
+    #    stderr 报错（`2>/dev/null` 放在 printf 后面拦不住它），日志里会凭空
+    #    多一行 "Is a directory"。外层 `|| true` 保 rc=0。
+    { printf '%s\n' "${md[@]}" >> "$GITHUB_STEP_SUMMARY"; } 2>/dev/null || true
+  fi
+  return 0
+}
 
 # normalize_path <路径> → 绝对路径（stdout）
 # 入口处统一调用；目录必须存在（mkdir_prepare 可先行建好父目录）

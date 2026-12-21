@@ -222,6 +222,11 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"    # apk-protect-action 根目录
 MODULE_TAG="protect"
 # shellcheck source=../lib/common.sh
 source "$ROOT/scripts/lib/common.sh"
+# 分段耗时的第一个点（common.sh 已在 source 时记了 _TM_T0）——
+# 这一段是不带 STEP 编号的前置：入口校验 + ensure_nox / ensure_dex2c 解压
+# + BYTE_LAYER 判据 + javacheck 前置轮。实测这段能到十几秒（解压 zip），
+# 不单独标出来会全部并进第一个 STEP 里，看不出是谁花的。
+log_mark "前置（校验 + 解压 nox/dex2c + 前置轮）"
 # shellcheck source=../lib/lib-repack.sh
 source "$ROOT/scripts/lib/lib-repack.sh"
 # shellcheck source=../lib/lib-ndk.sh
@@ -231,7 +236,11 @@ DEX2C_DIR=""                                  # dex2c 工具目录(--dex2c 勾�
 GUARD_SRC=""                                  # so 加密设施目录(经 ensure_nox 从 tools/nox.zip 解压填充)
 GUARD_LIB_DIR=""                              # 静态库形态时的 lib 目录；源码形态为空
 WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
+# ⚠️ 这个 trap 还负责【把耗时分布打出来】（2026-12-22）：
+#    放 EXIT 而不是末尾两处 log_done 旁边 —— 失败时也能看到"死前时间花在哪"，
+#    而且成功/失败两条路只写一次（末尾是两个分支，写两遍必有一处漏）。
+#    它只追加日志和 $GITHUB_STEP_SUMMARY，永远 return 0，不改变退出码。
+trap 'log_timing_summary; rm -rf "$WORK"' EXIT
 
 # ── 构建期体积报告（2026-11-14）──────────────────────────────────────
 # 为什么需要：此前 protect.sh 完全不打 so 体积，想知道"各模块产生多大
@@ -2972,6 +2981,7 @@ if [[ -n "$JC_PRE_WRAPPER" && -d "$WORK/jcpre" ]]; then
 else
   repack_unpack "$WORK/decompiled" "$STEP5_APK"
 fi
+log_mark "STEP5 注入（字节层 / smali 各步）"
 
 # ── 字节层路径（BYTE_LAYER=1）：一次做完 4 个 smali 步骤 ──────────────
 #
@@ -3089,6 +3099,7 @@ if [[ $WANT_VMP -eq 1 && -d "$WORK/project/libs" ]]; then
 fi
 
 # ⚠️ TMP_NONOX 也跳过锁箱：没有 nox 就没有解锁器，锁了必然运行期 SIGILL。
+log_mark "STEP5 锁箱（.ncx 加密 + 元数据清理）"
 if [[ "${TMP_NOLOCK:-0}" != "1" && "${TMP_NONOX:-0}" != "1" && -d "$WORK/project/libs" ]]; then
   _stage_lock_so
 fi
@@ -3892,6 +3903,7 @@ fi
 
 
 # ── 字符串加密（dex 层，与 so 无关；必须在 mark-native 之后） ──────
+log_mark "STEP5 字符串加密"
 # 放在 native 化之后的原因:被 dex2c 抽走的方法此时已是 native 壳、没有方法体,
 # 字符串加密自然扫不到它们(省体积);同时用 compiled_methods.txt 做精确跳过,
 # 避免 dcc 与 mark-native 之间的时序差异导致误加密(报错十三式的布局假设错误)。
@@ -4034,6 +4046,7 @@ fi
 # 盖上标签重命名/块重排/入口垃圾指令噪声,diff 视角即"整包重编译"。
 # anti-diff 自带跳过:native 方法(dcc 壳)、<init>/<clinit>(guard/dcc 依赖)。
 if [[ $WANT_ANTIDIFF -eq 1 ]]; then
+  log_mark "STEP5 防对比混淆（anti-diff）"
   # 变换 F（shl⇄mul 恒等重编码）已并入模块本体固定开启——原 antidiff.reencode
   # 子复选框（--anti-diff-f）已从 schema 下线（v1.2 回退），此处无条件传 --enable-f
   python3 "$ROOT/scripts/anti-diff/anti-diff.py" "$WORK/decompiled" --enable-f
@@ -4196,6 +4209,7 @@ else
   log_info "[dex-split] 字节层路径跳过（-s 模式没有 smali 目录；见 docs/待办-字节层接入.md）"
 fi
 
+log_mark "STEP5b 回编 + 对齐"
 repack_build "$WORK/decompiled" "$WORK/unsigned.apk"
 
 # ── NC_HIDE_LOAD 的产物断言（2026-12-10）─────────────────────────────
