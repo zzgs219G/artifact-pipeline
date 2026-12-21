@@ -25,7 +25,8 @@ _ROOT = os.path.dirname(os.path.dirname(_HERE))          # scripts/string-enc �
 # 重复，含义统一（都是"把仓库根加进搜索路径"）。见 AGENTS.md §2.9。
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
-from scripts.lib import loader as _LL, smali as _LIB_SMALI, apk   # noqa: E402
+from scripts.lib import (loader as _LL, smali as _LIB_SMALI, apk,
+                         smali_params as _LIB_SMALI_PARAMS)   # noqa: E402
 # _LIB_SMALI：smali 文本原语（方法头解析 / 寄存器行正则）的单一真相
 
 # 规则解析复用 dcc 侧同一脚本(用户要求"语法与 dex2c_rules 完全一致")
@@ -338,45 +339,13 @@ _NO_DEST_OPCODES = (
 _DEST_FIRST_RE = re.compile(
     r'^(?P<op>[a-z][a-z0-9/\-]*)'
     r'(?:\s+(?P<first>v\d+|p\d+))?')
-_METHOD_HDR_RE = re.compile(
-    r'^\.method\b[^\n]*?\b([A-Za-z_$][\w$]*|<init>|<clinit>)?\s*'
-    r'\((?P<args>[^)]*)\)[^\n]*$')
+# ⚠️ 2026-12-21：`_METHOD_HDR_RE`（自写的 .method 头正则）已删 ——
+#    走 `lib-smali.parse_method_header`（用第一个 '(' 切 proto；
+#    自写版在 R8 合成方法名带括号时会切错）。
+#    `_param_reg_count` 同理 → `lib-smali-params.count_param_slots`。
 # .registers/.locals 正则走 lib-smali 单一真相（2026-12-10 去重：
 # 此前本文件 2 份 + inject-loadlib 1 份 = 3 份副本）
 _REGS_RE = _LIB_SMALI.REGS_RE
-
-def _param_reg_count(arg_desc: str, is_static: bool) -> int:
-    """方法形参占用的寄存器数(J/D 占 2 个,this 占 1 个)。"""
-    n = 0 if is_static else 1
-    i = 0
-    while i < len(arg_desc):
-        c = arg_desc[i]
-        if c == 'L':
-            end = arg_desc.find(';', i)
-            if end < 0:
-                return -1
-            i = end + 1
-            n += 1
-        elif c == '[':
-            while i < len(arg_desc) and arg_desc[i] == '[':
-                i += 1
-            if i < len(arg_desc) and arg_desc[i] == 'L':
-                end = arg_desc.find(';', i)
-                if end < 0:
-                    return -1
-                i = end + 1
-            else:
-                i += 1
-            n += 1
-        elif c in 'JD':
-            n += 2
-            i += 1
-        elif c in 'ZBSCIF':
-            n += 1
-            i += 1
-        else:
-            return -1
-    return n
 
 def _check_stub_registers(smali_text: str, decrypt_method: str = None) -> None:
     """构建期断言:桩内无指令把参数寄存器当目标覆盖。违反即 fail-fast。
@@ -391,14 +360,17 @@ def _check_stub_registers(smali_text: str, decrypt_method: str = None) -> None:
     i, n = 0, len(lines)
     while i < n:
         line = lines[i]
-        hdr = _METHOD_HDR_RE.match(line.strip()) if line.strip().startswith('.method') else None
+        hdr = _LIB_SMALI.parse_method_header(line) if line.strip().startswith('.method') else None
         if not hdr:
             i += 1
             continue
-        method = hdr.group(1) or '(anonymous)'
-        args = hdr.group('args')
-        is_static = bool(re.search(r'\bstatic\b', line))
-        nparams = _param_reg_count(args, is_static)
+        method = hdr['name'] or '(anonymous)'
+        is_static = hdr['is_static']
+        # ⚠️ 2026-12-21：参数槽走 lib（含 this）。旧实现返回 -1 表示非法；
+        #    lib 返回 None。下面 `nparams < 0` 的判据改成 is None。
+        nparams = _LIB_SMALI_PARAMS.count_param_slots(line)
+        if nparams is None:
+            nparams = -1
         # 收集方法体到 .end method
         j = i + 1
         body = []
@@ -1096,6 +1068,10 @@ def recover_identifiers_from_stamp(decompiled_dir: str) -> bool:
     #   Java 桩  : .method public static <name>(Ljava/lang/String;)Ljava/lang/String;
     #   native 桩: .method public static native <name>(Ljava/lang/String;)Ljava/lang/String;
     # 只匹配前者会让 native 桩续跑时判定"签名形态变了"。
+    # ⚠️ lib-ok（2026-12-21）：这里**刻意不**走 lib-smali.parse_method_header——
+    #    这是「从**自己生成的**桩模板里按精确签名取解密方法名」的桩自检，
+    #    不是通用解析：签名固定 public static [native] <name>(String)String，
+    #    用精确正则反而更能抓「骨架形态漂移」（lib 的解析器是宽松的）。
     mm = re.search(
         r'^\.method public static (?:native )?(\S+)\(Ljava/lang/String;\)Ljava/lang/String;',
         content, re.M)
@@ -1709,6 +1685,7 @@ def remove_stub_from_business(decompiled_dir: str) -> str:
         try:
             with open(stub_path, encoding='utf-8') as fp:
                 content = fp.read()
+            # ⚠️ lib-ok：同上（桩模板自检，精确签名不是通用解析）
             mm = re.search(
                 r'^\.method public static (\S+)\(Ljava/lang/String;\)Ljava/lang/String;',
                 content, re.M)
@@ -1892,6 +1869,7 @@ def write_stub(decompiled_dir: str, seed: bytes) -> str:
     # 字段名(SEED/CACHE)与私有方法名(mix64/keyByte)是锚点/对拍契约,不动。
     # 计数守恒:描述符替换前后总次数必须相等(全量同改,不多不少),
     # 否则说明骨架形态漂移,拒绝产物。
+    # ⚠️ lib-ok：同上（桩骨架自检，精确签名不是通用解析）
     legacy_method = re.search(
         r'^\.method public static (\S+)\(Ljava/lang/String;\)Ljava/lang/String;',
         content, re.M)

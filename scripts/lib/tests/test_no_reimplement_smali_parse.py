@@ -95,8 +95,10 @@ for rel in TARGETS:
         for m in pat.finditer(src):
             ln = src[:m.start()].count('\n') + 1
             line = lines[ln - 1] if ln - 1 < len(lines) else ''
-            # 例外 ①：同一行或上一行写了「刻意不」/「lib-ok」= 显式说明的偏离
-            ctx = line + (lines[ln - 2] if ln >= 2 else '')
+            # 例外 ①：命中行**或上面 6 行内**写了「刻意不」/「lib-ok」= 显式说明
+            #   （⚠️ 2026-12-21：原来只看上一行 —— 注释写多行就检测不到，
+            #     实测 encrypt-strings 的 lib-ok 注释 4 行 → 仍被报出）
+            ctx = '\n'.join(lines[max(0, ln - 7):ln])
             if '刻意不' in ctx or 'lib-ok' in ctx:
                 continue
             # 例外 ②：**已经接线**（函数体里调了 lib，只是保留旧函数名当兼容入口）
@@ -120,7 +122,12 @@ for rel, ln, what, line in hits_total:
 #                                          桩模板（固定签名形态），不是通用解析
 #
 # 本测试只**如实报数**，不判红 —— 判红要等真的接了 lib。
-check('扫描了全部 8 个目标文件', True)   # 纯占位（上面已经读过，读不到会抛）
+# ⚠️ 2026-12-21：**手写指纹已经清零 → 升级为红线断言**。
+#    （之前是「如实报数不判红」—— 因为当时还没接完。接完了就该钉死，
+#      否则下一个 AI 又写一份也没人拦。）
+check('手写指纹 = 0（不许再自己写一份 smali 文本解析）',
+      len(hits_total) == 0,
+      f'还有 {len(hits_total)} 处：{[f"{r}:{l}" for r, l, _, _ in hits_total]}')
 print('\n═══ 2. 这些文件**应当**已经接 lib（进展指标，不是红线） ═══')
 for rel in ('scripts/guard/javalink/inject-javacheck.py',
             'scripts/uncheck/inject.py'):
