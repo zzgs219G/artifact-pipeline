@@ -7,7 +7,11 @@ GitHub Actions 脚本集合，按配置顺序执行构建步骤。
 | 你要做什么 | 读哪份 |
 |---|---|
 | **改完代码要发版**（打 tag / 换分发包 / 跑构建的顺序） | **[docs/发布与验证流程.md](docs/发布与验证流程.md)** ← 每次发版前必读 |
-| **第一次接触**（这个仓库干什么、目录怎么分） | [docs/项目导览.md](docs/项目导览.md) |
+| **第一次接触**（这个仓库干什么、目录怎么分、数据怎么流） | [docs/流程文档.md](docs/流程文档.md) §0（总览 + **§0.1b 全景图** + §0.2 目录树） |
+| **字符串加密怎么工作 / 联动怎么接** | [scripts/string-enc/README.md](scripts/string-enc/README.md) → `docs/流程文档.md` §3.7 |
+| **anti-diff 怎么设计的** | [scripts/anti-diff/README.md](scripts/anti-diff/README.md) |
+| **so 段加密怎么实现的 / 要改它** | [docs/上游仓库-nox.md](docs/上游仓库-nox.md) → 改完去 `../nox` 跑 `test.sh` |
+| **还有什么没做** | [docs/待办.md](docs/待办.md) |
 | **跑一次构建**（流程、参数、验收） | [docs/流程文档.md](docs/流程文档.md) |
 | **遇到报错**（现象 → 根因 → 修法） | [docs/报错速查.md](docs/报错速查.md) |
 | **要看 so 自检报告** | [docs/发布与验证流程.md](docs/发布与验证流程.md) 的「怎么看自检报告」一节 |
@@ -52,4 +56,4 @@ RELAY_TOKEN=<token> python3 scripts/trigger_build.py app.apk \
     --sigcheck --dex2c --vmp --sign
 ```
 
-各模块含义见 [docs/项目导览.md](docs/项目导览.md)。
+各模块含义见 [docs/流程文档.md](docs/流程文档.md) §0.1 / §0.1b。
