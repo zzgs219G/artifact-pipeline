@@ -120,6 +120,21 @@ try:
           str(os.listdir(DEC)))
 
     print()
+    print('── T1b dex 自洽：文件长度 == header 的 file_size ──')
+    # ⚠️ 2026-12-22 云端产物抓到：MemoryDataStore(容量) 写出来的文件尾部带
+    #    1MB 零填充（1,048,576 B 而 file_size=8060）→ ART 按 file_size 校验
+    #    会拒。所以这里钉死「长度 == header 自报的 file_size」。
+    import struct
+    for nm in ('classes.dex', 'classes2.dex'):
+        pth = os.path.join(DEC, nm)
+        if not os.path.isfile(pth):
+            continue
+        dd = open(pth, 'rb').read()
+        fs = struct.unpack_from('<I', dd, 0x20)[0]
+        check(f'T1b {nm} 长度 == header file_size（无零填充）',
+              len(dd) == fs, f'len={len(dd)} file_size={fs}')
+
+    print()
     print('── T2 幂等（再跑一次 = 0 条）──')
     r2 = subprocess.run(ARGS, capture_output=True, text=True)
     check('T2 二次跑通（rc=0）', r2.returncode == 0, r2.stderr[-200:])
