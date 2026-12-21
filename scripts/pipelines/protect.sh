@@ -3739,6 +3739,12 @@ print(','.join(nox_only))
 fi
 
 if [[ $WANT_TRANSPILE -eq 1 ]]; then
+  # ⚠️ 打点：smali 路径下这一段（mark-native + 后面几层注入）要单独成段。
+  #    2026-12-22 云端实测：没有它，这些时间全被算进"STEP5 锁箱"那行
+  #    （表里锁箱 1.50s 偏小、后面的段偏大，段界错位）。
+  #    ⚠️ 用 if 不用 `[[ ]] && log_mark`：protect.sh 开着 set -e，
+  #       条件为假时 `&&` 链整条返回 1 → 会杀掉流水线。
+  if [[ $BYTE_LAYER -eq 0 ]]; then log_mark "STEP5 smali 各步（mark-native / loadLibrary / javacheck…）"; fi
   # ⚠️ BYTE_LAYER=1 时跳过：字节层路径已由 inject-dex-bytes.py 做完（含 loadLibrary）
   # ⚠️ 必须**在**这个 if 内部判 BYTE_LAYER，不能并到外层条件 ——
   #    外层写 `WANT_TRANSPILE -eq 1 && BYTE_LAYER -eq 0` 会让 BYTE_LAYER=1 时
