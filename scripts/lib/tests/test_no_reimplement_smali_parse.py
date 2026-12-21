@@ -91,10 +91,15 @@ for rel in TARGETS:
         for m in pat.finditer(src):
             ln = src[:m.start()].count('\n') + 1
             line = lines[ln - 1] if ln - 1 < len(lines) else ''
-            # 例外：同一行或上一行写了「刻意不」/「lib-ok」= 显式说明的偏离
+            # 例外 ①：同一行或上一行写了「刻意不」/「lib-ok」= 显式说明的偏离
             ctx = line + (lines[ln - 2] if ln >= 2 else '')
             if '刻意不' in ctx or 'lib-ok' in ctx:
                 continue
+            # 例外 ②：**已经接线**（函数体里调了 lib，只是保留旧函数名当兼容入口）
+            if what == '自己定义参数槽计数函数':
+                body = '\n'.join(lines[ln - 1:ln + 30])
+                if 'count_param_slots' in body:
+                    continue
             hits_total.append((rel, ln, what, line.strip()[:70]))
 
 # 报告（如实列出来，不是全都判红 —— 先把「有多少」说清）

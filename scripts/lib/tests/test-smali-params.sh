@@ -40,6 +40,13 @@ eq(cps('.method public static bar([[J)V'), 1, '[[J = 1 槽')
 eq(cps('.method public static copy$default(Lcom/x/TaskEntity;ILjava/lang/String;JZILjava/lang/Object;)Ljava/lang/Object;'),
    8, 'copy$default 混合 wide 形态 = 8')
 
+# ── ①b 2026-12-21 修：切参数用**找 '(' 与 ')'**，不用 `[^)]*` ──
+# 原实现在 R8 合成方法名带括号（报错十形态）时切错：`[^)]*` 会切到内层。
+# 实测这种 proto 的槽数仍是**解析不出**（参数串里含括号 → 逐字符扫描撞 ')'）
+# → 返回 None（宁缺勿滥）。这里钉住「不再切错成别的数字」。
+eq(cps('.method public static access$000(Lcom/A;->onCreate(Landroid/os/Bundle;)V)V'),
+   None, 'R8 合成名带括号 → None（不瞎算）')
+
 # ── ② 解析失败 = None(宁缺勿滥) ────────────────────────────────
 for bad in ('.method public foo(IUnparseable)V',      # 未知类型符
             '.method public foo(Lcom/x)V',            # 引用缺分号

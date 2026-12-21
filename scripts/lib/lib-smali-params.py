@@ -32,11 +32,18 @@ def count_param_slots(method_sig):
     基本类型/引用类型 1 槽,J/D 2 槽数,数组 [X 按元素类型(引用数组仍
     1 槽);非 static 方法 this 再占 1 槽。
     解析失败(签名形态异常)返回 None,调用方按"不可提升"处理(宁缺勿滥)。"""
-    m = re.search(r'\(([^)]*)\)', method_sig)
-    if not m:
+    # ⚠️ 2026-12-21 修：原来用 `\(([^)]*)\)` —— R8 合成方法名里带括号时
+    #    （报错十的形态）会切在**内层**括号上。实测：
+    #      .method public static access$000(Lcom/A;->onCreate(Landroid/os/Bundle;)V)V
+    #      `[^)]*` 匹配到 `(Lcom/A;->onCreate(Landroid/os/Bundle;` → 解析返回 None
+    #    切法与 lib-smali.parse_method_header 一致：**第一个 '(' → 最后一个 ')'**
+    #    （方法名里的嵌套括号只会出现在 '(' 之前）。
+    lp = method_sig.find('(')
+    rp = method_sig.rfind(')')
+    if lp < 0 or rp < lp:
         return None
     is_static = bool(re.search(r'\bstatic\b', method_sig))
-    args = m.group(1)
+    args = method_sig[lp + 1:rp]
     slots = 0 if is_static else 1  # 非 static:p0 = this
     i = 0
     n = len(args)

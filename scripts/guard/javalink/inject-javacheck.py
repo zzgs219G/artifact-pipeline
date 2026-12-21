@@ -39,7 +39,13 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.dirname(_HERE)))   # javalink �
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-from scripts.lib import loader as _LL, apk as _apk_common, manifest as _manifest   # noqa: E402
+from scripts.lib import (loader as _LL, apk as _apk_common, manifest as _manifest,
+                         smali as _SMALI, smali_params as _SMALI_PARAMS)   # noqa: E402
+# ⚠️ 2026-12-21：**smali 文本解析统一走 lib-smali / lib-smali-params**。
+#    本文件原先自己写了一份 `_param_words`（与 count_param_slots 逐行相同，
+#    且 J/D 少算 1 槽）+ `.registers/.locals` 正则 + `index('(')`/`rindex(')')`
+#    取 proto（R8 合成方法名带括号时会切错，报错十形态）。
+#    见 `scripts/lib/README.md` 的「先找有没有现成的」表。
 
 
 def _load_dex_capacity():
@@ -424,60 +430,60 @@ def render_hb(wrapper_desc):
 
 # ───────────────────────── 调用点注入 ─────────────────────────
 
-PARAM_RE = re.compile(r'\(([^)]*)\)')
-TYPE_WORD2 = ('J', 'D')            # long/double 占 2 个寄存器槽
-DIRECTIVE_RE = re.compile(r'^\.')
+# ⚠️ 2026-12-21：**不再自己写 smali 文本解析**（原先这里有 PARAM_RE /
+#    TYPE_WORD2 / DIRECTIVE_RE / _param_words / _method_info）。
+#    统一走 `scripts/lib/lib-smali.py` + `lib-smali-params.py`：
+#      · `.method` 头 → parse_method_header（用**第一个** '(' 切 proto；
+#        旧写法用 rindex(')') 在 R8 合成方法名带括号时会切错 —— 报错十形态）
+#      · `.registers/.locals` 那一行 → find_regs_line
+#      · 参数槽计数 → count_param_slots（J/D 算 2 槽；旧 _param_words 只算 1）
+#    见 `scripts/lib/README.md`「先找有没有现成的」表。
 
 
 def _param_words(proto):
-    """参数字数(不含 this):J/D 计 2,其余 1;数组/对象/基本类型按描述符解析。"""
-    args = PARAM_RE.search(proto).group(1)
-    words, i = 0, 0
-    while i < len(args):
-        c = args[i]
-        if c in TYPE_WORD2:
-            words += 1
-            i += 1
-        elif c == '[':
-            i += 1
-            while i < len(args) and args[i] == '[':
-                i += 1
-            if i < len(args) and args[i] == 'L':       # [L...;
-                i = args.index(';', i) + 1
-            else:
-                i += 1
-            words += 1
-        elif c == 'L':
-            i = args.index(';', i) + 1
-            words += 1
-        else:
-            i += 1
-            words += 1
-    return words
+    """参数**槽**数（不含 this）。
+
+    ⚠️ 2026-12-21：改成委托 `lib-smali-params.count_param_slots`。
+      旧实现是手写的（J/D 只算 1 槽 —— 应为 2）。
+      `count_param_slots` 的入参是 `.method` 整行或带 `(…)` 的签名都吃
+      （实测两种形态都返回同值），这里传 proto 即可。
+
+    ⚠️ 返回**不含 this**（调用方自己加 `this_words`）—— 与旧实现同语义，
+       不要改成"含 this"（两处调用点都在用它，见 p0_phys 的算法）。
+    """
+    sig = proto if proto.lstrip().startswith('.method') else '.method x' + proto
+    n = _SMALI_PARAMS.count_param_slots(sig)
+    if n is None:
+        # ⚠️ 解析不了（典型：R8 合成方法名里带括号 → proto 里含嵌套括号，
+        #    count_param_slots 的逐字符扫描会撞到 '(' → 返回 None）。
+        #    这种形态**极少**（样本里实测 0 个），与其瞎算宁可放弃该注入点。
+        #    返回负数 → 调用方 `p0_phys < 0` 分支会跳过该点（见 inject_call_site）。
+        return -1
+    # count_param_slots 对非 static 会把 this 算进去（签名前缀 `.method x`
+    # 没有 static 字样 → 视为实例方法，含 this）。这里要"不含 this"，减 1。
+    return max(n - 1, 0)
 
 
 def _method_info(lines, start_idx):
-    """解析 .method 头 → (is_static, proto, total_registers)。缺 .registers 时按 .locals 推。"""
-    header = lines[start_idx].strip()
-    is_static = re.search(r'\bstatic\b', header.split('(')[0]) is not None
-    proto = header[header.index('('):header.rindex(')') + 1]
-    arg_words = _param_words(proto)
+    """解析 .method 头 → (is_static, proto, total_registers)。
+
+    2026-12-21 改：走 lib。
+      · 头解析      `_SMALI.parse_method_header`（拿 name/proto/is_static）
+      · regs 那一行 `_SMALI.find_regs_line`（跳过 .line/.param 等伪指令）
+      · 参数槽      `_SMALI_PARAMS.count_param_slots`
+    """
+    h = _SMALI.parse_method_header(lines[start_idx].strip())
+    if h is None:
+        raise SystemExit(f'❌ 不是 .method 行：{lines[start_idx]!r}')
+    is_static, proto = h['is_static'], h['proto']
     this_words = 0 if is_static else 1
-    total = None
-    for i in range(start_idx + 1, len(lines)):
-        s = lines[i].strip()
-        if s.startswith('.end method'):
-            break
-        m = re.match(r'^\.registers\s+(\d+)', s)
-        if m:
-            total = int(m.group(1))
-            break
-        m = re.match(r'^\.locals\s+(\d+)', s)
-        if m:
-            total = int(m.group(1)) + arg_words + this_words
-            break
-    if total is None:
+    arg_words = _param_words(proto)
+    r = _SMALI.find_regs_line(lines, start_idx + 1)
+    if r is None:
         total = arg_words + this_words          # smali 缺省 .locals 0
+    else:
+        _ln, kind, n = r
+        total = n if kind == 'registers' else n + arg_words + this_words
     return is_static, proto, total
 
 

@@ -401,6 +401,54 @@ os.unlink(path)
 PY
 PASS=$((PASS + 1))
 
+echo "[5c] smali 文本解析已接 lib-smali（2026-12-21 接线回归）"
+# 原先 inject-javacheck 自己写了 _param_words / .locals 正则 / index('(') 取
+# proto（见 scripts/lib/README.md「先找有没有现成的」表）。接线后这些行为
+# 由 lib 决定 —— 这里钉住「不再回退到手写版」的判据 + 两处行为差异。
+python3 - "$JL/inject-javacheck.py" <<'PY'
+import importlib.util, inspect, sys
+spec = importlib.util.spec_from_file_location('ij', sys.argv[1])
+ij = importlib.util.module_from_spec(spec); spec.loader.exec_module(ij)
+
+# ① J/D 占 2 槽（旧手写实现只算 1 —— 这次接线顺手修的 bug）
+assert ij._param_words('(IJ)V') == 3, ij._param_words('(IJ)V')
+assert ij._param_words('(JD)V') == 4, ij._param_words('(JD)V')
+assert ij._param_words('()V') == 0
+assert ij._param_words('(Landroid/os/Bundle;)V') == 1
+assert ij._param_words('(BBBBCCCC)V') == 8
+print('  ✅ _param_words: J/D 占 2 槽（旧手写版算 1 —— 已修）')
+
+# ② .method 头走 lib-smali.parse_method_header（用第一个 '(' 切 proto）
+lines = ['.method public static access$000(Lcom/A;->onCreate(Landroid/os/Bundle;)V)V',
+         '    .locals 1', '    return-void', '.end method']
+is_static, proto, total = ij._method_info(lines, 0)
+assert proto == '(Lcom/A;->onCreate(Landroid/os/Bundle;)V)V', proto
+assert is_static is True
+# ⚠️ R8 合成方法名里带括号 → 参数槽算不出（count_param_slots 返回 None）
+#    → _param_words 返回 -1 → 调用方 `p0_phys < 0` 分支会**跳过该注入点**。
+#    诚实：这种形态极少（样本实测 0 个），宁可放弃该点也不瞎算。
+assert ij._param_words(proto) == -1, ij._param_words(proto)
+print('  ✅ _method_info: R8 带括号方法名 proto 切对；参数槽算不出 → 返回 -1（跳过该点）')
+
+# ③ _method_info 的 total 语义没变（.locals N -> N + 参数槽 + this）
+lines2 = ['.method public onCreate(Landroid/os/Bundle;)V', '    .locals 2',
+          '    return-void', '.end method']
+assert ij._method_info(lines2, 0) == (False, '(Landroid/os/Bundle;)V', 4)
+lines3 = ['.method public onCreate(Landroid/os/Bundle;)V', '    .registers 9',
+          '    return-void', '.end method']
+assert ij._method_info(lines3, 0)[2] == 9, ij._method_info(lines3, 0)
+print('  ✅ _method_info: total = .registers N / .locals + 参数槽 + this（语义不变）')
+
+# ④ 单一真相：必须委托 lib，不许又写回手写版
+assert '_SMALI_PARAMS.count_param_slots' in inspect.getsource(ij._param_words), \
+    '自写了参数槽计数（回退了）'
+assert '_SMALI.parse_method_header' in inspect.getsource(ij._method_info), \
+    '自写了 .method 头解析（回退了）'
+assert '_SMALI.find_regs_line' in inspect.getsource(ij._method_info), \
+    '自写了 .registers/.locals 正则（回退了）'
+print('  ✅ 委托 lib-smali / lib-smali-params（不是手写）')
+PY
+
 echo "[6/11] 幂等(重跑零改动)"
 H1=$(find "$T/app" -type f -exec md5sum {} \; | sort | md5sum)
 python3 "$JL/inject-javacheck.py" "$T/app" --wrapper-name 'Lcom/test/jc/NativeGuard;'
