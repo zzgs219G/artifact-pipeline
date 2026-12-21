@@ -474,7 +474,9 @@ ndk_build() {
     export CCACHE_BASEDIR="${CCACHE_BASEDIR:-$project}"
     export CCACHE_NOHASHDIR=1
     mkdir -p "$CCACHE_DIR" 2>/dev/null || true
-    echo "  [ndk] ccache 已启用（$NDK_CCACHE，dir=$CCACHE_DIR）"
+    # 打 BASEDIR 的**实际值** —— 云端排查时这条是唯一能看出「到底设对没」的线
+    # （BASEDIR 错一位就是全 miss，而且日志里其它地方看不出来）。
+    echo "  [ndk] ccache 已启用（$NDK_CCACHE，dir=$CCACHE_DIR，basedir=$CCACHE_BASEDIR）"
   fi
   PATH="$ANDROID_NDK_HOME:$PATH" ndk-build -j"$(nproc)" -C "$project"
   _ndk_rc=$?
