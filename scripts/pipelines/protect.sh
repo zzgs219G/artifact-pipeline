@@ -3908,7 +3908,10 @@ fi
 
 
 # ── 字符串加密（dex 层，与 so 无关；必须在 mark-native 之后） ──────
-log_mark "STEP5 字符串加密"
+# ⚠️ 打点必须**条件化**（2026-12-22 云端实测）：无条件打点的话，没勾
+#    stringenc 的构建也会冒出一行「STEP5 字符串加密 0.14s」——
+#    那 0.14s 其实是它后面 mark-native/注入的时间。段名对了才看得出钱花在哪。
+if [[ $WANT_STRINGENC -eq 1 ]]; then log_mark "STEP5 字符串加密"; fi
 # 放在 native 化之后的原因:被 dex2c 抽走的方法此时已是 native 壳、没有方法体,
 # 字符串加密自然扫不到它们(省体积);同时用 compiled_methods.txt 做精确跳过,
 # 避免 dcc 与 mark-native 之间的时序差异导致误加密(报错十三式的布局假设错误)。
