@@ -1712,12 +1712,15 @@ jobs:
       #   本机同工程 `ndk-build` 全程 0.2s ⇒ CI 14.4s 主要是 runner IO 慢。
       #
       # ⚠️ runner 镜像**没预装 ccache**（Ubuntu 2404 的 apt 包清单里没有）→
-      #    得 apt-get install。只在 code 改动时才装（scope 过滤）。
+      #    得 apt-get install。
       # ⚠️ key：带 guard src + nox.zip 的 hash —— 源码变了 key 就变（否则
       #    会用旧缓存去编新源码 = 更糟）。restore-keys 兜底拿旧缓存（ccache
       #    自己按内容 hash，多余条目只是浪费空间）。
+      # ⚠️ protect job 里**没有 `id: scope`**（那个 paths-filter 只在 test job 有）→
+      #    这里**不能**写 `if: steps.scope.outputs.code == 'true'`
+      #    （条件恒假 → 两个 step 被静默跳过 → ccache 永远装不上，实测踩过：
+      #      第一次构建的日志里完全没有「ccache 已启用」那行）。
       - name: 安装 ccache（NDK 编译缓存）
-        if: steps.scope.outputs.code == 'true'
         run: |
           set -o pipefail
           if command -v ccache >/dev/null 2>&1; then
@@ -1729,7 +1732,6 @@ jobs:
           fi
 
       - name: 缓存 ccache（NDK 编译产物）
-        if: steps.scope.outputs.code == 'true'
         uses: actions/cache@v4
         with:
           path: ~/.ccache
