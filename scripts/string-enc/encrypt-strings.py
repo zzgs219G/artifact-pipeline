@@ -1230,6 +1230,32 @@ def read_app_package_name(decompiled_dir: str):
     return m.group(1) if m else None
 
 
+def _find_clinit_locals(text):
+    """在 `<clinit>` 方法体里找 `.locals N` 那一行。
+
+    返回 (行号, 缩进, N) 或 None。
+
+    2026-12-21：原来各调用点用一个复合正则一次抓三段
+    （.method 头 + 缩进 + .locals 数字）—— 那是 smali 文本解析，走 lib：
+      · `.method` 头 → `lib-smali.iter_methods` + `parse_method_header`
+      · `.locals` 行 → `lib-smali.find_regs_line`
+    """
+    lines = text.split('\n')
+    for m, body_start, body_end in _LIB_SMALI.iter_methods(text):
+        h = _LIB_SMALI.parse_method_header(m.group(0))
+        if not h or h['name'] != '<clinit>':
+            continue
+        # iter_methods 给的是字符偏移 → 换成行号
+        hdr_ln = text[:m.start()].count('\n')
+        r = _LIB_SMALI.find_regs_line(lines, hdr_ln + 1)
+        if r is None or r[1] != 'locals':
+            return None
+        ln, _kind, nlocals = r
+        indent = lines[ln][:len(lines[ln]) - len(lines[ln].lstrip())]
+        return ln, indent, nlocals
+    return None
+
+
 def _inject_loadlib_into_stub_clinit(stub_smali: str, work_dir: str) -> str:
     """在桩的 <clinit> 最前面插入 System.loadLibrary("nc")。
 
@@ -1263,22 +1289,24 @@ def _inject_loadlib_into_stub_clinit(stub_smali: str, work_dir: str) -> str:
     if 'loadLibrary' in stub_smali:
         return stub_smali
 
-    clinit_re = re.compile(
-        r'(\.method static constructor <clinit>\(\)V\s*\n)([ \t]*)\.locals\s+(\d+)')
-    m = clinit_re.search(stub_smali)
-    if not m:
+    # ⚠️ 2026-12-21：找 `.locals` 那一行走 lib-smali（原来一个复合正则把
+    #    「.method 头 + 缩进 + .locals 数字」三段一起抓 —— 那是 smali
+    #    文本解析，不该在这里再写一份）。
+    hit = _find_clinit_locals(stub_smali)
+    if hit is None:
         return stub_smali
-
-    nlocals = int(m.group(3))
+    _ln, indent, nlocals = hit
     need = max(nlocals, 1)   # 只需 v0 放 "nc" 字符串
-
+    lines = stub_smali.split('\n')
+    lines[_ln] = indent + f'.locals {need}'
     inject = (
-        f'{m.group(1)}{m.group(2)}.locals {need}\n\n'
-        f'{m.group(2)}const-string v0, "nc"\n\n'
-        f'{m.group(2)}invoke-static {{v0}}, Ljava/lang/System;'
-        f'->loadLibrary(Ljava/lang/String;)V\n\n'
+        f'{indent}const-string v0, "nc"',
+        f'{indent}invoke-static {{v0}}, Ljava/lang/System;'
+        f'->loadLibrary(Ljava/lang/String;)V',
+        '',
     )
-    return stub_smali[:m.start()] + inject + stub_smali[m.end():]
+    lines[_ln + 1:_ln + 1] = list(inject)
+    return '\n'.join(lines)
 
 
 def _patch_stub_seed_from_shell(stub_smali: str, shell_jni_desc: str,
@@ -1310,13 +1338,12 @@ def _patch_stub_seed_from_shell(stub_smali: str, shell_jni_desc: str,
         r'\1.field private static SEED:J', content, count=1)
 
     # 2) <clinit> 最前插 gseed 调用
-    clinit_re = re.compile(
-        r'(\.method static constructor <clinit>\(\)V\s*\n)([ \t]*)\.locals\s+(\d+)')
-    m = clinit_re.search(content)
-    if not m:
+    # ⚠️ 2026-12-21：找 .locals 行走 lib-smali（_find_clinit_locals）
+    hit = _find_clinit_locals(content)
+    if hit is None:
         # 没有 <clinit> → 不擅自造一个（桩骨架必定有，缺了说明骨架变了）
         return stub_smali
-    nlocals = int(m.group(3))
+    _ln, _indent, nlocals = hit
     # 需要 2 个 wide 寄存器（v0/v1）；不够就抬 .locals
     need = max(nlocals, 2)
     # ⚠️ 本函数【只负责 SEED 从壳取】，不负责 so 加载 ——
@@ -1324,13 +1351,16 @@ def _patch_stub_seed_from_shell(stub_smali: str, shell_jni_desc: str,
     #   （那是 native 方法能跑的前提，与"SEED 藏不藏"无关）。
     #   历史 bug：这两件事曾绑在一起，只有开 --stub-seed-from-shell 才插
     #   loadLibrary → 不开就闪退。现已解耦。
+    lines = content.split('\n')
+    lines[_ln] = _indent + f'.locals {need}'
     inject = (
-        f'{m.group(1)}{m.group(2)}.locals {need}\n\n'
-        f'{m.group(2)}invoke-static {{}}, {shell_jni_desc}->gseed()J\n\n'
-        f'{m.group(2)}move-result-wide v0\n\n'
-        f'{m.group(2)}sput-wide v0, {STUB_DESC}->SEED:J\n'
+        f'{_indent}invoke-static {{}}, {shell_jni_desc}->gseed()J',
+        f'{_indent}move-result-wide v0',
+        f'{_indent}sput-wide v0, {STUB_DESC}->SEED:J',
+        '',
     )
-    content = content[:m.start()] + inject + content[m.end():]
+    lines[_ln + 1:_ln + 1] = list(inject)
+    content = '\n'.join(lines)
 
     out = os.path.join(work_dir, 'StubFromShell.smali')
     with open(out, 'w', encoding='utf-8') as fp:

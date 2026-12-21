@@ -55,7 +55,9 @@ expect = {
     # ⚠️ smali 里**没有** SMALI_DIR_RE —— 那条纪律写得很清楚：
     #    lib-smali 只放「smali 文本结构」，不放「目录/文件定位」（那是 apk 的职责）
     'smali': ['parse_method_header', 'find_regs_line', 'iter_methods',
-              'method_body_range', 'class_desc_to_rel'],
+              'method_body_range', 'class_desc_to_rel',
+              # 2026-12-21 新增的「改」API（此前「读」有库、「改」没有）
+              'set_regs_n', 'bump_locals'],
     'apk': ['SMALI_DIR_RE', 'iter_smali_dirs', 'find_smali_file',
             'smali_dir_to_dex_name', 'read_manifest_text', 'ensure_dcc_dir'],
     'loader': ['import_by_path', 'import_by_relpath', 'repo_root_from'],

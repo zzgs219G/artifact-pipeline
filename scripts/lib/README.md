@@ -21,6 +21,7 @@
 | 找 `.registers N` / `.locals N` 那一行 | `lib-smali.find_regs_line(lines, start)` | `re.match(r'^\.locals\s+(\d+)')` |
 | 数参数占多少寄存器槽（J/D 占 2，this 占 1） | `lib-smali-params.count_param_slots(sig)` | 自己写 `_param_words` / `_count_param_regs` |
 | 找方法体的行范围（`.method` → `.end method`） | `lib-smali.method_body_range(text, hdr)` | 手写循环找 `.end method` |
+| **改 `.locals N` 的数字**（如 0→4 让 v0..v3 可用） | `lib-smali.bump_locals(line, 4)` → `(新行, 是否改)`；或 `set_regs_n(line, n)` | `re.sub(r'^\s*\.locals\s+\d+', …)` |
 | 枚举一个 smali 文件里的所有方法 | `lib-smali.iter_methods(text)` | 手写 `for` + `startswith('.method')` |
 | 找某个类的 `.smali` 文件（含多 dex 目录） | `apk-common.find_smali_file(dir, desc)` | 遍历 `smali*/` 目录 |
 | 枚举全部 smali 目录 / 目录名 ↔ dex 名 | `apk-common.iter_smali_dirs` / `smali_dir_to_dex_name` | `SMALI_DIR_RE` 副本 |

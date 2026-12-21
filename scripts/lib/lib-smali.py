@@ -226,3 +226,41 @@ def normalize_class_desc(name: str) -> str:
     if name.startswith('L'):
         return name + ';'
     return 'L' + name.replace('.', '/') + ';'
+
+
+def set_regs_n(line: str, n: int) -> str:
+    """把 `.locals N` / `.registers N` 这一行的数字改成 [n]，返回新行。
+
+    保留原行的缩进与指令名。**不是** regs 行 → 原样返回（不抛）。
+
+    ⚠️ 为什么要有这个 API（2026-12-21）：此前「改 `.locals` 数字」在
+       `anti-diff.py`（一个 re.sub 改数字）与
+       `encrypt-strings.py`（`clinit_re` 组合正则）各写了一份 ——
+       `.locals 3` vs `.locals 30` 的**整行锚定**这个坑（见 REGS_RE 的注释）
+       只该有一处。
+
+    ⚠️ 只改数字，**不改** `.locals` ↔ `.registers` 的 kind ——
+       两者语义不同（一个含参数区、一个不含），换 kind 是算法问题不是格式化。
+    """
+    m = REGS_RE.match(line)
+    if not m:
+        return line
+    return re.sub(r'(\d+)', str(n), line, count=1)
+
+
+def bump_locals(line: str, minimum: int) -> tuple:
+    """`.locals N` 不足 [minimum] 就抬到 [minimum]。返回 (新行, 是否改了)。
+
+    ⚠️ `.registers` 形态**不动** —— 那表示参数在低端，平移不可行
+       （anti-diff 的「报错三十四」门槛）。返回 (原行, False)。
+
+    用途：anti-diff 的变换 C/D 需要 v0..v3 存在（`.locals` ≥ 4）；
+    见 `anti-diff.py` 的同名语义。
+    """
+    m = REGS_RE.match(line)
+    if not m or m.group('kind') != 'locals':
+        return line, False
+    cur = int(m.group('n'))
+    if cur >= minimum:
+        return line, False
+    return set_regs_n(line, minimum), True

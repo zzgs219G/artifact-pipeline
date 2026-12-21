@@ -107,6 +107,26 @@ body3 = ['', '    const/4 v0, 0x0', '    .locals 3']
 r3 = M.find_regs_line(body3)
 check('先遇到真指令 → None（畸形方法）', r3 is None, str(r3))
 
+print('\n═══ 4b. set_regs_n / bump_locals（2026-12-21 新增的「改」API）═══')
+# 为什么要有：`改 .locals 数字` 曾在 anti-diff / encrypt-strings 各写一份
+# （.locals 3 vs .locals 30 的整行锚定坑只该有一处）。
+check('set_regs_n 改 .locals 的数字', M.set_regs_n('    .locals 2', 4) == '    .locals 4')
+check('set_regs_n 保留缩进', M.set_regs_n('  .locals 2', 4).startswith('  '))
+check('set_regs_n 也改 .registers', M.set_regs_n('    .registers 9', 4) == '    .registers 4')
+check('set_regs_n 非 regs 行原样返回', M.set_regs_n('    const/4 v0, 0', 4) == '    const/4 v0, 0')
+check('set_regs_n 不改指令里的数字（只改那一刻的 N）',
+      M.set_regs_n('    .locals 3', 10) == '    .locals 10')
+
+check('bump_locals：不足就抬（.locals 2 → 4）',
+      M.bump_locals('    .locals 2', 4) == ('    .locals 4', True))
+check('bump_locals：已够不动', M.bump_locals('    .locals 5', 4) == ('    .locals 5', False))
+check('bump_locals：.registers 形态不动（参数在低端，不可平移）',
+      M.bump_locals('    .registers 2', 4) == ('    .registers 2', False))
+check('bump_locals：非 regs 行不动', M.bump_locals('    return-void', 4)
+      == ('    return-void', False))
+check('bump_locals：.locals 12 与 .locals 1 不混（整行锚定）',
+      M.bump_locals('    .locals 12', 4) == ('    .locals 12', False))
+
 print('\n═══ 5. method_body_range / iter_methods ═══')
 text = '''.class public Lcom/t/A;
 .super Ljava/lang/Object;

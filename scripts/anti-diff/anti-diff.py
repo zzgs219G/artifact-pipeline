@@ -129,7 +129,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.dirname(os.path.dirname(_HERE))          # scripts/anti-diff → 仓库根
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
-from scripts.lib import loader as _LL   # noqa: E402
+from scripts.lib import loader as _LL, smali as _SMALI   # noqa: E402
 
 
 # 依赖加载统一走 scripts/lib/lib-loader.py（2026-12-10 去重：
@@ -740,7 +740,14 @@ def _bump_locals(method_lines, method_sig=None):
             # 引用了不存在的局部寄存器之外的怪形态,保守:vN 引用存在
             # 且编号 < N 的,提升后依然安全,因为 vN 编号不变)
             out = list(method_lines)
-            out[i] = re.sub(r'^(\s*\.locals\s+)\d+', r'\g<1>4', ln)
+            # ⚠️ 2026-12-21：改数字走 lib-smali.bump_locals（`.locals 3` vs
+            #    `.locals 30` 的整行锚定坑只该有一处）。
+            #    bump_locals 对 `.registers` / 非 regs 行返回原行 + False
+            #    （比 set_regs_n 安全 —— 它只动 `.locals`）。
+            new_ln, changed = _SMALI.bump_locals(ln, 4)
+            if not changed:
+                return method_lines, False
+            out[i] = new_ln
             return out, True
         if s.startswith('.registers'):
             return method_lines, False
