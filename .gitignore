@@ -94,3 +94,6 @@ scripts/lib/libzipformat.so
 # 内容 = src/lib.rs+Cargo.toml+Cargo.lock 的 sha256；与 .so 一起进 CI cache。
 # ⚠️ 与 .so 一样不进 git（改源码后必须重编才能更新它）。
 scripts/*/*.so.stamp
+
+# git commit -F 用的临时 message 文件（2026-12-22 踩过：`git add -A` 把它一起提交了）
+.cm
