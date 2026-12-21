@@ -113,7 +113,7 @@ public final class StringEncBridge {
         }
         if ("enum".equals(mode)) {
             if (sitesPath == null) fail("--mode enum 需要 --sites <输出路径>");
-            enumSites(dex, sitesPath);
+            enumSites(dex, sitesPath, stubDesc == null ? "" : stubDesc + "->");
             return;
         }
         if (!"apply".equals(mode)) fail("--mode 只支持 enum / apply，收到 " + mode);
@@ -132,7 +132,7 @@ public final class StringEncBridge {
      * 为什么带**指令下标**：apply 时用它精确定位（同一方法里可能有多个
      * 字面量相同的 const-string，按下标才不会改错）。
      */
-    private static void enumSites(String dexPath, String sitesPath) throws Exception {
+    private static void enumSites(String dexPath, String sitesPath, String stubDescPrefix) throws Exception {
         DexBackedDexFile f = new DexBackedDexFile(Opcodes.getDefault(),
             Files.readAllBytes(new File(dexPath).toPath()));
         StringBuilder sb = new StringBuilder(1 << 20);
@@ -141,18 +141,35 @@ public final class StringEncBridge {
             for (Method m : c.getMethods()) {
                 MethodImplementation mi = m.getImplementation();
                 if (mi == null) continue;
+                java.util.List<Instruction> insns = new java.util.ArrayList<Instruction>();
+                for (Instruction ins : mi.getInstructions()) insns.add(ins);
                 int idx = 0;
-                for (Instruction ins : mi.getInstructions()) {
+                for (Instruction ins : insns) {
                     com.android.tools.smali.dexlib2.Opcode oc = ins.getOpcode();
                     if (oc == com.android.tools.smali.dexlib2.Opcode.CONST_STRING
                         || oc == com.android.tools.smali.dexlib2.Opcode.CONST_STRING_JUMBO) {
                         String lit = ((StringReference)
                             ((ReferenceInstruction) ins).getReference()).getString();
+                        // ⚠️ 幂等判据（字节层没有 smali 的 CLASS_MARK 注释）：
+                        //    「下一条是 invoke-static(*), <stub>->d」→ 这个点已加密过。
+                        //    与 smali 路径的「逐行前瞻」判据同义（见
+                        //    encrypt-strings.py 的 `if li < n_lines and STUB_DESC...`）。
+                        boolean already = false;
+                        if (idx + 1 < insns.size()) {
+                            Instruction nx = insns.get(idx + 1);
+                            if (nx.getOpcode().name.startsWith("invoke-static")
+                                && nx instanceof ReferenceInstruction) {
+                                String r = String.valueOf(
+                                    ((ReferenceInstruction) nx).getReference());
+                                if (r.startsWith(stubDescPrefix)) already = true;
+                            }
+                        }
                         sb.append(c.getType()).append('\t')
                           .append(m.getName()).append('\t')
                           .append(protoOf(m)).append('\t')
                           .append(idx).append('\t')
-                          .append(b64(lit)).append('\n');
+                          .append(b64(lit)).append('\t')
+                          .append(already ? "1" : "0").append('\n');
                         n++;
                     }
                     idx++;

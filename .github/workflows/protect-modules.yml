@@ -763,6 +763,13 @@ jobs:
         if: steps.scope.outputs.code == 'true'
         run: bash scripts/string-enc/tests/test-cstrdec-e2e.sh
 
+      # 字符串加密的**字节层**路径（2026-12-22）：`--dex-mode` 直接改
+      # classes*.dex，不反汇编 → 省 apktool 往返（实测 4.9s vs 13.5s）。
+      # 这套钉的是三处会**静默失效**的点：加密生效 / 幂等 / **分支偏移**。
+      - name: 字符串加密字节层（--dex-mode，9 断言，需 java）
+        if: steps.scope.outputs.code == 'true'
+        run: python3 scripts/string-enc/tests/test-dex-mode.py
+
       # ── 第三批（2026-11-01）：so 层与签名校验，需要 nox 源码 / clang ──
       # 这批覆盖 Bug 1 那类"so 侧缺实现导致装机闪退"的事故面，
       # 也是历史上唯一靠真机才能发现的地方 —— 现在至少有宿主端断言兜底。
