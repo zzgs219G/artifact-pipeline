@@ -444,5 +444,35 @@ ndk_build() {
   fi
 
   ndk_require
+  # ── ccache（2026-12-22，用户：「当然」）─────────────────────────────
+  # 为什么：云端出包 STEP4 里 36 个 Compile 单元**每次都重编**（runner 是新的，
+  # obj/ 不留）。实测（run 50842864864，Azure eastus2）：
+  #     启动 + mk 求值 7.86s | Compile 1.61s | 链接 4.03s | install 0.84s
+  #   Compile 只占 11% —— 所以 ccache 的天花板就是那 1.61s（不是 14s）。
+  #   ⚠️ 别再对这个数字有更大期待：本机同工程 `ndk-build` 全程 0.2s，
+  #      CI 14.4s ⇒ 主要差在 runner 的 IO/冷缓存，不是我们能改的。
+  #
+  # 判据：`NDK_CCACHE` 是 ndk-build 的官方开关（它把 CC/CXX 换成 ccache 包装）。
+  # 实测（本地 Termux + NDK r29，15 TU × 2 ABI）：
+  #     首跑 1.78s → 二跑 0.52s；**34/34 全命中（100% direct hit）**
+  #     `CCACHE_BASEDIR` 必须设（**跨工程路径**也能命中 —— 实测把工程搬走后仍命中）
+  #     `CCACHE_NOHASHDIR=1` 让不同的 build dir 路径不影响 hash
+  #
+  # ⚠️ **只在 ccache 真的存在时才开** —— 否则 ndk-build 会去 exec 一个不存在的
+  #    NDK_CCACHE，报 `ccache: not found` → 整条构建红。
+  if command -v ccache >/dev/null 2>&1 && [[ -z "${NDK_CCACHE:-}" ]]; then
+    export NDK_CCACHE="$(command -v ccache)"
+    export CCACHE_DIR="${CCACHE_DIR:-$HOME/.ccache}"
+    # CCACHE_BASEDIR 指到仓库根（工程在 $WORK/project 下，是随机 tmp 路径）
+    # ⚠️ BASEDIR 必须是**工程根的祖先** —— 工程在 `$WORK/project`（随机
+    #    `/tmp/tmp.XXXX`），与 `$ROOT` 没有共同前缀。实测：
+    #      BASEDIR=$ROOT（不在工程之上）→ miss
+    #      BASEDIR=/                      → **34/34 全命中**
+    #      （把工程整个拷到另一个路径后再跑，仍然 34/34 命中 ⇒ 跨 run 也能用）
+    export CCACHE_BASEDIR="${CCACHE_BASEDIR:-/}"
+    export CCACHE_NOHASHDIR=1
+    mkdir -p "$CCACHE_DIR" 2>/dev/null || true
+    echo "  [ndk] ccache 已启用（$NDK_CCACHE，dir=$CCACHE_DIR）"
+  fi
   PATH="$ANDROID_NDK_HOME:$PATH" ndk-build -j"$(nproc)" -C "$project"
 }
