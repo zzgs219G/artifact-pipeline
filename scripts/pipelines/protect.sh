@@ -1786,8 +1786,52 @@ else
   LINK_APK="$IN_APK"
 fi
 
+# ── 前置轮：把 javacheck 的调用点**插在 dex2c 之前**（2026-12-21）────
+#
+# 为什么：dex2c 先把 `MainActivity.onCreate` 的代码抽成 C，然后 MarkNative
+# 把它变成 native 壳（**方法体被丢掉**）→ 之后 javacheck 想往 onCreate 头上
+# 插 `invoke-static {p0}` 就没方法体可插了（实测日志「onCreate 头插跳过」）。
+#
+# 实测（2026-12-21）：「先插桩再 dex2c」**可行** —— 插了 javacheck 调用点的
+# `onCreate` 被 dex2c 正常转译，转出的 C 里**保留**了那条调用：
+#     D2C_RESOLVE_STATIC_METHOD(clz, mid, "com/xixin/box/NativeGuard", "c", "...");
+# 这样 Java 层判决就搬进了 dex2c 转出的 native 方法里。
+#
+# ⚠️ **只前置 javacheck**：实测「插了第③层（registers_size+1 + move-object）」
+#    的 onCreate 会让 dex2c 崩 `KeyError: 244 @ visit_condz_expression`。
+#
+# ⚠️ dex2c 要吃「.apk 后缀的 zip」→ 用 `dexpack.py` 把「dex + manifest」
+#    重打一下（0.04s，ZIP_STORED），**不用** apktool b（1.1s）。
+#    实测与吃完整 APK 的产物逐字节一致（3 组 A/B）。
+#
+# ⚠️ 只在 **BYTE_LAYER=1 且 WANT_SIGCHECK=1** 时做 —— smali 路径（`-r` 反汇编）
+#    那边 javacheck 走的是 smali 注入（`_stage_javacheck`），不涉及这个问题。
+JC_PRE_WRAPPER=""
+if [[ $BYTE_LAYER -eq 1 && $WANT_SIGCHECK -eq 1 ]]; then
+    log_info "前置轮：先把 javacheck 的调用点插到 dex2c 之前（否则 onCreate 变 native 壳后插不进去）"
+    # ① 解包（-r -s，与 STEP5 同一套参数）→ $WORK/jcpre
+    repack_unpack "$WORK/jcpre" "$IN_APK"
+    # ② 只插 javacheck（3 个类 → classes2.dex + onCreate 调用点）
+    python3 "$ROOT/scripts/inject/inject-dex-bytes.py" "$WORK/jcpre" \
+      --javacheck-only --so-name nc \
+      --wrapper-out "$WORK/jc_wrapper.txt" \
+      || { log_err "前置轮 javacheck 注入失败"; exit 1; }
+    JC_PRE_WRAPPER="$(cat "$WORK/jc_wrapper.txt")"
+    # ③ 用 dexpack 重打成 .apk（dex + manifest，0.04s）→ 给 dex2c 吃
+    python3 "$ROOT/scripts/repack/dexpack.py" "$WORK/jcpre" "$WORK/jc-pre.apk" \
+      || { log_err "前置轮 dexpack 失败"; exit 1; }
+fi
+
 if [[ $WANT_ENGINE -eq 1 ]]; then
-  _stage_dex2c_transpile
+  if [[ $LINK_STUB -eq 1 ]]; then
+    _stage_dex2c_transpile   # stringenc 前置轮已在上面把 LINK_APK 换了
+  elif [[ -n "$JC_PRE_WRAPPER" ]]; then
+    # 前置轮：dex2c 吃 $WORK/jc-pre.apk（而不是 IN_APK）
+    LINK_APK="$WORK/jc-pre.apk"
+    _stage_dex2c_transpile
+  else
+    _stage_dex2c_transpile
+  fi
 fi
 
 # ── STEP 3: 组装 NDK 工程 → 编译 libnc.so ───────────────────────────
@@ -2898,7 +2942,19 @@ if [[ $LINK_STUB -eq 1 ]]; then
 fi
 
 log_step 5 6 "解包注入重打包"
-repack_unpack "$WORK/decompiled" "$STEP5_APK"
+
+# ⚠️ 2026-12-21：前置轮（javacheck）**已经解过包了**（`$WORK/jcpre`）——
+#    直接**复用**它，不再解包第二次（用户问的「解包两次」问题）。
+#    ⚠️ 但前置轮那份已经把 javacheck 的调用点插进去了（`classes.dex` 里已有
+#       `invoke-static {p0}, NativeGuard->c`）→ 下面的字节层注入要传
+#       `--jcp-reuse` 告诉它「javacheck 已插，别再插一遍」。
+if [[ -n "$JC_PRE_WRAPPER" && -d "$WORK/jcpre" ]]; then
+  rm -rf "$WORK/decompiled"
+  mv "$WORK/jcpre" "$WORK/decompiled"
+  echo "♻️ 复用前置轮的解包目录（不重新解包）"
+else
+  repack_unpack "$WORK/decompiled" "$STEP5_APK"
+fi
 
 # ── 字节层路径（BYTE_LAYER=1）：一次做完 4 个 smali 步骤 ──────────────
 #
@@ -2923,6 +2979,11 @@ if [[ $BYTE_LAYER -eq 1 ]]; then
   [[ "$NC_LOADLIB" == "1" ]] || _bd_args+=(--no-loadlib)
   [[ "$NC_DIRECT_LOAD" == "1" ]] || _bd_args+=(--no-direct)
   [[ "$NC_PROVIDER_LOAD" == "1" ]] || _bd_args+=(--no-provider)
+  if [[ -n "$JC_PRE_WRAPPER" ]]; then
+    # 前置轮已插 javacheck（三 个类 + 调用点）→ 这里**跳过** javacheck，
+    # 并指定同一个 wrapper 名字（否则可能算出另一个名）。
+    _bd_args+=(--no-javacheck --wrapper "$JC_PRE_WRAPPER")
+  fi
   python3 "$ROOT/scripts/inject/inject-dex-bytes.py" "$WORK/decompiled" \
     --compiled "$WORK/project/jni/nc/compiled_methods.txt" --so-name nc \
     "${_bd_args[@]}"

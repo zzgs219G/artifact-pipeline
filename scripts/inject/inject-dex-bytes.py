@@ -96,6 +96,20 @@ def main():
     want_loadlib = True          # 对应 NC_LOADLIB（第①层）
     want_direct = True           # 对应 NC_DIRECT_LOAD（第③层）
     want_provider = True         # 对应 NC_PROVIDER_LOAD（第④层）
+    # ── 前置轮模式（「先插桩再 dex2c」，2026-12-21）──────────────────
+    # `--javacheck-only`：**只**做 javacheck（判 3 个类 + 插调用点），
+    # 不标 native、不插 loadLibrary/第③层/第④层。
+    # 为什么：把 javacheck 的调用点插在 dex2c **之前**，它就会被 dex2c 一起
+    # 转译进 native 方法（实测可行，C 里保留 `NativeGuard.c` 调用）。
+    # 这样就绕开了「dex2c 先把 onCreate 抽走 → MarkNative 变 native 壳 →
+    # 没方法体 → javacheck 插不进去」。
+    # ⚠️ **只**能前置 javacheck：实测「插了第③层（registers_size+1 +
+    #    move-object）的 onCreate」会让 dex2c 崩 `KeyError: 244`。
+    javacheck_only = False
+    # `--wrapper <desc>`：**固定** wrapper 类名（前置轮生成它是哪份、STEP5 要
+    # 用同一份）。不给就按 `pick_wrapper_name` 自适应（两次调可能不一样）。
+    wrapper_fixed = None
+    wrapper_out = None   # 把算出来的 wrapper 名字写到这个文件（给 STEP5 复用）
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -105,6 +119,12 @@ def main():
             so_name = argv[i + 1]; i += 2
         elif a == '--apk':
             apk = argv[i + 1]; i += 2
+        elif a == '--javacheck-only':
+            javacheck_only = True; i += 1
+        elif a == '--wrapper':
+            wrapper_fixed = argv[i + 1]; i += 2
+        elif a == '--wrapper-out':
+            wrapper_out = argv[i + 1]; i += 2
         elif a == '--no-javacheck':
             want_javacheck = False; i += 1
         elif a == '--no-loadlib':
@@ -136,10 +156,58 @@ def main():
               file=sys.stderr)
         return 2
 
-    # ── 1. 渲染 5 个注入类 + 汇编成 classes2.dex ────────────────────
-    wrapper = jc.pick_wrapper_name(
+    # ── 1. 渲染注入类 + 汇编成 classes2.dex ─────────────────────────
+    #
+    # ⚠️ `--wrapper` 给了就用它（前置轮 + STEP5 必须用**同一个**名字）。
+    #    不给就自适应（两次调用可能算出不同的名字 —— `-s` 模式下
+    #    `scan_class_names` 要从 dex 读，前置轮还没插 classes2.dex，
+    #    两次看到的类集合不同 → 名字可能漂）。
+    wrapper = wrapper_fixed or jc.pick_wrapper_name(
         dec, info.get('package') or '', (info.get('launchers') or [None])[0])
-    print(f'🏷️ 自适应命名: 逻辑类={wrapper} 桥接类={jc.BRIDGE_DESC}')
+    print(f'🏷️ 逻辑类={wrapper} 桥接类={jc.BRIDGE_DESC}'
+          + ('（--wrapper 指定）' if wrapper_fixed else '（自适应）'))
+    if wrapper_out:
+        with open(wrapper_out, 'w', encoding='utf-8') as fp:
+            fp.write(wrapper + '\n')
+        print(f'   wrapper 名字已写 {wrapper_out}')
+
+    if javacheck_only:
+        # 前置轮：**只**插 javacheck（3 个类 + 调用点）。
+        # 不标 native、不插 loadLibrary / 第③层 / 第④层 —— 那些要等
+        # `compiled_methods.txt`（dex2c 跑完才有）和主轮。
+        written = []
+        tmp_smali = os.path.join(dec, '.dexbytes-smali')
+        os.makedirs(tmp_smali, exist_ok=True)
+        with open(os.path.join(tmp_smali, 'Guard.smali'), 'w', encoding='utf-8') as fp:
+            fp.write(jc.render_guard(wrapper))
+        with open(os.path.join(tmp_smali, 'NcLink.smali'), 'w', encoding='utf-8') as fp:
+            fp.write(jc.render_bridge(so_name))
+        written += ['Guard.smali', 'NcLink.smali']
+        if jc._HEARTBEAT_ON:
+            with open(os.path.join(tmp_smali, 'GuardHb.smali'), 'w', encoding='utf-8') as fp:
+                fp.write(jc.render_hb(wrapper))
+            written += ['GuardHb.smali']
+        c2 = os.path.join(dec, 'classes2.dex')
+        rc, _ = _run(
+            ['java', '-cp', _cp_smali(), 'dexbytes.SmallDex', c2]
+            + [os.path.join(tmp_smali, n) for n in written],
+            f'前置轮：汇编 {len(written)} 个 javacheck 类 → classes2.dex',
+        )
+        if rc != 0:
+            return 1
+        # 插调用点（LAUNCHER + Application，同主轮）
+        jc_sites = [(l, '(Landroid/os/Bundle;)V') for l in (info.get('launchers') or [])]
+        if info.get('app_class'):
+            jc_sites.append((info['app_class'], '()V'))
+        spec_line = f'invoke-static {{p0}}, {wrapper}->c(Landroid/content/Context;)V'
+        cmd = ['java', '-cp', _cp_bytes(), 'dexbytes.ProtectBridge',
+               '--dex', dex_path, '--out', dex_path]
+        for site_cls, site_sig in jc_sites:
+            cmd += ['--inject-call', site_cls, 'onCreate', site_sig, spec_line]
+        rc, _ = _run(cmd, '前置轮：javacheck 调用点')
+        shutil.rmtree(tmp_smali, ignore_errors=True)
+        print('✅ 前置轮（javacheck-only）完成')
+        return 0 if rc == 0 else 1
 
     tmp_smali = os.path.join(dec, '.dexbytes-smali')
     os.makedirs(tmp_smali, exist_ok=True)
