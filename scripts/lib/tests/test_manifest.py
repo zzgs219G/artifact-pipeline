@@ -161,21 +161,35 @@ if os.path.isfile(apk):
     #    编的夹具只有 rw 填对 → 读 dt 会得到 pool[0]（"manifest"）→
     #    javacheck 找不到 LAUNCHER（实测：`package="manifest" launchers=[]`）。
     #    用那份夹具做判据（它 rw != dt）。
+    #
+    # ⚠️⚠️ 2026-12-22 CI 抓到：这段此前**在 CI 上从来没跑过**。
+    #    原写法是 `subprocess.run(['python3', mk, fx])` —— 而 mk_manifest.py 的
+    #    main() 会调 self_check()，那里要 `import androguard`；CI 的 test job
+    #    在 docs-only push 时跳过 setup-toolchain（没有 tools/Dex2C）→ rc=1
+    #    → 这 3 条被 `if rc == 0` 静默跳过 → 文档写「37 断言」实测只有 34。
+    #    现在直接 import 它的纯 stdlib 函数 build_manifest()，不经过 self_check
+    #    → 不依赖 androguard → 这 3 条在任何环境都真的会跑。
+    #    （「测试自己 skip 了 = step 是 success = 没有测试」，见 AGENTS.md）
     mk = os.path.join(ROOT, 'scripts', 'guard', 'javalink', 'tests', 'mk_manifest.py')
     if os.path.isfile(mk):
-        import subprocess, tempfile
-        with tempfile.TemporaryDirectory() as td:
-            fx = os.path.join(td, 'AndroidManifest.xml')
-            rc = subprocess.run(['python3', mk, fx], capture_output=True).returncode
-            if rc == 0:
-                fxr = open(fx, 'rb').read()
-                t2 = M.axml_to_text(fxr)
-                check('夹具（rw != dt）：package 取自 rawValue',
-                      'package="com.test.jc"' in (t2 or ''), (t2 or '')[:120])
-                check('夹具：不得出现 package="manifest"（读 dt 的症状）',
-                      'package="manifest"' not in (t2 or ''))
-                check('夹具：android:name 是 com.test.jc.App',
-                      'com.test.jc.App' in (t2 or ''), (t2 or '')[:160])
+        import importlib.util
+        _sp = importlib.util.spec_from_file_location('_mk_manifest', mk)
+        _mkm = importlib.util.module_from_spec(_sp)
+        _sp.loader.exec_module(_mkm)
+        fxr = _mkm.build_manifest('com.test.jc', 'com.test.jc.App',
+                                  'com.test.jc.MainActivity', 'com.test.jc.Secondary')
+        check('夹具是二进制 AXML（纯 stdlib 生成，不依赖 androguard）',
+              fxr[:4] == b'\x03\x00\x08\x00', fxr[:4].hex())
+        t2 = M.axml_to_text(fxr)
+        check('夹具（rw != dt）：package 取自 rawValue',
+              'package="com.test.jc"' in (t2 or ''), (t2 or '')[:120])
+        check('夹具：不得出现 package="manifest"（读 dt 的症状）',
+              'package="manifest"' not in (t2 or ''))
+        check('夹具：android:name 是 com.test.jc.App',
+              'com.test.jc.App' in (t2 or ''), (t2 or '')[:160])
+    else:
+        # 缺文件就该明确报红（不是静默 skip）——否则「测试没跑」看不出来
+        check('mk_manifest.py 存在（夹具生成器）', False, mk)
 
 print('\n═══ 6. axml_to_text 回调异常时回退到兜底 ═══')
 if os.path.isfile(apk):
