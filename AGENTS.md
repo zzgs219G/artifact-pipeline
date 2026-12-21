@@ -652,7 +652,7 @@ git diff                          # 自查: 只含预期改动
 >
 > | 层 | 内容（与 workflow 的 step 一一对应） | 触发 |
 > |---|---|---|
-> | `test` job 第一批（<10s） | 文档路径校验 / schema 结构 / resolve-config（用例数跑一遍看，勿抄） / workflow yml / **apk_url 编码**（两条 workflow 都要有，2026-11-27 加）/ smali 参数槽 / dex 版本头 / **inject-loadlib 73 断言** / **mark-native 42 断言** / **分段耗时 15 断言**（`test-log-timing.sh`，2026-12-22 加；见 `docs/流程文档.md` §3.17） | 按改动范围过滤，与构建**并行** |
+> | `test` job 第一批（<10s） | 文档路径校验 / schema 结构 / resolve-config（用例数跑一遍看，勿抄） / workflow yml / **apk_url 编码**（两条 workflow 都要有，2026-11-27 加）/ smali 参数槽 / dex 版本头 / **inject-loadlib 73 断言** / **mark-native 42 断言** / **分段耗时 17 断言**（`test-log-timing.sh`，2026-12-22 加；见 `docs/流程文档.md` §3.17） | 按改动范围过滤，与构建**并行** |
 > | `test` job 第二批（~4min） | anti-diff 冒烟 / **dex 容量 33 断言** / packer 冒烟 / **stringenc 五套**（含 apktool 真汇编、密钥流 468 例、联动端到端） / **uncheck 端到端 + 载荷与配置 4 套**（含本轮 extractNativeLibs / payload-sync / hookLevel / layer 四个事故的回归） | 仅改代码时跑 |
 > | `test` job 第三批（~5min） | **so-lock**（项数看输出）/ sig-guard2 / mem-readable / lsgs-strings（需 `../nox` 源码；CI 用 `setup-toolchain` 的 `nox-source: true`，**ref 为 `main` 而非 tag**） | 仅改代码时跑 |
 > | 本地手工 | `javacheck`（需 `ndk-build`）/ `packer-wiring`（需 `zipalign`）/ **`sig-verify`（需真实已签名 APK 夹具）** | **CI 不跑**，改动后必须本地跑 |

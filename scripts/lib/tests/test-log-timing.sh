@@ -38,16 +38,20 @@ trap 'rm -rf "$WORK"' EXIT
 
 # 在干净子 shell 里跑一段脚本：先 source common.sh，再执行 $1（脚本正文）
 # $2 = GITHUB_STEP_SUMMARY 的值（空串 = 不设该变量）
+# $3 = NC_TIMING_SUMMARY 的值（默认 1：本测试要验的是「表长什么样」，
+#      而写 summary 现在要求这个开关显式打开；开关关掉的情形见 T8）
 # 注意 `bash -c '…' _ <common> <body>`：$0 必须是 `_` —— common.sh 顶部有
 # 「不能直接执行」的守卫（`BASH_SOURCE[0] == $0` → exit 1），把 common.sh 当
 # $0 传会被守卫挡住（第一版就踩了这个）。
 run_case() {
-  local body="$1" sum="${2-__unset__}"
+  local body="$1" sum="${2-__unset__}" gate="${3-1}"
   if [[ "$sum" == "__unset__" ]]; then
     env -u GITHUB_STEP_SUMMARY ROOT="$ROOT" MODULE_TAG=t \
+        NC_TIMING_SUMMARY="$gate" \
       bash -c 'set -euo pipefail; source "$1"; eval "$2"' _ "$COMMON" "$body"
   else
     env GITHUB_STEP_SUMMARY="$sum" ROOT="$ROOT" MODULE_TAG=t \
+        NC_TIMING_SUMMARY="$gate" \
       bash -c 'set -euo pipefail; source "$1"; eval "$2"' _ "$COMMON" "$body"
   fi
 }
@@ -115,6 +119,22 @@ rc=$?
 [[ $rc -eq 0 ]] && ok "T6 rc=0（展示层不把构建搞红）" || bad "T6 rc=$rc —— 会让成功构建变红"
 
 echo
+echo "── T8 summary 必须显式开闸：NC_TIMING_SUMMARY 未设 → 不写（防看板重复）──"
+# 2026-12-22 云端实测：test job 里一堆测试会各跑一次 protect.sh，而
+# $GITHUB_STEP_SUMMARY 是整个 job 共用一份 → 看板上同一张表出现 **6 次**。
+SUM8="$WORK/s8.md"
+run_case 'log_step 1 6 "A"; log_timing_summary' "$SUM8" 0 >/dev/null
+if [[ ! -f "$SUM8" ]]; then
+  ok "T8 闸没开 → summary 没被写（看板不会重复）"
+else
+  bad "T8 闸没开却写了 summary（$(grep -c '分段耗时' "$SUM8") 次）"
+fi
+# 日志里仍要有表（本地/CI 看日志不受影响）
+out="$(run_case 'log_step 1 6 "A"; log_timing_summary' "$SUM8" 0)"
+grep -q '⏱️ 分段耗时（总计' <<<"$out" && ok "T8 闸没开时日志里仍有表" \
+  || bad "T8 闸没开时日志也没表了"
+
+echo
 echo "── T7 反向验证：去掉 log_step→log_mark 接线，T2 的断言必须失效 ──"
 # 用一份「改坏」的 common.sh 副本：log_step 只打标题、不调 log_mark
 BAD="$WORK/common-bad.sh"
@@ -128,7 +148,7 @@ assert bad != src, '没找到 log_step 那一行（接线被改过形状？）'
 open(sys.argv[2], 'w', encoding='utf-8').write(bad)
 PY
 SUM7="$WORK/s7.md"
-env GITHUB_STEP_SUMMARY="$SUM7" ROOT="$ROOT" MODULE_TAG=t \
+env GITHUB_STEP_SUMMARY="$SUM7" ROOT="$ROOT" MODULE_TAG=t NC_TIMING_SUMMARY=1 \
   bash -c 'set -euo pipefail; source "$1"; log_step 1 6 "假步骤"; log_timing_summary' \
   _ "$BAD" >/dev/null 2>&1 || true
 if grep -q '| STEP1 假步骤 |' "$SUM7" 2>/dev/null; then

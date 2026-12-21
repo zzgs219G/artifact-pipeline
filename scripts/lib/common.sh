@@ -64,10 +64,19 @@ log_mark() {
 # _tm_us_to_s <微秒> → "12.34s"
 _tm_us_to_s() { printf '%d.%02ds' $(( $1 / 1000000 )) $(( ($1 % 1000000) / 10000 )); }
 
-# log_timing_summary — 把耗时分布打到日志 + $GITHUB_STEP_SUMMARY（幂等）
+# log_timing_summary — 把耗时分布打到日志 +（可选）$GITHUB_STEP_SUMMARY
 #
 # ⚠️ 永远 return 0：它是展示层，不能因为"打表失败"把一次成功的构建变红。
 #    （protect.sh 开了 set -e，函数里任何非零返回都会杀流水线。）
+#
+# ⚠️⚠️ summary 只在 **NC_TIMING_SUMMARY=1** 时才写（默认不写）。
+#    【为什么】（2026-12-22 云端看板实测）：`$GITHUB_STEP_SUMMARY` 是
+#    **整个 job 共用的一份文件**，而 test job 里有一堆测试会各自跑一次
+#    protect.sh（桩环境，0.3~0.4s）。只要 env 里带着 GITHUB_STEP_SUMMARY，
+#    每次运行都会追加一份表 → 实测 run 50798511467 的看板上**同一张
+#    「⏱️ 分段耗时」出现了 6 次**（每份还都只有 0.3s 的数据，看着像坏了）。
+#    判据：「是不是出包那次」只有 workflow 知道（test job 不该写）→
+#    所以用显式开关，由 protect job 的 env 置 1（见 protect-modules.yml）。
 log_timing_summary() {
   [[ ${#_TM_LABELS[@]} -gt 0 && $_TM_PRINTED -eq 0 ]] || return 0
   _TM_PRINTED=1
@@ -95,7 +104,7 @@ log_timing_summary() {
     md+=("| ${_TM_LABELS[i]} | $(_tm_us_to_s $dur) | $(( dur * 100 / total_us ))% |")
   done
   md+=("| **合计** | **$(_tm_us_to_s $total_us)** | 100% |")
-  if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+  if [[ "${NC_TIMING_SUMMARY:-0}" == "1" && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
     # ⚠️ 用 `{ ...; } 2>/dev/null` 包住：重定向失败时是 **bash 自己**先往
     #    stderr 报错（`2>/dev/null` 放在 printf 后面拦不住它），日志里会凭空
     #    多一行 "Is a directory"。外层 `|| true` 保 rc=0。

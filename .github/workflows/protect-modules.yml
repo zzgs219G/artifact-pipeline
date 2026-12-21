@@ -1359,6 +1359,12 @@ jobs:
       # ABI 覆盖：留空 = 双 ABI（生产）。只用于快速迭代，产物不可发布。
       # lib-ndk.sh 的 ndk_write_mk 读它决定 APP_ABI。
       NC_APP_ABI: ${{ inputs.abis }}
+      # 分段耗时表写进 $GITHUB_STEP_SUMMARY（2026-12-22）。
+      # ⚠️ 只在这个 job 开：$GITHUB_STEP_SUMMARY 是**整个 job 共用一份文件**，
+      #    而 test job 里有多个测试各自跑一次 protect.sh（桩环境 0.3~0.4s）——
+      #    实测 run 50798511467 的看板上同一张表被追加了 **6 次**（全是 0.3s
+      #    的测试数据）。所以「写 summary」必须显式开闸，只有出包这次才开。
+      NC_TIMING_SUMMARY: '1'
       R2_ACCESS_KEY: ${{ secrets.R2_ACCESS_KEY }}
       R2_SECRET_KEY: ${{ secrets.R2_SECRET_KEY }}
       R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
