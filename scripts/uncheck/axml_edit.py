@@ -79,6 +79,7 @@ ANDROID_NS = "http://schemas.android.com/apk/res/android"
 RES_XML_END_ELEMENT_TYPE = 0x0103
 TYPE_INT_DEC = 0x10
 TYPE_INT_BOOLEAN = 0x12
+TYPE_BOOLEAN = 0x12      # 同 TYPE_INT_BOOLEAN；_rewrite 里的短名（2026-12-22）
 # provider 需要的 android:* 属性 → framework resourceId（AOSP 固定值）
 PROVIDER_ATTRS = [
     ("name",        0x01010003),
@@ -498,13 +499,19 @@ def _attr_insert_index(pool, new_name_idx, attr_count, rest, attr_base, attr_siz
 
 def _rewrite(path, pool, elem_off, elem_hsize, elem_size, attr_start, attr_count,
              attr_size, replace_idx, value_idx, new_class, extra_attr=None,
-             extra_rid=None):
+             extra_rid=None, extra_bool=None):
     """统一的重写路径：重建字符串池 + 必要时扩属性数组。
 
     extra_rid：新增属性名（extra_attr 里的 name 索引）需要的 resourceId。
     池里原本没有那个属性名时（我们刚 pool.add 进去的），必须**同时**
     把它登记进 resource map（0x0180）—— 否则系统按 rid 匹配时认不出，
     静默丢弃该属性（2026-12-22）。
+
+    extra_bool：**要追加的是 BOOLEAN 属性**（2026-12-22 加）——
+    True → data=0xFFFFFFFF / False → data=0，rawValue 必须是 NO_INDEX
+    （BOOLEAN 的值不在字符串池里）。
+    用于「原包压根没写这个属性」的场景（如 `extractNativeLibs`：
+    targetSdk<24 时缺省 false → so 安装时不解压 → 必须显式补 true）。
     """
     data = bytearray(open(path, "rb").read())
     old_pool_size = pool.chunk_size
@@ -570,6 +577,15 @@ def _rewrite(path, pool, elem_off, elem_hsize, elem_size, attr_start, attr_count
         # 属性的"身份"由 chunk 0x0180（resource map）里的 name 索引对应关系决定，
         # 不需要把 resourceId 塞进 typedValue（塞了反而解析不出来）。
         attr += bytes([0, TYPE_STRING]) + struct.pack("<I", value_idx)
+        if extra_bool is not None:
+            # 2026-12-22：**BOOLEAN 属性**（如 extractNativeLibs）。
+            #   rawValue 必须 NO_INDEX（值不在字符串池里），dataType=0x12，
+            #   data 是 0xFFFFFFFF(true) / 0(False)。
+            #   实测对照 样本.apk 的 extractNativeLibs：
+            #     rid=0x10104ea raw=0xffffffff type=0x12 data=0xffffffff
+            attr = struct.pack("<IIIH", ns_i, name_i, NO_INDEX, 8)
+            attr += bytes([0, TYPE_BOOLEAN]) \
+                + struct.pack("<I", 0xFFFFFFFF if extra_bool else 0)
         rest[ins_at:ins_at] = attr
         # attrCount +1
         struct.pack_into("<H", rest, e + elem_hsize + 8 + 4, attr_count_e + 1)
@@ -613,6 +629,98 @@ def _rewrite(path, pool, elem_off, elem_hsize, elem_size, attr_start, attr_count
     open(path, "wb").write(bytes(out))
     print(f"✅ android:name → {new_class}（池 +{delta}B，文件 {len(out)}B）")
     return True
+
+
+def add_boolean_attr(path, attr_name, value=True, rid=None,
+                     elem="application"):
+    """给 <application> 追加一个 **BOOLEAN** 属性（原包没有该属性时用）。
+
+    2026-12-22 加。起因：`com.yanben.App` 的 manifest 里
+    **压根没有 extractNativeLibs**（targetSdk=23 → 缺省 false →
+    安装时 so 不解压），而我们的 `patch-extractnativelibs.py` 只做
+    「原位改值」→ 属性不存在就抛 AxmlError → 流水线终止。
+
+    与 `set_app_name` 同一套机制（`_rewrite` 的 append 分支），差别只在
+    typedValue 的形状：BOOLEAN 的 rawValue 是 NO_INDEX、dataType 0x12、
+    data = 0xFFFFFFFF / 0。
+
+    Args:
+        attr_name: 属性名（不含 android: 前缀）
+        value:     True/False
+        rid:       该属性名的 framework resourceId（**必须给**，否则
+                   resource map 里没登记 → 系统认不出 → 静默丢弃）
+        elem:      挂到哪个元素的 START_ELEMENT 上（默认 application）
+
+    Returns:
+        (changed: bool, msg: str) —— 已存在则返回 (False, 'already …')
+    """
+    if rid is None:
+        raise AxmlError("add_boolean_attr 必须给 rid —— 没有 resourceId "
+                        "系统认不出该属性（会静默丢弃）")
+    data = bytes(open(path, "rb").read())
+    if len(data) < 8 or data[:4] != b"\x03\x00\x08\x00":
+        raise AxmlError("不是二进制 AXML")
+
+    pool = None
+    pool_off = None
+    for (ctype, off, hsize, size) in iter_chunks(data):
+        if ctype == RES_STRING_POOL_TYPE:
+            pool = StringPool(data, off)
+            pool_off = off
+            break
+    if pool is None:
+        raise AxmlError("找不到字符串池")
+
+    res_map = _load_res_map(data)
+    # 找目标元素的 START_ELEMENT
+    found = None
+    for (ctype, off, hsize, size) in iter_chunks(data):
+        if ctype != RES_XML_START_ELEMENT_TYPE:
+            continue
+        _ns, _name = struct.unpack_from("<II", data, off + hsize)
+        if pool.strings[_name] == elem:
+            found = (off, hsize, size)
+            break
+    if found is None:
+        raise AxmlError(f"找不到 <{elem}>")
+    elem_off, elem_hsize, _elem_size = found
+    # ⚠️ 字段顺序是 attrStart(2) attrSize(2) attrCount(2)（不是 start/count/size）
+    attr_start, attr_size, attr_count = struct.unpack_from(
+        "<HHH", data, elem_off + elem_hsize + 8)
+    if attr_size != 20:
+        raise AxmlError(f"属性尺寸不是 20（实际 {attr_size}），不支持")
+
+    # 已有同名属性 → 不重复加（幂等）
+    for (ns, name, raw, vtype, vdata) in read_attrs(
+            data, elem_off, elem_hsize, attr_start, attr_count, attr_size):
+        if name < len(pool.strings) and pool.strings[name] == attr_name:
+            cur = (vdata != 0)
+            return (False, f"已存在 {attr_name}={'true' if cur else 'false'}")
+
+    # 属性名进池（缺就补）+ rid 登记
+    i = pool.index_of(attr_name)
+    if i < 0:
+        i = pool.add(attr_name)
+    cur = res_map.get(i)
+    if cur not in (None, 0) and cur != rid:
+        raise AxmlError(f"属性名 {attr_name!r} 的 resourceId 冲突"
+                        f"（池索引 {i} 实际 {cur:#x}，期望 {rid:#x}）")
+    ns_i = pool.index_of(ANDROID_NS)
+    if ns_i < 0:
+        ns_i = pool.add(ANDROID_NS)
+
+    # ⚠️ `_attr_insert_index` 按 resourceId 升序决定插在哪 —— 它读的是
+    #    模块级 RES_MAP（刚由 _load_res_map 载入的**原始**表）。
+    #    新属性名刚进池、不在旧表里 → 会拿到 0xFFFFFFFF → 被排到**最后** →
+    #    **降序** → AOSP 的 PackageParser 遇降序就 break，后面的属性全丢
+    #    （12-11 真机踩过的「静默不注册」）。所以先把 rid 写进 RES_MAP。
+    RES_MAP[i] = rid
+
+    _ok = _rewrite(path, pool, elem_off, elem_hsize, _elem_size,
+                   attr_start, attr_count, attr_size, None, 0, attr_name,
+                   extra_attr=(ns_i, i), extra_rid=rid, extra_bool=bool(value))
+    return (bool(_ok),
+            f"{attr_name}={'true' if value else 'false'}（原包无该属性 → 补）")
 
 
 # ───────────────────────── 高层读取（替代文本 Manifest 解析）─────────────────────────

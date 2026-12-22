@@ -192,6 +192,92 @@ for name, mod in (('extractnativelibs', PE), ('debuggable', PD)):
     except Exception:
         check(f'{name}: 文件不存在 → 抛异常', True)
 
+print('\n═══ 7. ★ extractNativeLibs 属性不存在 →「补」而不是抛错（2026-12-22）═══')
+# 起因：com.yanben.App 的 manifest 压根没有 extractNativeLibs（targetSdk=23
+# → 缺省 false → so 安装时不解压），旧语义 missing_is_ok=False 直接抛
+# AxmlError → 整条流水线终止（云端 run 50972824663）。
+# ⚠️ 不能当「默认值不用改」跳过 —— 那会让 so 压缩后装不上。
+#
+# 夹具：把真实样本 manifest 里 extractNativeLibs 的**属性名索引**改成一个
+# 池里没别的用处的字符串？不行（属性名索引是池索引，改了就变别的属性）。
+# 改为：用 axml_edit 的 add_boolean_attr 造一个「有该属性」的文件不行 ——
+# 反了。用另一条路：把样本的 extractNativeLibs 属性**整体删掉**太复杂。
+# 最简可靠的做法：拿 yanben 那种「没有该属性」的形态 —— 用 axml_read
+# 自己写的 `set_boolean_attr(..., pool_missing_is_ok=True)` 读一把就知道
+# 该夹具缺属性。**这里直接用合成缺属性夹具**（不需要 aapt）。
+def _mk_no_extract_manifest():
+    """造一份没有 extractNativeLibs 的 AXML（从样本改：把该属性从
+    <application> 的 attr 数组里删掉 —— 只动 attrCount/attrStart/chunk size，
+    另加删掉池里的名字没必要，读属性名索引时用不到）。"""
+    d = bytearray(RAW)
+    pool_off = None
+    for (ctype, off, hsize, size) in A.iter_chunks(d, strict=False):
+        if ctype == A.RES_STRING_POOL_TYPE:
+            pool_off = off
+            pool = A.read_string_pool(d, off)
+            break
+    idx = A.find_string_index(pool, 'extractNativeLibs')
+    # <application> 的 START_ELEMENT
+    for (off, hs, sz, elem, attrs) in A.iter_start_elements(d, pool, strict=False):
+        if elem != 'application':
+            continue
+        a_start, a_size = struct.unpack_from('<HH', d, off + hs + 8)
+        base = off + hs + a_start
+        for k, (ns, nm, rw, tp, dt) in enumerate(attrs):
+            if nm != idx:
+                continue
+            ao = base + k * a_size
+            # 删 20 字节属性：后面整体前移
+            d[ao:ao + a_size] = b''
+            # attrCount -1（chunk 内 headerSize+8+4 处）
+            cnt = struct.unpack_from('<H', d, off + hs + 8 + 4)[0]
+            struct.pack_into('<H', d, off + hs + 8 + 4, cnt - 1)
+            # chunk size -20
+            csz = struct.unpack_from('<I', d, off + 4)[0]
+            struct.pack_into('<I', d, off + 4, csz - a_size)
+            # 文件头 total size -20
+            struct.pack_into('<I', d, 4, len(d))
+            return bytes(d)
+    return None
+
+
+no_en = _mk_no_extract_manifest()
+check('夹具造出来了（没有 extractNativeLibs）', no_en is not None)
+if no_en:
+    p = write_tmp(no_en)
+    try:
+        try:
+            changed, msg = PE.patch_manifest(p)
+            check('不再抛错', True)
+            check('changed=1', changed == 1, f'changed={changed} {msg}')
+            after = open(p, 'rb').read()
+            check('文件被改写（变长）', after != no_en)
+            check('文件头 size == 实际长度',
+                  struct.unpack_from('<I', after, 4)[0] == len(after))
+            # 补出来的属性必须真的能被读回来、且类型是 BOOLEAN true
+            pool2 = None
+            for (ctype, off, hs, sz) in A.iter_chunks(after, strict=False):
+                if ctype == A.RES_STRING_POOL_TYPE:
+                    pool2 = A.read_string_pool(after, off)
+                    break
+            got = None
+            for (off, hs, sz, elem, attrs) in A.iter_start_elements(
+                    after, pool2, strict=False):
+                if elem != 'application':
+                    continue
+                for (ns, nm, rw, tp, dt) in attrs:
+                    if pool2[nm] == 'extractNativeLibs':
+                        got = (tp, dt)
+            check('补回来的属性 type=0x12 且 data=0xFFFFFFFF（true）',
+                  got == (0x12, 0xFFFFFFFF), str(got))
+            # 幂等
+            ch2, _m2 = PE.patch_manifest(p)
+            check('幂等：再跑一次 changed=0', ch2 == 0, f'changed={ch2}')
+        except Exception as e:      # noqa: BLE001
+            check('不再抛错', False, f'{type(e).__name__}: {e}')
+    finally:
+        os.unlink(p)
+
 print('\n' + '─' * 50)
 print(f'通过 {_pass}，失败 {_fail}')
 sys.exit(0 if _fail == 0 else 1)
