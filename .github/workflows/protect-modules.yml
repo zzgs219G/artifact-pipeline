@@ -367,6 +367,15 @@ jobs:
           echo "夹具: $FIX"
           python3 scripts/uncheck/tests/test-axml.py "$FIX"
 
+      # 「字符串池缺属性名」补池 + 扩 resource map（2026-12-22）。
+      # 云端 run 50964535651 第④层就是因这个失败（com.yanben.App 的池只有
+      # 47 条 / res map 14 项，从没写过 <provider> → aapt2 不把用不到的属性名
+      # 放进池）。**自带合成夹具**，不依赖样本 → 任何 runner 都真的跑
+      # （上面那份 test-axml.py 要真实 manifest，没夹具时会被跳过）。
+      - name: AXML 补池 + 扩 res map（32 断言，自带夹具）
+        if: steps.scope.outputs.code == 'true'
+        run: python3 scripts/uncheck/tests/test-axml-pool-extend.py
+
       # inject-loadlib 是冻结模块，历史上出过 14 次事故（53 条报错里最多），
       # 却一直没有独立测试。纯 stdlib，秒级，无外部依赖。
       - name: inject-loadlib 插桩（73 断言，纯 stdlib）

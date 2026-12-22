@@ -411,9 +411,13 @@ def set_app_name(path, new_class):
     new_idx = pool.add(new_class)
     ns_i = ns_idx if ns_idx >= 0 else pool.add(ANDROID_NS)
     name_i = name_idx if name_idx >= 0 else pool.add("name")
+    # ⚠️ 2026-12-22：`name` 是**新追加进池**的（原池里没有）→ 必须把
+    #    android:name 的 rid 登记进 resource map。否则系统按 resourceId
+    #    匹配属性时认不出它 → 静默丢弃 → 「装上后 Application 仍是原类」。
+    #    （同 add_provider 的「池里缺属性名」那个失败，见那边注释。）
     return _rewrite(path, pool, elem_off, elem_hsize, elem_size, attr_start,
                     attr_count, attr_size, None, new_idx, new_class,
-                    extra_attr=(ns_i, name_i))
+                    extra_attr=(ns_i, name_i), extra_rid=ATTR_ANDROID_NAME_ID)
 
 
 # resource map：属性 name 索引 → framework 资源 ID。
@@ -434,6 +438,40 @@ def _load_res_map(data):
             RES_MAP[i] = rid
         break
     return RES_MAP
+
+
+def _extend_res_map(tail, res_off_rel, need_rids):
+    """就地扩 resource map chunk（0x0180）：把 need_rids 写进对应池索引。
+
+    `tail` 是 bytearray（字符串池之后的所有 chunk），`res_off_rel` 是 0x0180
+    chunk 在 tail 里的偏移。
+
+    规则（AXML 规范）：chunk 的**第 N 个 uint32 对应字符串池的第 N 条**。
+    数组比池短是合法的（本仓库实测的真实 manifest：池 47 条 / res map 14 条）
+    → 缺的位置语义就是「这条池字符串没有 resourceId」，与 0 等价。
+    所以扩容 = 中间空位填 0 + 把 our 的 rid 写到对应下标。
+
+    只扩不缩：现有映射一个字节都不动。
+    """
+    ctype, hsize, size = struct.unpack_from("<HHI", tail, res_off_rel)
+    if ctype != RES_XML_RESOURCE_MAP_TYPE:
+        raise AxmlError(f"内部错误：0x{res_off_rel:x} 不是 res map chunk")
+    n = (size - hsize) // 4
+    old_ids = list(struct.unpack_from(f"<{n}I", tail, res_off_rel + hsize))
+    want = max(need_rids) + 1
+    if want <= n:
+        new_ids = old_ids
+        for (i, rid) in need_rids.items():
+            new_ids[i] = rid
+    else:
+        new_ids = old_ids + [0] * (want - n)
+        for (i, rid) in need_rids.items():
+            new_ids[i] = rid
+    blob = struct.pack(f"<{len(new_ids)}I", *new_ids)
+    new_chunk = struct.pack("<HHI", RES_XML_RESOURCE_MAP_TYPE, hsize,
+                            hsize + len(blob)) + blob
+    return (bytes(tail[:res_off_rel]) + new_chunk
+            + bytes(tail[res_off_rel + size:]))
 
 
 def _attr_insert_index(pool, new_name_idx, attr_count, rest, attr_base, attr_size):
@@ -459,8 +497,15 @@ def _attr_insert_index(pool, new_name_idx, attr_count, rest, attr_base, attr_siz
 
 
 def _rewrite(path, pool, elem_off, elem_hsize, elem_size, attr_start, attr_count,
-             attr_size, replace_idx, value_idx, new_class, extra_attr=None):
-    """统一的重写路径：重建字符串池 + 必要时扩属性数组。"""
+             attr_size, replace_idx, value_idx, new_class, extra_attr=None,
+             extra_rid=None):
+    """统一的重写路径：重建字符串池 + 必要时扩属性数组。
+
+    extra_rid：新增属性名（extra_attr 里的 name 索引）需要的 resourceId。
+    池里原本没有那个属性名时（我们刚 pool.add 进去的），必须**同时**
+    把它登记进 resource map（0x0180）—— 否则系统按 rid 匹配时认不出，
+    静默丢弃该属性（2026-12-22）。
+    """
     data = bytearray(open(path, "rb").read())
     old_pool_size = pool.chunk_size
     new_pool_blob = pool.serialize()
@@ -545,6 +590,20 @@ def _rewrite(path, pool, elem_off, elem_hsize, elem_size, attr_start, attr_count
         rest[p + 14] = 0
         rest[p + 15] = TYPE_STRING
         struct.pack_into("<I", rest, p + 16, value_idx)
+
+    # 池里新加了属性名 → 同步登记 resource map（2026-12-22，见 docstring 的 extra_rid）
+    if extra_rid is not None and extra_attr is not None:
+        _name_i = extra_attr[1]
+        _res_rel = None
+        for (_t, _o, _h, _s) in iter_chunks(data):
+            if _t == RES_XML_RESOURCE_MAP_TYPE:
+                _res_rel = _o - (pool.off + old_pool_size)
+                break
+        if _res_rel is not None and _res_rel >= 0:
+            rest = bytearray(_extend_res_map(bytes(rest), _res_rel,
+                                             {_name_i: extra_rid}))
+        else:
+            raise AxmlError("找不到 resource map chunk —— 无法给新属性名登记 resourceId")
 
     out = bytearray()
     out.extend(head)
@@ -757,7 +816,7 @@ def add_provider(path, class_name, authorities):
     ⚠️ 与 set_app_name **纯叠加**：只新增一个 <provider> 子元素，
        不碰 <application android:name>，与其它三层零冲突。
 
-    ═══ 为什么不需要改 resource map（关键简化）═══
+    ═══ resource map：早期以为不用改，2026-12-22 起要改 ═══
 
     AOSP 的 PackageParser 按**属性名对应的 resourceId** 匹配已知属性
     （不是按名字字符串）。resourceId 存在 0x0180 chunk 的「池索引→rid」数组里。
@@ -766,12 +825,22 @@ def add_provider(path, class_name, authorities):
     这三个属性名**全都在池里且 resourceId 正确**（因为它们太常用，
     aapt 编译时必然进池）。只有 `initOrder` 有时缺失。
 
-    所以本实现**只用这三个属性、不用 initOrder** —— 于是完全不需要动
-    resource map chunk，风险大降。（provider 之间没有依赖，谁先谁后都一样，
-    initOrder 并非必需。）
+    ⚠️⚠️ **2026-12-22 更正：上面这条「必然进池」是样本偏差，不是规律。**
+    `com.yanben.App` 的 manifest 字符串池只有 **47** 条（manifest 里从没写过
+    `<provider>` / `<receiver>`）→ aapt2 根本没把 `authorities` / `exported`
+    放进池 → 旧实现在这里 fail-closed → 第④层失败 → 整条流水线终止
+    （云端 run 50964535651），而那个 APK **自身能正常安装运行**。
 
-    万一某个 App 的池里缺这三个之一，本函数直接报错（fail-closed），
-    不产出畸形 Manifest。
+    现在缺什么就补什么：属性名追加到池尾 + **同 index 写进 resource map**
+    （数组不够长就扩，中间空位填 0 —— 语义就是「这条池字符串没有 resourceId」，
+    aapt 自己对非属性名字符串也是这么处理的）。元素名 `provider` 与
+    android NS URI 不需要 rid（元素名本来就无 rid），缺了直接补。
+    只有一种情形仍 fail-closed：池里同名串已被 aapt 映射到**别的** rid
+    （真冲突，擅改会破坏别的属性）。
+
+    ⚠️ 这一条是「格式对、语义错」的高危区：androguard 解析过 ≠ 系统认。
+    改完必须在**真机**上 `dumpsys package <pkg> | grep -A5 "Registered ContentProviders"`
+    确认 `com.android.support.loader.ProviderInit` 在列表里。
 
     返回 (changed: bool, msg: str)。
     """
@@ -794,29 +863,48 @@ def add_provider(path, class_name, authorities):
 
     res_map = _load_res_map(data)
 
-    # ① 三个属性名必须已在池里且 resourceId 正确（见 docstring）
+    # ① 属性名进池 + resourceId 对应（**2026-12-22 改为「缺就补」**）
+    #
+    # 原实现要求 name/authorities/exported 三者必须已在池里且 rid 正确，
+    # 缺一个就 fail-closed。**实测这是错的**：`com.yanben.App` 的 manifest
+    # 字符串池只有 47 条（从没声明过 <provider> / <receiver>），
+    # aapt2 编译时根本不会把用不到的属性名放进去 →
+    # 「字符串池缺属性名 'authorities'」→ 第④层失败 → 整条流水线终止
+    # （云端 run 50964535651，实测该 APK 自身能正常安装运行）。
+    # 所以「aapt 编译时必然进池」（上面 docstring）只是样本偏差，不是规律。
+    #
+    # 现在：缺 → 追加到池尾；res map 没登记 → 写进去（数组长度不够就扩，
+    # 中间空位填 0，语义 = 「这条池字符串没有 resourceId」，aapt 自己
+    # 对非属性名字符串也是这么处理的）。
+    # 只有一种情况仍 fail-closed：池里同名串已被 aapt 映射到**别的** rid
+    # （那是真的冲突，擅改会破坏别的属性）。
     need = [("name", 0x01010003), ("authorities", 0x01010018),
             ("exported", 0x01010010)]
     name_idx = {}
+    need_rids = {}          # 池索引 → 期望 resourceId
     for (nm, rid) in need:
         i = pool.index_of(nm)
         if i < 0:
-            raise AxmlError(
-                f"字符串池缺属性名 {nm!r} —— 需要扩 resource map，本实现不支持"
-                f"（实测 8 个真实 APK 都已有，属罕见情形）")
-        if res_map.get(i) != rid:
-            raise AxmlError(
-                f"属性名 {nm!r} 的 resourceId 不符（池索引 {i} 实际 "
-                f"{res_map.get(i)!r}，期望 {rid:#x}）")
+            i = pool.add(nm)              # 追加到池尾（新索引必然 > res map 长度）
+        else:
+            cur = res_map.get(i)
+            if cur not in (None, 0) and cur != rid:
+                raise AxmlError(
+                    f"属性名 {nm!r} 的 resourceId 冲突（池索引 {i} 实际 "
+                    f"{cur:#x}，期望 {rid:#x}）—— 已有映射不敢擅改")
         name_idx[nm] = i
+        if res_map.get(i) != rid:
+            need_rids[i] = rid
 
     # ② 元素名 "provider" 与 NS URI、类名、authority 进池
+    #    ⚠️ 元素名与 NS URI **不需要** resourceId（元素名本来就无 rid），
+    #       所以缺了直接补 —— 同上，实测该 APK 池里也没有 "provider"。
     prov_idx = pool.index_of("provider")
     if prov_idx < 0:
-        raise AxmlError("字符串池缺元素名 'provider'")
+        prov_idx = pool.add("provider")
     ns_idx = pool.index_of(ANDROID_NS)
     if ns_idx < 0:
-        raise AxmlError("字符串池缺 android 命名空间 URI")
+        ns_idx = pool.add(ANDROID_NS)
     cls_idx = pool.add(class_name)
     auth_idx = pool.add(authorities)
     new_pool_blob = pool.serialize()
@@ -877,6 +965,22 @@ def add_provider(path, class_name, authorities):
     if not (0 <= ins_rel <= len(tail)):
         raise AxmlError("内部错误：</application> 偏移越界")
     tail[ins_rel:ins_rel] = new_elem
+
+    # ⑤b 补 resource map（本条是 2026-12-22 修的「池里缺属性名」那个失败）
+    # ⚠️ 必须在插完新元素**之后**做：插元素会改 tail 长度，先算偏移会错位。
+    # （_res_rel 用的是插入前的原始偏移 —— res map 必须紧接字符串池，
+    #   一定在 </application> 之前，所以插入不会让它移位。）
+    if need_rids:
+        _res_rel = None
+        for (_t, _o, _h, _s) in iter_chunks(data):
+            if _t == RES_XML_RESOURCE_MAP_TYPE:
+                _res_rel = _o - after_pool_off
+                break
+        if _res_rel is None or _res_rel < 0:
+            raise AxmlError("找不到 resource map chunk —— 无法给新属性名登记 resourceId")
+        if _res_rel > ins_rel:
+            raise AxmlError("resource map 位于 </application> 之后，不支持（结构异常）")
+        tail = bytearray(_extend_res_map(bytes(tail), _res_rel, need_rids))
 
     body = new_pool_blob + bytes(tail)
     out = bytearray()
