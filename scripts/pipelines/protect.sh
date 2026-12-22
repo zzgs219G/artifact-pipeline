@@ -867,7 +867,15 @@ for abi, n in hit:
 abis_hit = {a for a, _ in hit}
 missing_nc = sorted(abis_hit - nc_present)
 if not hit:
-    print("  ❌ 没有任何业务 so 挂上 DT_NEEDED")
+    # ⚠️ 2026-12-22：`names` 里**除 libnc.so 外没有别的 so** → 本层不适用
+    #    （纯 Java 包，连 lib/ 都没有）。旧写法直接 exit 2 → 把「本层不适用」
+    #    当成了「断言失败」，一个正常包在这里卡死（用户 com.yanben.App）。
+    _cand = [n for n in names if not n.endswith('/libnc.so')]
+    if not _cand:
+        print("  ⏭️  本包没有业务 so（只有 libnc.so）—— 第②层不适用，跳过断言")
+        print("     （纯 Java 包由 ① dex 插桩 / ③ 直调 / ④ Provider 兜底）")
+        sys.exit(0)
+    print(f"  ❌ 没有任何业务 so 挂上 DT_NEEDED（候选 {len(_cand)} 个）")
     sys.exit(2)
 if missing_nc:
     print(f"  ❌ 这些 ABI 挂了依赖但包里没有 libnc.so: {missing_nc}")
@@ -4151,6 +4159,13 @@ if _core_needs_so; then
     _hide_total=0
     _hide_skip=0
     _hide_fail=0
+    # 2026-12-22：`_hide_cand` = 本包**有几个候选业务 so**（有资格挂的）。
+    #   用来区分两种「0 个挂上」：
+    #     · _hide_cand == 0 → 这包压根没有业务 so（纯 Java 包）→ **本层不适用**，
+    #       不是开关失效（用户 2026-12-22 的 com.yanben.App 就是这种：33KB、
+    #       只有 classes.dex + res，连 lib/ 目录都没有 → 旧写法直接 exit 1 卡死构建）
+    #     · _hide_cand > 0 但 _hide_total == 0 → 真的一个都没挂上 → 仍是硬红
+    _hide_cand=0
     for _abi_dir in "$WORK/decompiled"/lib/*/; do
       [[ -d "$_abi_dir" ]] || continue
       _abi="$(basename "$_abi_dir")"
@@ -4186,6 +4201,7 @@ if _core_needs_so; then
         echo "  ⏭️  $_abi：没有可挂的业务 so"
         continue
       fi
+      _hide_cand=$(( _hide_cand + ${#_targets[@]} ))
       _out="$(python3 "$ROOT/scripts/repack/inject-needed.py" libnc.so "${_targets[@]}" 2>&1)"
       echo "$_out" | sed 's/^/  /'
       # ⚠️ grep -c 无匹配时退出码 1 → 在 $(...) 里会被 set -e 杀掉整个脚本
@@ -4200,11 +4216,21 @@ if _core_needs_so; then
     echo "  → 成功挂载 $_hide_total 个，安全跳过 $_hide_skip 个，失败 $_hide_fail 个"
     [[ $_hide_skip -gt 0 ]] && echo "     （跳过=该 so 注入必然崩溃，主动拒绝；这是预期行为）"
     # 纪律③的反面：一个都没挂上 = 开关失效，必须红（静默失效最危险）
+    # ⚠️ 2026-12-22：只有「**有候选 so** 却一个都没挂上」才算失效。
+    #    `_hide_cand == 0`（纯 Java 包，连 lib/ 都没有）→ 本层**不适用**，
+    #    不是失效 —— 此时第①③④层仍在（用户 com.yanben.App 真包：33KB、
+    #    只有 classes.dex + res，旧写法在这里 exit 1 卡死整个构建）。
+    #    判据与第④层/第③层对齐：看「还有没有别的层兜底」。
     if [[ $_hide_total -eq 0 ]]; then
-      log_err "NC_HIDE_LOAD=1 但没有任何 so 挂上 DT_NEEDED —— 开关失效"
-      log_err "  此时 dex 里也没有 loadLibrary 插桩 → nc 永远不会被加载"
-      log_err "  构建终止（继续下去会产出「看起来加固了但防御全无」的包）"
-      exit 1
+      if [[ $_hide_cand -eq 0 ]]; then
+        log_warn "NC_HIDE_LOAD=1 但本包没有业务 so（无 lib/ 目录）—— 第②层不适用，跳过"
+        log_warn "  纯 Java 包只能靠 ① dex 插桩 / ③ 直调 / ④ Provider 兜底（本组合仍开着）"
+      else
+        log_err "NC_HIDE_LOAD=1 但 $_hide_cand 个候选业务 so 一个都没挂上 DT_NEEDED —— 开关失效"
+        log_err "  此时 dex 里也没有 loadLibrary 插桩 → nc 永远不会被加载"
+        log_err "  构建终止（继续下去会产出「看起来加固了但防御全无」的包）"
+        exit 1
+      fi
     fi
   fi
 
