@@ -446,7 +446,7 @@ public final class ProtectBridge {
                 System.out.println("    ⚠️ 解析调用失败: " + smaliLine + " → " + parsed.getSecond());
                 continue;
             }
-            dexpatcher.DexCallInjector.Spec spec = new dexpatcher.DexCallInjector.Spec(
+            dexpatcher.FastInjector.Spec spec = new dexpatcher.FastInjector.Spec(
                 cls, name, sig, parsedCalls, false);
             FastInjector.Result fr = FastInjector.INSTANCE.tryInject(dex, spec, null);
             if (fr instanceof FastInjector.Result.Injected) {
