@@ -23,9 +23,14 @@
 # T3  _stage_mark_dex2c：产物被标进 .ncx → 必须 exit 1
 # T4  _stage_javacheck：非 dex2c 组合注入失败 → 必须 exit 1
 # T5  _stage_javacheck：dex2c 组合注入失败 → 放行（记 warn，报错三十九）
+# T9  _stage_assert_hide_load：系统库 / 原包旧缺失依赖不误报（只查本次新增）
+# T10 _stage_assert_hide_load：注入写错名（a.so）→ 必须 exit 4
+# T11 _stage_assert_hide_load：写了 libnc.so 但包里没有文件 → 必须 exit 3
+# T12 _stage_assert_hide_load：没有业务 so（只有 libnc.so）→ 不适用，放行
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
+REPO_ROOT="$ROOT"     # T4 之后 ROOT 会被替身覆盖，临时夹具仍要读真仓库
 SRC="$ROOT/scripts/pipelines/protect.sh"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
@@ -37,7 +42,7 @@ check(){ if [[ "$2" == "$3" ]]; then ok "$1"; else bad "$1" "期望[$3] 实际[$
 
 # ── 抽出函数定义（只取 _stage_* ，不取主流程）─────────────────────────
 FN="$WORK/functions.sh"
-for f in _stage_javacheck _stage_mark_dex2c _stage_lock_so; do
+for f in _stage_javacheck _stage_mark_dex2c _stage_lock_so _stage_assert_hide_load; do
     awk -v fn="$f" '
         $0 ~ "^" fn "\\(\\) \\{" { on = 1 }
         on { print }
@@ -323,6 +328,84 @@ if [[ -n "$_l1" && -n "$_l2" && -n "$_l3" ]] && (( _l1 < _l2 && _l2 < _l3 )); th
 else
     bad "T8 锁箱步骤顺序被改" "一级=$_l1 lock-head=$_l2 strip-meta=$_l3"
 fi
+
+# ══════════════════════════════════════════════════════════════════════
+echo
+echo "═══ T9-T12：_stage_assert_hide_load（只查本次新增的 DT_NEEDED）═══"
+# ══════════════════════════════════════════════════════════════════════
+# 2026-12-25 云端 run 51805896348：断言把系统库（libz/libEGL/libmediandk…）
+# 和原包自带悬空依赖（libc++_shared/libplt-unwind…）当成本次注入的 ghost →
+# 误杀真实包。判据改为：输入 APK 里就有的 needed 不管，新增的只允许 libnc.so。
+# 用 test_inject_needed.py 的 build_elf 造最小合法 ELF，不复制构造器。
+
+_mk_hide_apk() {   # $1=输出 apk；其余参数 "路径|needed1,needed2"
+    local out="$1"; shift
+    REPO_ROOT="$REPO_ROOT" python3 - "$out" "$@" <<'PYEOF'
+import sys, os, zipfile, struct, ast
+out = sys.argv[1]
+src_path = os.path.join(os.environ['REPO_ROOT'], 'scripts/repack/tests/test_inject_needed.py')
+tree = ast.parse(open(src_path, encoding='utf-8').read())
+fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'build_elf')
+ns = {'struct': struct}
+exec(compile(ast.Module(body=[fn], type_ignores=[]), src_path, 'exec'), ns)
+build_elf = ns['build_elf']
+with zipfile.ZipFile(out, 'w') as z:
+    for spec in sys.argv[2:]:
+        path, _, needed = spec.partition('|')
+        nds = tuple(x for x in needed.split(',') if x)
+        z.writestr(path, build_elf(True, needed=nds, soname=path.rsplit('/', 1)[-1]))
+PYEOF
+}
+
+# ── T9：系统库 + 原包旧缺失依赖；本次只新增 libnc.so → 必须放行 ──────
+d="$WORK/t9"; mkdir -p "$d"
+_mk_hide_apk "$d/in.apk" \
+  'lib/arm64-v8a/libfoo.so|libc.so,libz.so,libgone.so'
+_mk_hide_apk "$d/unsigned.apk" \
+  'lib/arm64-v8a/libfoo.so|libc.so,libz.so,libgone.so,libnc.so' \
+  'lib/arm64-v8a/libnc.so|'
+rc=0
+( ROOT="$REPO_ROOT"; WORK="$d"; IN_APK="$d/in.apk"; _stage_assert_hide_load ) >/dev/null 2>&1 || rc=$?
+check "T9 原包已有的系统库/缺失依赖不误报 → 放行" "$rc" "0"
+
+# ── T10：注入写错名 a.so（同包另一 so 正常有 libnc.so）→ 必须 exit 4 ──
+d="$WORK/t10"; mkdir -p "$d"
+_mk_hide_apk "$d/in.apk" \
+  'lib/arm64-v8a/libgood.so|libc.so' \
+  'lib/arm64-v8a/libbad.so|libc.so'
+_mk_hide_apk "$d/unsigned.apk" \
+  'lib/arm64-v8a/libgood.so|libc.so,libnc.so' \
+  'lib/arm64-v8a/libbad.so|libc.so,a.so' \
+  'lib/arm64-v8a/libnc.so|'
+rc=0; out=""
+out="$( ROOT="$REPO_ROOT"; WORK="$d"; IN_APK="$d/in.apk"; _stage_assert_hide_load 2>&1 )" || rc=$?
+check "T10 注入新增非 libnc.so 的依赖名 → 失败" "$rc" "1"
+if [[ "$out" == *"不是 libnc.so"* && "$out" == *"NEEDED a.so"* ]]; then
+    ok "T10b 报错文案点出写错的 a.so"
+else
+    bad "T10b 报错文案没点出 a.so" "$(echo "$out" | tail -3 | tr '\n' ' ' | cut -c1-120)"
+fi
+
+# ── T11：needed 写了 libnc.so 但包里没有该文件 → 必须失败（rc=3） ────
+d="$WORK/t11"; mkdir -p "$d"
+_mk_hide_apk "$d/in.apk" 'lib/arm64-v8a/libfoo.so|libc.so'
+_mk_hide_apk "$d/unsigned.apk" 'lib/arm64-v8a/libfoo.so|libc.so,libnc.so'
+rc=0; out=""
+out="$( ROOT="$REPO_ROOT"; WORK="$d"; IN_APK="$d/in.apk"; _stage_assert_hide_load 2>&1 )" || rc=$?
+check "T11 挂了 libnc.so 但包内无该文件 → 失败" "$rc" "1"
+if [[ "$out" == *"包里没有 libnc.so"* ]]; then
+    ok "T11b 报错点出缺 libnc.so 文件"
+else
+    bad "T11b 报错文案不对" "$(echo "$out" | tail -2 | tr '\n' ' ' | cut -c1-120)"
+fi
+
+# ── T12：只有 libnc.so、没有业务 so → 本层不适用，放行 ───────────────
+d="$WORK/t12"; mkdir -p "$d"
+_mk_hide_apk "$d/in.apk" 'lib/arm64-v8a/libnc.so|'
+_mk_hide_apk "$d/unsigned.apk" 'lib/arm64-v8a/libnc.so|'
+rc=0
+( ROOT="$REPO_ROOT"; WORK="$d"; IN_APK="$d/in.apk"; _stage_assert_hide_load ) >/dev/null 2>&1 || rc=$?
+check "T12 无业务 so → 本层不适用，放行" "$rc" "0"
 
 echo
 echo "──────────────────────────────────────────────────"

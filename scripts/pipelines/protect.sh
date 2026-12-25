@@ -821,7 +821,7 @@ print(d.get('vmp_targets',0)-d.get('vmp_ok',0))
 _stage_assert_hide_load() {
   echo ""
   echo "🔍 NC_HIDE_LOAD 产物断言"
-  _assert_out="$(ROOT="$ROOT" python3 - "$WORK/unsigned.apk" <<'PYASSERT'
+  _assert_out="$(ROOT="$ROOT" python3 - "$WORK/unsigned.apk" "$IN_APK" <<'PYASSERT'
 import sys, zipfile
 import importlib.util, os
 _spec = importlib.util.spec_from_file_location(
@@ -830,12 +830,24 @@ _m = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_m)
 
 apk = sys.argv[1]
+in_apk = sys.argv[2]
 z = zipfile.ZipFile(apk)
 names = [n for n in z.namelist() if n.startswith('lib/') and n.endswith('.so')]
+# 原包基线（2026-12-25 修）：只抓【本次注入新增】的依赖名。
+# 2026-12-19 版拿每个 needed 名字去查包 → 把系统库（libz/libEGL/libmediandk…）
+# 和原包自带的悬空依赖（libc++_shared/libplt-unwind…）全判成 ghost → 误杀正常包
+# （云端 run 51805896348 的囧次元签名包，18 条全是上述两类）。
+# 现在：在输入 APK 里就有的 needed 一律不管；新增的只允许 libnc.so。
+_zin = zipfile.ZipFile(in_apk)
+_base_needed = {}
+for n in names:
+    try:
+        _base_needed[n] = set(_m.Elf(_zin.read(n)).needed())
+    except Exception:
+        _base_needed[n] = set()
 hit = []
 nc_present = set()
-_ghost = []          # needed 里写了但 APK 里没有的（2026-12-19 加）
-_nameset = set(names)   # 包里所有 so 的完整路径（按 ABI 配 —— arm64 的 nc 不能给 v7a 用）
+_ghost = []          # 本次【新增】且不是 libnc.so 的 needed（写错名才会出现）
 for n in names:
     abi = n.split('/')[1]
     if n.endswith('/libnc.so'):
@@ -850,17 +862,13 @@ for n in names:
         continue
     if 'libnc.so' in e.needed():
         hit.append((abi, n))
-    # ⚠️⚠️ 2026-12-19 新判据：needed 里的**每个名字**，在 lib/<abi>/ 里必须真有那个文件
-    #    起因：S0 分支把 DT_NEEDED 写成 `a.so`（APK 里只有 libnc.so）→
-    #    老断言只查 'libnc.so' in needed()，arm64 那 3 个有 libnc.so → hit 非空
-    #    → 断言通过，但 v7a 那 2 个 so 的 NEEDED 是 a.so → 真机
-    #    `library "a.so" not found`。这条就是补那个漏网。
+    _orig = _base_needed.get(n, set())
     for _nd in e.needed():
-        if _nd in ('libc.so', 'libm.so', 'libdl.so', 'liblog.so',
-                   'libandroid.so', 'libstdc++.so'):
-            continue          # 系统库，不在 APK 里（正常）
-        if f'lib/{abi}/{_nd}' not in _nameset:
-            _ghost.append((abi, n, _nd))
+        if _nd in _orig:
+            continue          # 原包自带：系统库 / 原包自身缺失都不关本次注入的事
+        if _nd == 'libnc.so':
+            continue          # 本次注入加的，下面按 ABI 查 libnc.so 文件在不在
+        _ghost.append((abi, n, _nd))
 print(f"  含 DT_NEEDED libnc.so 的业务 so: {len(hit)} 个")
 for abi, n in hit:
     print(f"    {n}")
@@ -881,10 +889,10 @@ if missing_nc:
     print(f"  ❌ 这些 ABI 挂了依赖但包里没有 libnc.so: {missing_nc}")
     sys.exit(3)
 if _ghost:
-    print(f"  ❌ 有 {len(_ghost)} 个 so 的 DT_NEEDED 指向包里不存在的 so：")
-    for abi, n, nd in _ghost[:8]:
+    print(f"  ❌ 有 {len(_ghost)} 条注入新增的 DT_NEEDED 不是 libnc.so：")
+    for abi, n, nd in _ghost:
         print(f"    {abi}: {n.rsplit('/', 1)[1]} → NEEDED {nd}")
-    print("    → 真机上会 dlopen failed: library \"%s\" not found" % _ghost[0][2])
+    print("    → 注入写错了依赖名，真机上会 dlopen failed: library \"%s\" not found" % _ghost[0][2])
     sys.exit(4)
 print(f"  ✅ 覆盖 ABI: {sorted(abis_hit)}")
 PYASSERT
