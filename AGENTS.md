@@ -43,7 +43,7 @@ configs/v1/config-schema.json 参数 schema（唯一真相，App 读它渲染 UI
 
 **两个上游仓库**（不在这里）：`../nox`（so 段加密设施 · 消费方是
 `tools/nox.zip`）、dpt-shell / Dex2C（打进了 `tools/*.zip`）。
-跨仓库边界见 §1.1 与 `docs/上游仓库-nox.md`。
+跨仓库边界见 §1.1 与 `docs/技术专题/上游仓库-nox.md`。
 
 ## 0.2 入口速查（想改 X → 读哪节）
 
@@ -60,9 +60,9 @@ configs/v1/config-schema.json 参数 schema（唯一真相，App 读它渲染 UI
 | **要写 smali 文本解析 / 参数槽 / 找 smali 文件 / 读 dex** | **`scripts/lib/README.md` 的「先找有没有现成的」表**（20 项：该用哪个库，别自己写） |
 | **要用 scripts/lib 里的东西** | 同上（A/B 两类边界 + `_ALIASES` 别名表） |
 | **读二进制 AXML / AndroidManifest** | `scripts/lib/README.md` 的表 → **`manifest.axml_to_text`**（不要用 androguard 的 `AXMLPrinter`，它要 lxml） |
-| 接 / 改 **字节层（DexPatcher，跳过 smali 往返）** | `docs/待办-字节层接入.md`（实测数字 + 未改完的 `protect.sh` 行号表） |
+| 接 / 改 **字节层（DexPatcher，跳过 smali 往返）** | `docs/技术专题/字节层接入记录.md`（实测数字 + 踩过的坑）+ `docs/待办.md` §1（未完成项） |
 | **不知道该读哪份文档** | **`docs/README.md`**（文档总索引：我要干什么 → 读哪份） |
-| **想知道「还有什么没做」** | **`docs/待办.md`**（当前所有待办：高优先级 / 文档治理 / 字节层遗留） |
+| **想知道「还有什么没做」** | **`docs/待办.md`**（唯一待办文档：所有未完成项汇总） |
 | 不知道"为什么这么写" | `docs/变更历史/`（按时间）+ 源码注释 |
 
 ## 0.3 工作方式（沿用上一版的四条，留着因为确实有用）
@@ -91,7 +91,7 @@ AI 不得"顺手优化"、"重构"、"重命名"、"整理格式"。它们的正
 > 均已不存在。跨仓库边界见 §1.1，冻结契约随源码一起搬到 nox 的 `AGENTS.md`。
 >
 > 📖 **上游仓库 nox 的完整说明（结构 / CLI / 23 项自测 / 两种分发形态 /
-> 加密契约 / 改法与发版流程）见 `docs/上游仓库-nox.md`**。
+> 加密契约 / 改法与发版流程）见 `docs/技术专题/上游仓库-nox.md`**。
 
 ### 1.0 本仓库内的冻结清单
 
@@ -112,7 +112,7 @@ L4（Provider）查 `isNativeReady()` 判定是否 L2；L3 用「L4时未加载+
 | `scripts/lib/apk-common.py` | **APK 解包目录操作的单一真相**（2026-12-13）。`SMALI_DIR_RE` / `iter_smali_dirs` / `smali_dir_to_dex_name` / `find_smali_file` / `read_manifest_text` / `ensure_dcc_dir` / `install_smali_class` / `build_inject_parser` | `scripts/lib/tests/test_apk_common.py`（**35 断言**）✅CI。⚠️ **合并记录**：`SMALI_DIR_RE` 曾有 6 份副本（注释里写着「改动须 grep 三处」）、`find_smali_file` 4 份、`_ensure_dcc_dir` 3 份。判据见 §2.9 |
 | `scripts/lib/axml-read.py` | **二进制 AXML 读取 + boolean 属性原位改写**（2026-12-13）。`iter_chunks` / `read_string_pool` / `iter_start_elements` / `set_boolean_attr` | `scripts/lib/tests/test_axml_read.py`（**29 断言**）+ `scripts/repack/tests/test_patch_axml_attr.py`（18 断言，用真实 manifest）✅CI。⚠️ **只放读取与"原位等尺寸改写"**：重建 AXML（改结构/加属性）留在 `uncheck/axml_edit.py` —— 读写风险等级不同，不合并。<br>**2026-12-19 接 Rust 核心（候选①）**：结构读取层接 `scripts/uncheck/axmlcore/`（**复用 axml_edit 那份，零新增 Rust**），`_AC.ENABLED` → Rust，否则回落纯 Python（逐字节一致，T17a–e 对拍）。⚠️⚠️ **属性元组语义两边不同**：本模块 `attrs[3]` 是 **dataType**（0x12=BOOLEAN / 0x03=STRING），而 `axml_edit.read_attrs` 的 vtype 是 `data[p+12]`（`Res_value.size`，恒 8）→ 所以用 `axmlcore.read_attrs_full()`（第 6 列 dtype），**不能用 `read_attrs()`**；用错列 `set_boolean_attr` 会把全部属性判成「类型异常」。实测样本 apk 70 个元素里 61 个两边不一致（这就是证据）。⚠️ `iter_chunks(strict=False)` **仍走纯 Python**——Rust 的 `axn_iter_chunks` 是「先全解析成 Vec，任一 chunk 坏就整体 Err」，而 strict=False 要的是「**边给边停**」（前面好的 chunk 要照给）→ 语义不同，不能把它的调用方改成 fail-closed |
 
-**2026-12-19：`axml_edit.py` 的 AXML 结构读写层接 Rust 核心**（`scripts/uncheck/axmlcore/` + `axmlcore.py` ctypes + `build-axmlcore.sh`）。`StringPool` / `iter_chunks` / `read_attrs` / `find_application_element` 走 Rust（`_AC.ENABLED`）；无 `libaxmlcore.so` 回落纯 Python（逐字节一致，test-axml.py T16 对拍）。改写策略（set_app_name / add_provider / `_rewrite` 的 resourceId 升序插入）仍在 Python。**2026-12-22：`add_provider` / `set_app_name` 不再要求属性名已在字符串池里** —— 云端 `com.yanben.App` 的 manifest 池只有 47 条 / res map 14 项（从没写过 `<provider>`）→ aapt2 不放用不到的属性名 → 旧实现 fail-closed → `NC_PROVIDER_LOAD=1` 注入失败 → 整条流水线终止。现「缺就补」：属性名追加进池 + **同 index 写进 resource map**（`_extend_res_map()`，不够长就扩、空位填 0＝无 resourceId），元素名与 NS URI 不要 rid。唯一仍 fail-closed：同名串已映射到别的 rid。回归 = `scripts/uncheck/tests/test-axml-pool-extend.py`（32 断言，自带合成夹具；`test-axml.py` 要真实 manifest，CI 上会 skip）。<br>**2026-12-19 晚：`axml-read.py` 也接它（候选①）** — `_AC.ENABLED` → Rust；⚠️ 两边 attrs 语义不同：`axml-read` 的 attrs[3] 是 **dataType**(0x12=BOOLEAN)，而 `axml_edit.read_attrs` 的 vtype 是 `data[p+12]`(size 低字节,恒8) → 用 `axmlcore.read_attrs_full()`(第6列 dtype)，**不能用 read_attrs()**。`iter_chunks(strict=False)` 仍走纯 Python（语义不同：要「边给边停」）。**构建缓存**：三个 `build-*.sh` 有源码哈希 stamp —— 命中就跳过 cargo，CI 实测 8.0s → 0.25s（四个坑见 `docs/Rust重构待办.md` §7b）。
+**2026-12-19：`axml_edit.py` 的 AXML 结构读写层接 Rust 核心**（`scripts/uncheck/axmlcore/` + `axmlcore.py` ctypes + `build-axmlcore.sh`）。`StringPool` / `iter_chunks` / `read_attrs` / `find_application_element` 走 Rust（`_AC.ENABLED`）；无 `libaxmlcore.so` 回落纯 Python（逐字节一致，test-axml.py T16 对拍）。改写策略（set_app_name / add_provider / `_rewrite` 的 resourceId 升序插入）仍在 Python。**2026-12-22：`add_provider` / `set_app_name` 不再要求属性名已在字符串池里** —— 云端 `com.yanben.App` 的 manifest 池只有 47 条 / res map 14 项（从没写过 `<provider>`）→ aapt2 不放用不到的属性名 → 旧实现 fail-closed → `NC_PROVIDER_LOAD=1` 注入失败 → 整条流水线终止。现「缺就补」：属性名追加进池 + **同 index 写进 resource map**（`_extend_res_map()`，不够长就扩、空位填 0＝无 resourceId），元素名与 NS URI 不要 rid。唯一仍 fail-closed：同名串已映射到别的 rid。回归 = `scripts/uncheck/tests/test-axml-pool-extend.py`（32 断言，自带合成夹具；`test-axml.py` 要真实 manifest，CI 上会 skip）。<br>**2026-12-19 晚：`axml-read.py` 也接它（候选①）** — `_AC.ENABLED` → Rust；⚠️ 两边 attrs 语义不同：`axml-read` 的 attrs[3] 是 **dataType**(0x12=BOOLEAN)，而 `axml_edit.read_attrs` 的 vtype 是 `data[p+12]`(size 低字节,恒8) → 用 `axmlcore.read_attrs_full()`(第6列 dtype)，**不能用 read_attrs()**。`iter_chunks(strict=False)` 仍走纯 Python（语义不同：要「边给边停」）。**构建缓存**：三个 `build-*.sh` 有源码哈希 stamp —— 命中就跳过 cargo，CI 实测 8.0s → 0.25s（四个坑见 `docs/待删除/Rust重构待办.md` §7b）。
 | `scripts/lib/zip-format.py` | **ZIP 格式常量与序列化**（2026-12-13）。`LFH_SIG`/`CD_SIG`/`EOCD_SIG` / `build_lfh` / `build_cd` / `find_eocd` / `read_eocd_summary` / `iter_central_directory` | `scripts/lib/tests/test_zip_format.py`（**54 断言**，与 Python 标准库 zipfile 逐字段对拍）✅CI。★ `find_eocd` 处理「comment 里含假 EOCD 签名」—— 朴素 `rfind` 会中招，两个 reuse 脚本历史实现都踩过 |
 
 **2026-12-19：`zip-format.py` 的纯函数接 Rust 核心**（`scripts/lib/zipformat/` + `zipformat_core.py` ctypes + `build-zipformat.sh`）：`find_eocd` / `read_eocd_summary` / `iter_central_directory` / `build_lfh` / `build_cd` 走 Rust（`_ZF.ENABLED`）；无 `libzipformat.so` 回落纯 Python（逐字节一致，test_zip_format.py T11 对拍）。**两个 reuse 脚本的业务不在 Rust**（各自上游 ZIP 结构不同）。
@@ -146,7 +146,7 @@ tools/nox.zip → tools/nox/so-guard/      ← 生产分发形态（静态库）
   只有 *.h + *.py + lib/<abi>/libnox.a，【无 .c】
 ```
 
-> 📖 **上游仓库的完整说明见 `docs/上游仓库-nox.md`**（结构 / CLI / 23 项自测 /
+> 📖 **上游仓库的完整说明见 `docs/技术专题/上游仓库-nox.md`**（结构 / CLI / 23 项自测 /
 > 两种分发形态 / 加密契约 / 改法与发版流程）。本节只讲跨仓库边界。
 
 - **改设施 = 去 nox 仓库改**，冻结契约见该仓库的 `AGENTS.md`。本仓库对它的
@@ -535,7 +535,7 @@ adb shell "cat /storage/emulated/0/Android/data/<包名>/files/ncguard_log.md"
 读到开关也拿不到能降低逆向成本的东西。换回来的是「任何包都能排障」，
 不必为看报告重出特定构建，而线上问题往往拿不到那个构建。
 
-判据与报告格式见 `docs/发布与验证流程.md` 的「怎么看自检报告」一节。
+判据与报告格式见 `docs/操作手册/发布与验证流程.md` 的「怎么看自检报告」一节。
 
 > 📌 **编号说明**：`§2.5` / `§2.7` / `§2.8` **刻意空着** —— 这几节在历史上
 > 被合并 / 删掉（原 2.5 是混淆选型，现为 2.4），但 `§2.9` 这个**被 10 处

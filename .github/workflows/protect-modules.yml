@@ -1087,7 +1087,7 @@ jobs:
       - name: 取 nox 源码（锁箱必需）
         run: |
           set -euo pipefail
-          # nox 是独立上游仓库，与本仓库同级（见 docs/上游仓库-nox.md）
+          # nox 是独立上游仓库，与本仓库同级（见 docs/技术专题/上游仓库-nox.md）
           git clone --depth 1 https://github.com/zzgs219G/nox.git "$GITHUB_WORKSPACE/../nox"
           ls ../nox/scripts/so-guard/nc_guard_boot.c
 
@@ -1765,7 +1765,7 @@ jobs:
           [[ -n "$KEY_PASS"     ]] || missing+=("KEY_PASSWORD")
           if (( ${#missing[@]} > 0 )); then
             echo "❌ 请求了 sign=true 但缺少 Secrets: ${missing[*]}" | tee -a build.log
-            echo "   存法见 docs/AI接手文档.md" | tee -a build.log
+            echo "   存法见 docs/技术专题/AI接手文档.md" | tee -a build.log
             exit 1
           fi
 

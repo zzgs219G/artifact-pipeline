@@ -18,10 +18,10 @@
 
 | 顺序 | 文档 | 它回答什么 | 不读会怎样 |
 |---|---|---|---|
-| 0 | **`docs/发布与验证流程.md`** | **改完代码到交付的完整 SOP**（打 tag / 换分发包 / 云端构建 / 真机验证） | 不打 tag、不换包、走本地构建 —— 交付的东西根本不是改后的代码 |
-| 1 | **`docs/模块联动关系.md`** | 模块之间**已实现**的 8 条隐式联动 + 组合矩阵 | 会重复设计已经做好的东西；会以为「勾 A 就自动有 B」 |
+| 0 | **`docs/操作手册/发布与验证流程.md`** | **改完代码到交付的完整 SOP**（打 tag / 换分发包 / 云端构建 / 真机验证） | 不打 tag、不换包、走本地构建 —— 交付的东西根本不是改后的代码 |
+| 1 | **`docs/技术专题/模块联动关系.md`** | 模块之间**已实现**的 8 条隐式联动 + 组合矩阵 | 会重复设计已经做好的东西；会以为「勾 A 就自动有 B」 |
 | 2 | **`docs/流程文档.md`** §3.7 | stringenc 内部完整机制（桩的两条路线、密钥来源、执行顺序） | 分不清 Java 桩与纯 C 桩的差异 |
-| 3 | **`docs/配置schema.md`** | schema 字段语义、UI 与执行的分工 | 改 schema 时改错层 |
+| 3 | **`docs/操作手册/配置schema.md`** | schema 字段语义、UI 与执行的分工 | 改 schema 时改错层 |
 
 **尤其是 `模块联动关系.md` 联动③④⑤⑧** —— 讲的就是「字符串加密 ↔ 壳」这条链。
 联动⑧（2026-11-10 新增）明写了 **Java 桩与纯 C 桩在这条链上不对称**：
@@ -95,17 +95,17 @@ Java 桩：SEED = JniBridge.gseed()      → 密钥来自壳 so，去掉壳就�
 
 ### 1.1 nox 上游的四个关键事实（改 so 层前必读）
 
-1. **没有 `nc_guard_*.c` 可改** —— 去 `../nox/scripts/so-guard/` 改。
+1. **没有 `nc_guard_*.c` 可改** —— 去 `../../nox/scripts/so-guard/` 改。
    本仓库里连副本都没有（刻意：双源头必然漂移）。
 2. **它有自己的 CLI 和自测**，本仓库文档此前完全没提：
    ```bash
-   cd ../nox
+   cd ../../nox
    ./test.sh                                   # V1–V10，零参数即可跑（判据 0 失败）
    ./nox protect mycode.c --apk app.apk -o libmy.so   # 一条命令编译+加密+strip
    ```
 3. **改完必须换 zip** —— 🔴 **跑一键脚本，别手工 cp**（2026-12-16 加）：
    ```bash
-   cd ../nox && ./test.sh                     # 判据 0 失败
+   cd ../../nox && ./test.sh                     # 判据 0 失败
    # 出混淆包：推 tag 走 nox 的 release.yml（tag 名带 -obf）
    git tag vX.Y.Z-xxx-obf && git push origin vX.Y.Z-xxx-obf
    # 换到本仓库（它会删 tools/nox/、同步登记表、跑回归）：
@@ -115,7 +115,7 @@ Java 桩：SEED = JniBridge.gseed()      → 密钥来自壳 so，去掉壳就�
    ⚠️ **不要手工 `cp tools/nox.zip` + `rm -rf tools/nox`** ——
    那 7 步（混淆在位/来源可追溯/删解压产物/登记表/回归/commit/tag）脚本都写死了，
    手工做总会漏。详见 `AGENTS.md` §1.1「换包只跑 release-nox.sh」。
-4. **两个 tag 陷阱**：tag 总数与最新值一直在涨，**别抄具体值**（取数：`cd ../nox && git tag --list --sort=-v:refname | head -3`）。`v0.4.2` 始终不存在；
+4. **两个 tag 陷阱**：tag 总数与最新值一直在涨，**别抄具体值**（取数：`cd ../../nox && git tag --list --sort=-v:refname | head -3`）。`v0.4.2` 始终不存在；
    CI clone nox 用的是 `ref: main`，不是 tag。详见 `上游仓库-nox.md` §8。
 
 ---
@@ -464,7 +464,7 @@ RELAY_TOKEN=... python3 scripts/trigger_build.py --sigcheck --stringenc \
 
 ```bash
 # nox 改了什么（在 nox 仓库）
-cd ../nox && ./test.sh          # 判据：最后一行「结果: N 通过, 0 失败」（N 会涨，别抄）
+cd ../../nox && ./test.sh          # 判据：最后一行「结果: N 通过, 0 失败」（N 会涨，别抄）
 
 # 分发包要更新（artifact-pipeline 消费的是 zip，不是你的工作区）
 # ⚠️⚠️ 2026-11-24 血的教训（v0.9.48-maps-fix 丢混淆事故）：
@@ -476,14 +476,14 @@ cd ../nox && ./test.sh          # 判据：最后一行「结果: N 通过, 0 �
 #   a)【推荐】nox 侧推 v0.9.48-maps-fix-obf 风格的 tag 走 release.yml（勾 obfuscate）
 #   b) 本地打：先 export AMICE_BUNDLE=<amice-android-ndk-bundle 解压目录>
 export ANDROID_NDK_HOME=/data/data/com.termux/files/home/android-ndk-r29-aarch64/android-ndk-r29
-cd ../nox && bash scripts/make-zip-lib.sh <版本号-obf>      # 静态库形态（生产用，版本名带 -obf）
-cd ../nox && bash scripts/make-zip-src.sh  <版本号>         # 源码形态（仅调试，不需混淆）
+cd ../../nox && bash scripts/make-zip-lib.sh <版本号-obf>      # 静态库形态（生产用，版本名带 -obf）
+cd ../../nox && bash scripts/make-zip-src.sh  <版本号>         # 源码形态（仅调试，不需混淆）
 
 # 🔴 换到本仓库：跑一键脚本（别手工 cp + rm -rf）
 #    它做 7 步：nox 状态 / test.sh / 混淆在位 / 来源可追溯 / 换包+删 tools/nox/ /
 #    登记表同步 / 消费方回归（test-so-lock）/ commit+tag+push（--auto）
 cd /path/to/artifact-pipeline
-bash scripts/tools/release-nox.sh --zip ../nox/dist/nox-<版本-obf>.zip [--auto]
+bash scripts/tools/release-nox.sh --zip ../../nox/dist/nox-<版本-obf>.zip [--auto]
 
 # 回到本仓库：先跑不依赖 NDK 的
 cd artifact-pipeline
@@ -545,7 +545,7 @@ CI 的 `setup-toolchain` action 会校验，源码形态会直接失败：
 
 | 项 | 状态 |
 |---|---|
-| **🟡 artifact-pipeline 已接 DexPatcher 字节层（提交 `4cf43f2`）** | **STEP5 已接线；端到端已在云端跑通**（job `09ttzrb2vs3-62845f45`，106s）。现状/下一步/实测数字/踩过的坑全部在 **`docs/待办-字节层接入.md`**（先读那份）。要点：`apktool d -r -s`（不反汇编）解包 0.36s + 回编 0.81s；注入类单独汇编成 `classes2.dex`（绕开 `DexClassBuilder` 不支持 tries）；⚠️ `-s` 模式 `--no-debug-info` 不生效（dex 仍有 887 个 debug_info）；stringenc/anti-diff 仍绑 smali，**不动** |
+| **🟡 artifact-pipeline 已接 DexPatcher 字节层（提交 `4cf43f2`）** | **STEP5 已接线；端到端已在云端跑通**（job `09ttzrb2vs3-62845f45`，106s）。现状/下一步/实测数字/踩过的坑全部在 **`docs/待删除/待办-字节层接入.md`**（先读那份）。要点：`apktool d -r -s`（不反汇编）解包 0.36s + 回编 0.81s；注入类单独汇编成 `classes2.dex`（绕开 `DexClassBuilder` 不支持 tries）；⚠️ `-s` 模式 `--no-debug-info` 不生效（dex 仍有 887 个 debug_info）；stringenc/anti-diff 仍绑 smali，**不动** |
 | **UI 层不拦 `dex2c_stub` × 纯 C 桩的互斥** | `dex2c_stub` 已从 UI 隐藏（`hidden: true`，2026-11-27），但若有人直传 CLI，仍靠 `trigger_build.py` / `protect.sh` 两层 fail-fast 兜底。schema 没有表达"互斥"的能力（`required.unless` 只能表达"必填豁免"） |
 | `armeabi-v7a` 真机验证 | 本机只有 arm64 |
 | 本地 Termux 产出坏 so 的根因 | 22 字节 SIMD 栈偏移差异，原因未查清。见 §8.4.1 |
@@ -573,7 +573,7 @@ CI 的 `setup-toolchain` action 会校验，源码形态会直接失败：
 
 | 已完成的项 | 结论 |
 |---|---|
-| ~~🔴 P0：`libnc.so` 可被替换成空 so~~ → **✅ 已实现（2026-12-09），真机验证通过** | **实测结论：把 1.2 MB 的 `lib/arm64-v8a/libnc.so` 换成 5 KB 的空 so（只导出 `JNI_OnLoad` + `l9.ir`），App 照常启动。** 四道潜在检测全部不工作：① 壳主动加载 `load_peer_lib("nc")` 必然失败（APEX namespace）；② `dpt_peer_verify_nc` 是空实现（`DPT_EXPECT_NC` 从没传过）；③ nc 的构造器防御壳触发不到；④ 业务侧 `Lx3/ax/zo/l9;` 与 `ir()` **无任何外部引用**（`l9` 只在自身 smali 里出现 2 次，业务 dex 里只有 1 个字符串池条目）。后果：nc 的全部防御（6 路取证书 / 段解密 / `sig_check`）消失，壳的签名校验仍照常跑 → **看起来一切正常**。<br>**修复需三件事，缺一不可**：① 壳拿到 nc 的真实路径（`dladdr` 壳自身路径推 `<dataDir>/../lib/<abi>/libnc.so`，或 Java 侧传 `ApplicationInfo.nativeLibraryDir`）—— ⚠️ 注意壳在 `dpt-libs/<abi>/`、nc 在 `lib/<abi>/`，**目录不同**，现在 `dpt_peer_verify.c` 的"so 同目录回落"根本找不到；② 打开 `DPT_EXPECT_NC` + 把 nc 的 SHA256 编进壳（**需两阶段构建**：先编 nc → 算哈希 → 再编壳，存在循环依赖）；③ 校验失败 fail-closed（`_exit(1)` 逻辑已有，接上即可）<br>**✅ 2026-12-09 完成**：`protect.sh` 逐 ABI 把 nc 的 SHA256 编进壳（壳在 `JNI_OnLoad` 里校验，不符则 `_exit(1)`）。真机验证通过（192.168.1.7）。⚠️ 首版曾因**哈希算早了 568 字节**（objcopy 去 .comment + 一级锁箱会改 nc）导致正常包被误杀闪退 —— 修法是把 STEP3.5（编壳 so）挪到锁箱之后。详见 `../dpt-shell/docs/踩坑与根因.md` 第七节。⚠️ 「换空 so 后拒绝运行」这一步未实测（用户选择理论检查）。⚠️ x86/x86_64 仍敞着 —— 那两个 ABI 没有 nc。 |
+| ~~🔴 P0：`libnc.so` 可被替换成空 so~~ → **✅ 已实现（2026-12-09），真机验证通过** | **实测结论：把 1.2 MB 的 `lib/arm64-v8a/libnc.so` 换成 5 KB 的空 so（只导出 `JNI_OnLoad` + `l9.ir`），App 照常启动。** 四道潜在检测全部不工作：① 壳主动加载 `load_peer_lib("nc")` 必然失败（APEX namespace）；② `dpt_peer_verify_nc` 是空实现（`DPT_EXPECT_NC` 从没传过）；③ nc 的构造器防御壳触发不到；④ 业务侧 `Lx3/ax/zo/l9;` 与 `ir()` **无任何外部引用**（`l9` 只在自身 smali 里出现 2 次，业务 dex 里只有 1 个字符串池条目）。后果：nc 的全部防御（6 路取证书 / 段解密 / `sig_check`）消失，壳的签名校验仍照常跑 → **看起来一切正常**。<br>**修复需三件事，缺一不可**：① 壳拿到 nc 的真实路径（`dladdr` 壳自身路径推 `<dataDir>/../lib/<abi>/libnc.so`，或 Java 侧传 `ApplicationInfo.nativeLibraryDir`）—— ⚠️ 注意壳在 `dpt-libs/<abi>/`、nc 在 `lib/<abi>/`，**目录不同**，现在 `dpt_peer_verify.c` 的"so 同目录回落"根本找不到；② 打开 `DPT_EXPECT_NC` + 把 nc 的 SHA256 编进壳（**需两阶段构建**：先编 nc → 算哈希 → 再编壳，存在循环依赖）；③ 校验失败 fail-closed（`_exit(1)` 逻辑已有，接上即可）<br>**✅ 2026-12-09 完成**：`protect.sh` 逐 ABI 把 nc 的 SHA256 编进壳（壳在 `JNI_OnLoad` 里校验，不符则 `_exit(1)`）。真机验证通过（192.168.1.7）。⚠️ 首版曾因**哈希算早了 568 字节**（objcopy 去 .comment + 一级锁箱会改 nc）导致正常包被误杀闪退 —— 修法是把 STEP3.5（编壳 so）挪到锁箱之后。详见 `../../dpt-shell/docs/踩坑与根因.md` 第七节。⚠️ 「换空 so 后拒绝运行」这一步未实测（用户选择理论检查）。⚠️ x86/x86_64 仍敞着 —— 那两个 ABI 没有 nc。 |
 | ~~`load_peer_lib("nc")` 必然失败~~ → **✅ 已改绝对路径 dlopen（v1.7.0-apath）** | 壳 `JNI_OnLoad` 里 `System.loadLibrary("nc")` 的调用栈只有 `core-oj.jar`，走 ART 的 APEX namespace → `dlopen failed`。nc 实际是被业务 dex 带起来的（`caller=code_cache/xixin_dexes.zip`）。两个可行修法见 `壳防御改造方案.md` §3.5：绝对路径 dlopen / 推迟到 attachBaseContext 之后。⚠️ 由此 `dpt_peer_verify_nc` 即使打开 `DPT_EXPECT_NC` 也无效（那时 nc 还没加载） |
 | ~~**🔴 纯 dex 组合（只勾 anti-diff / 只勾 packer）流水线必失败**~~ → **✅ 已修（2026-12-14）** | 原现象：`protect.sh in.apk out.apk --anti-diff` 报 `❌ 不是目录: $WORK/decompiled` → `inject-direct-load.py` 抛 `RuntimeError: AndroidManifest.xml 不存在或解析失败`。<br>**根因**：STEP5 的 `repack_unpack` 被包在「有 so 需求」的 `if` 里（那句注释写的是「有 so 需求的组合才执行 STEP 3/4」——**但 STEP5 一起被包进去了**），而四层注入段在那个 if **外面**。<br>**修法（三件事，缺一不可）**：<br>① 新增 `_core_needs_so()` —— 把散落 6 处、字面完全相同的「有 so」4 元组判据收成一个函数（唯一真相；散着写已经因此漏过 `--envcheck` 一次，见该函数头注）；<br>② **给 ③④ 层加 `&& _core_needs_so` 守卫** —— 这是解包能提前的**前提**：此前它们靠「解包还没发生 → 注入器报不是目录 → rc=2 → 走跳过分支」侥幸躲过。解包一旦提前，注入器 rc 变 0 → 真的把 `LoaderInit` / `ProviderInit` 写进 dex，却没有 `libnc.so`（**反向验证已确认：删掉守卫，脏包真的出现**）；<br>③ 把 STEP5 解包段（`STEP5_APK` 计算 + `log_step 5` + `repack_unpack`）提到「有 so」条件之外，其后用 `if _core_needs_so; then` 重新接上。<br>**验证**：· 纯 `--anti-diff` rc=0（此前 rc=1）· 纯 `--anti-diff --packer` 真实 dpt 加壳 rc=0 · 产物**无** `LoaderInit/ProviderInit/ncinit` · `test-protect-packer-wiring.sh` **从 8 项红 → 全绿**（它就是为这个 bug 写的）· 反向验证 B：把解包放回 if 内 → 重新 rc=1 · 有 so 组合（`--sigcheck` 真出包）4 层注入全在、证书指纹不变。<br>⚠️ **不是把 6 处判据都换掉** —— 另有 3 处（`SIGCHECK\|ENVCHECK\|TRANSPILE`、`SIGCHECK\|TRANSPILE`、`SIGCHECK\|ENVCHECK`）**刻意少了某项**，属有意，不许为「整齐」也换掉。 |
 | **✅ 共用模块已重整（2026-12-13）：10 个模块，重复清零** | 判据与完整判断表见 `AGENTS.md` §2.9。本轮把「换个调用方答案一样」的重复全部合并：<br>· `SMALI_DIR_RE` 6 份 → `apk-common.py`（注释里曾写着「改动须 grep 三处」）<br>· `find_smali_file` 4 份 · `_ensure_dcc_dir` 3 份 → 同上<br>· AXML 解析 3 份 → `axml-read.py`（+ `set_boolean_attr` 消掉 patch-* 的 16 块）<br>· ZIP 底层序列化 10 块 → `zip-format.py`（与标准库 zipfile 逐字段对拍）<br>· APK 签名块解析 3 份 → `apk-signing.py`（三实现 DER 逐字节一致）<br>· manifest 解析 4 块 → `manifest.py`（零依赖兜底 vs androguard 结果一致）<br>· 注入器 CLI 2 块 → `apk-common.build_inject_parser`<br>**统一入口**：`from scripts.lib import dex, apk` 一行（`__init__.py` 别名表桥接连字符文件名）。<br>**11 份 bootstrap 从 6 行降到 2 行** —— 复用成本降下来，才不会再长出副本。<br>⚠️ **判断错过一次要记住**：`patch-debuggable`/`patch-extractnativelibs` 我最初判「缺省语义相反→不该合并」，错在**只看差异没看共同的 52 行核心**。「有差异」≠「不该合并」，要看差异能否参数化。<br>⚠️ **第二条边界**：风险等级不同的代码即使算法相似也不合并 —— `axml-read`（读，错了是结论错）与 `axml_edit`（写，错了是产物坏）刻意分开。 |
@@ -607,7 +607,7 @@ CI 的 `setup-toolchain` action 会校验，源码形态会直接失败：
 联动已达 8 条、跨 3 个仓库，**要查「某参数谁传给谁」，直接看**：
 
 ```
-docs/模块联动关系.md  §1.0 跨仓库参数总表
+docs/技术专题/模块联动关系.md  §1.0 跨仓库参数总表
 ```
 
 11 行，每行：参数 / 谁生成 / 谁消费 / 存在哪 / 丢失会怎样。

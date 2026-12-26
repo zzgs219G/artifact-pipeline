@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # test-usign-redgreen.sh — uncheck 红绿测试（native 重定向真生效的独立判据）
 #
-# ==== 为什么存在（docs/签名校验接手文档.md §6 待办 1）====
+# ==== 为什么存在（docs/操作手册/签名校验接手文档.md §6 待办 1）====
 # 此前 uncheck 的"生效"判据只有：
 #   ① logcat 看到 "native hook install OK" —— 只证明 hook 【装上】，
 #      不证明【拦住】（2026-11-27 extractNativeLibs 那个藏了 4 天的静默

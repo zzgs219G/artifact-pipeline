@@ -337,7 +337,7 @@ static DIR *proxy_opendir(const char *path) {
  * ⚠️ 编号取自 shadowhook 的 sh_errno.c 消息表，**不是** shadowhook.h 的
  *    SHADOWHOOK_ERRNO_DUP(=36，那是 init/fini 回调重复码)。两套编号不同。
  *    用 US_ 前缀避免与头文件宏撞名。
- * 真机地址实测见 docs/签名校验接手文档.md §2.3。 */
+ * 真机地址实测见 docs/操作手册/签名校验接手文档.md §2.3。 */
 #define US_SH_ERRNO_DUP  16
 #define US_SH_ERRNO_ELF  18
 
@@ -379,7 +379,7 @@ static void patch_all(void) {
     LOGI("shadowhook init ok (v%s)", shadowhook_get_version());
 
     // ══ 按 hookLevel 分档注册 ══
-    // 档位定义与依据见 docs/签名校验接手文档.md §2.3。
+    // 档位定义与依据见 docs/操作手册/签名校验接手文档.md §2.3。
     // 每档是上一档的超集；各 proxy 实现与档位无关，改行为改 proxy_xxx。
     const int lv = s_hook_level;
 

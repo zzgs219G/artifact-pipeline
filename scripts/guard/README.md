@@ -179,7 +179,7 @@ scripts/pipelines/protect.sh
 本模块 include 上游 nox 的 `nc_guard_layout.h`（段名/尺寸/偏移的唯一真相源）。
 该头文件在 `tools/nox.zip` 里，`protect.sh` 从 `$GUARD_SRC` 拷过来。
 
-**改契约先看** [`docs/上游仓库-nox.md`](../../docs/上游仓库-nox.md) §6 的常量表
+**改契约先看** [`docs/技术专题/上游仓库-nox.md`](../../docs/技术专题/上游仓库-nox.md) §6 的常量表
 —— 那里列了全部消费方，改一处会波及三处编译。
 
 ## 文档

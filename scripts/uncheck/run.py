@@ -462,7 +462,7 @@ def run(in_apk, out_apk, keep_work=None, api=30):
         #   试过"最小化 origin.apk"（只留签名块 + 中央目录，4KB）→ 真机崩溃
         #   NoClassDefFoundError：IO 重定向会连 ART 的 dex 懒加载一起劫持，
         #   min-origin 的 ZIP 骨架合法但条目全空，ART 以为拿到正确 APK 却读不到
-        #   内部 dex。详见 docs/签名校验接手文档.md §6 待办 2。
+        #   内部 dex。详见 docs/操作手册/签名校验接手文档.md §6 待办 2。
         #
         # 正解 = 数据复用（FancyBypass 的做法，实测反推）：
         #   origin.apk 的数据区与"整个 APK 的字节"共享，物理上只存一份。

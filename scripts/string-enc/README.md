@@ -533,7 +533,7 @@ amice 源码不在本仓库，引用行号为 2026-11-26 核对时的状态）�
 - `--stringenc-native` 与 `--dex2c-stub` 的互斥在 CLI/protect.sh 层拦截。
   **2026-11-27 现状**：`stub_impl` 已从 schema 删除（Java 桩 2026-11-22 归档），
   `--stringenc` 直接隐含 `--stringenc-native`；`dex2c_stub` 因失去作用对象
-  改为 `hidden: true`（UI 不渲染，CLI 仍可用）。详见 `docs/配置schema.md` §5.6。
+  改为 `hidden: true`（UI 不渲染，CLI 仍可用）。详见 `docs/操作手册/配置schema.md` §5.6。
 - ~~算法可选框（splitmix64 / ChaCha20）未实现~~ → **2026-11-09 已实现**：
   `stringenc.algo`（横向单选；原 `visible_when{stub_impl,c}` 依赖已随
   `stub_impl` 一起删除，现在是恒显示）。
@@ -541,7 +541,7 @@ amice 源码不在本仓库，引用行号为 2026-11-26 核对时的状态）�
   块粒度 8→64 字节带来 **7.6~8.3×** 加速（理论值精确 8.0×：旧版每 8 字节
   重跑一次 20 轮，白算 7/8），整包增量 0.15~0.77 ms。
   ⚠️ 这里刻意不写绝对 MB/s —— 宿主是共享的移动设备，负载与 CPU 频率浮动
-  会让绝对值失真到无法复现（详见 docs/AI接手文档.md §9.5② 的更正说明）。
+  会让绝对值失真到无法复现（详见 docs/技术专题/AI接手文档.md §9.5② 的更正说明）。
   要对比就同进程交替测，只信比值 —— 复现用
   `bash scripts/string-enc/tests/bench-chacha20-blocksize.sh`（会把两版块粒度
   实现内联进同一程序交替跑 5 轮，输出比值与判定）。

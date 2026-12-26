@@ -4318,13 +4318,13 @@ repack_force_debuggable_off "$WORK/decompiled"
 #    判据：`dex-rebalance.py --check --apk <apk>` 会读 header 报余量 ——
 #    贴顶的包要么不要走字节层，要么先在 smali 路径重排。
 #    TODO：给 `-s` 模式实现「按 dex 文件拆分」（不是按 smali 目录）——
-#    见 docs/待办-字节层接入.md。
+#    见 docs/技术专题/字节层接入记录.md。
 if [[ $BYTE_LAYER -eq 0 ]]; then
   python3 "$ROOT/scripts/repack/dex-rebalance.py" "$WORK/decompiled" \
     --apk "$IN_APK" --split \
     || log_warn "[dex-split] 拆分失败，继续（若回编报 out of range 请查此项）"
 else
-  log_info "[dex-split] 字节层路径跳过（-s 模式没有 smali 目录；见 docs/待办-字节层接入.md）"
+  log_info "[dex-split] 字节层路径跳过（-s 模式没有 smali 目录；见 docs/技术专题/字节层接入记录.md）"
 fi
 
 log_mark "STEP5b 回编 + 对齐"

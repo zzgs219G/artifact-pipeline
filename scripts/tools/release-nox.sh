@@ -129,7 +129,7 @@ else
     ok "构建来源: 版本 $_bver · commit $_bsha"
     # ② 若本地有 nox 仓库，核对 tag ↔ commit
     #    --zip 直传模式下 NOX_REPO 为空，按仓库并列布局推一个默认位置
-    #    （../nox，与 docs/上游仓库-nox.md 描述的开发者布局一致）。
+    #    （../nox，与 docs/技术专题/上游仓库-nox.md 描述的开发者布局一致）。
     _nr="${NOX_REPO:-$ROOT/../nox}"
     if [ -d "$_nr/.git" ]; then
         _tagsha=$(git -C "$_nr" rev-parse --short "${_bver}^{commit}" 2>/dev/null || true)

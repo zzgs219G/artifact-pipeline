@@ -1,6 +1,6 @@
 # 上游仓库 nox（so 段加密设施的唯一源码真相源）
 
-> **本文 2026-11-22 按 `../nox` 实际内容重新校准。** 上一版（2026-11-05）写于
+> **本文 2026-11-22 按 `../../nox` 实际内容重新校准。** 上一版（2026-11-05）写于
 > nox v0.9.11，当前已是 **v0.9.47-noreport-obf**，中间隔了 36 个版本 ——
 > 该版有 7 处与源码不符（清单见 §8）。**凡可枚举事实一律给命令，本文不抄值**
 > —— 上一版抄的值全部漂移了。
@@ -10,7 +10,7 @@
 > 📌 **Amice 已改为自己的 fork**：`zzgs219G/amice` 的 **`v0.1.14-dssalt`**
 > （2026-12-07，含两处构建期盐 + 解码链加倍，见下）
 > （不是上游 `fuqiuluo/amice`）。改 amice 或换 bundle 前先读
-> `../nox/scripts/check-obf.sh` 与 `../nox/docs/踩坑记录.md`。
+> `../../nox/scripts/check-obf.sh` 与 `../../nox/docs/踩坑记录.md`。
 >
 > ⚠️ **最容易踩的一条**：代码进 `.ncx`（可执行），数据进 `.ncxr`（可写）。
 > 混放会生成 RWX 段，**Android 14+ 直接拒绝加载**（`UnsatisfiedLinkError`）。
@@ -28,10 +28,10 @@
 | 项 | 值 |
 |---|---|
 | 仓库 | `zzgs219G/nox`（公开） |
-| 本地路径 | 与本仓库**同级**：`../nox` |
+| 本地路径 | 与本仓库**同级**：`../../nox` |
 | 作用 | 把标了 `__attribute__((section(".ncx")))` 的 C 函数加密进独立段，运行时自解密 |
 | 依赖方向 | **单向**：`artifact-pipeline` 消费 nox；nox 不认识本仓库 |
-| 版本 | `cat ../nox/VERSION` **不存在**，见 §8-① |
+| 版本 | `cat ../../nox/VERSION` **不存在**，见 §8-① |
 
 它不加密"已编好的成品 so"——没有 `.ncx` 段就没有可加密的单元；也不接受
 无证书场景——密钥由 APK 证书派生，读不到就 fail-closed。
@@ -140,8 +140,8 @@ nox/
 ## 3. 上游自测：`test.sh` V1–V15（判据 0 失败，**别写死总数**）
 
 ```bash
-cd ../nox && ./test.sh                    # 用 fixtures/sample.apk
-cd ../nox && ./test.sh /path/to/真机.apk   # 用真实包
+cd ../../nox && ./test.sh                    # 用 fixtures/sample.apk
+cd ../../nox && ./test.sh /path/to/真机.apk   # 用真实包
 ```
 
 实测输出（2026-11-22 本机复跑）：**`=== 结果: 52 通过, 0 失败 ===`**
@@ -165,7 +165,7 @@ cd ../nox && ./test.sh /path/to/真机.apk   # 用真实包
 | V14 | 源文件清单一致性（2026-11-13；`LIB_SRCS` 与扫描结果对得上） |
 | V15 | 版本文档与 git tag 一致性（2026-11-13） |
 
-测试设计上有三条**假绿防线**（`../nox/AGENTS.md` §3.2），值得本仓库的人知道：
+测试设计上有三条**假绿防线**（`../../nox/AGENTS.md` §3.2），值得本仓库的人知道：
 
 1. 判据必须是**真调用**，不能用 `dlsym` 拿到符号就算过（符号在 `.dynsym` 里
    与"段是否解密"无关）；
@@ -179,8 +179,8 @@ cd ../nox && ./test.sh /path/to/真机.apk   # 用真实包
 
 | 形态 | 打包脚本（在上游） | 包内容 | 谁用 |
 |---|---|---|---|
-| **静态库**（生产，默认） | `../nox/scripts/make-zip-lib.sh` | `*.h` + `*.py` + `lib/<abi>/libnox.a` | `tools/nox.zip` |
-| 源码 | `../nox/scripts/make-zip-src.sh` | `*.c` + `*.h` + `*.py` | 仅回归测试 |
+| **静态库**（生产，默认） | `../../nox/scripts/make-zip-lib.sh` | `*.h` + `*.py` + `lib/<abi>/libnox.a` | `tools/nox.zip` |
+| 源码 | `../../nox/scripts/make-zip-src.sh` | `*.c` + `*.h` + `*.py` | 仅回归测试 |
 
 **C 实现不外泄**：静态库形态里没有任何 `.c`，`nc_guard_boot.c` 的解锁逻辑
 以机器码形式存在于 `.a`。
@@ -193,7 +193,7 @@ nc_guard_boot.o     nc_guard_jni.o      nc_guard_key.o     nc_guard_paths.o
 nc_guard_probe.o    nc_guard_report.o   nc_guard_crypto.o  nc_guard_xor.o
 ```
 
-**8 个 `.o`**，不是 4 个也不是 5 个。真相源是 `../nox/scripts/make-zip-lib.sh` 的 `LIB_SRCS`：
+**8 个 `.o`**，不是 4 个也不是 5 个。真相源是 `../../nox/scripts/make-zip-lib.sh` 的 `LIB_SRCS`：
 
 ```bash
 LIB_SRCS="nc_guard_boot nc_guard_probe nc_guard_key nc_guard_paths \
@@ -239,13 +239,13 @@ protect.sh 入口
 `ensure_nox` 的幂等判据是 `tools/nox/so-guard/nc_guard_layout.h` 存在
 —— **两种形态都必有这个文件**，所以切换形态不会误用旧解压产物。
 版本号从包内 `nox/VERSION` 读出并打进构建日志（**该文件只在 zip 里，
-`../nox/VERSION` 不存在**，见 §8-①）。
+`../../nox/VERSION` 不存在**，见 §8-①）。
 
 ### 5.2 回归测试（只认源码）
 
 ```
 ensure_nox_src()            scripts/lib/common.sh
-  └─ 唯一来源：$ROOT/../nox/scripts/so-guard
+  └─ 唯一来源：$ROOT/../../nox/scripts/so-guard
      找不到就 exit 1，并打印 clone 命令
 ```
 
@@ -261,7 +261,7 @@ ensure_nox_src()            scripts/lib/common.sh
 ## 6. 加密契约：`nc_guard_layout.h`
 
 消费方也 include 它（`nc_link.c` / `env_check.c` / `sig_check.c` 三处），
-所以改它**必然波及本仓库**。当前值（与 `../nox/scripts/so-guard/nc_guard_layout.h` 逐字核对）：
+所以改它**必然波及本仓库**。当前值（与 `../../nox/scripts/so-guard/nc_guard_layout.h` 逐字核对）：
 
 | 常量 | 值 | 说明 |
 |---|---|---|
@@ -301,7 +301,7 @@ Sh : make-sig-hash.sh（本仓库；sed 抽 NC_SEC_CONST，抽不到即 exit 1�
 
 > **段架构的细节不在本文维护。** `.ncr`/`.ncq`/`.ncs`/`.nct`/`.ncv`/`.ncw`
 > 这 6 个 VMP 段的分工、两套 VM 的由来、以及历次重构的失败方案，
-> 唯一真相源是 **`../nox/docs/so防护架构.md` §15**。本文只保证"常量名与
+> 唯一真相源是 **`../../nox/docs/so防护架构.md` §15**。本文只保证"常量名与
 > 数值对得上"，不重复解释设计。
 
 ---
@@ -317,7 +317,7 @@ workflow）。**设施的 `.c`/`.py` 与本仓库无关。**
 
 ```bash
 # ① 改 + 自测（判据 0 失败）
-cd ../nox
+cd ../../nox
 ./test.sh
 
 # ② 打静态库形态的包（生产用；需要 NDK）
@@ -326,11 +326,11 @@ bash scripts/make-zip-lib.sh "$(git describe --tags --always)"
 
 # ③ 换到本仓库 —— 🔴 跑一键脚本，别手工 cp + rm -rf
 cd ../artifact-pipeline
-bash scripts/tools/release-nox.sh --zip ../nox/dist/nox-<VER>-obf.zip [--auto]
+bash scripts/tools/release-nox.sh --zip ../../nox/dist/nox-<VER>-obf.zip [--auto]
 
 # ④ 脚本已跑过回归；想单独再跑就：
 python3 scripts/actions/tests/test-docs-paths.py
-bash scripts/lib/tests/test-so-lock.sh       # 需 ../nox 源码形态
+bash scripts/lib/tests/test-so-lock.sh       # 需 ../../nox 源码形态
 ```
 
 > **为什么必须走脚本**：手工 7 步（nox 状态 / test.sh / **混淆在位** /
@@ -368,7 +368,7 @@ bash scripts/lib/tests/test-so-lock.sh       # 需 ../nox 源码形态
 
 | # | 上一版说 | 实际 | 影响 |
 |---|---|---|---|
-| ① | `cat ../nox/VERSION` 取版本 | **该文件不存在**，只存在于 zip 内（`make-zip-lib.sh:286` 生成） | 按文档执行会 `No such file` |
+| ① | `cat ../../nox/VERSION` 取版本 | **该文件不存在**，只存在于 zip 内（`make-zip-lib.sh:286` 生成） | 按文档执行会 `No such file` |
 | ② | `git ls-files` 24 个文件 | **49 个** | 目录树缺 25 项，含整个 `docs/` 与 `vmp-profile-func/` |
 | ③ | `.a` 里 5 个 `.o` | **8 个**（`LIB_SRCS` 也是 8 个） | 漏 `xor`/`crypto`/`report`，会误判 selftest 符号来源 |
 | ④ | 自测 V1–V10 / 23 项 | **V1–V15 / 52 项** | 缺 V10–V15 六组，其中 V11/V13 是段架构的核心断言 |
@@ -426,15 +426,15 @@ AMICE_VM_DESCRIPTOR_SALT  # → descriptor seed → 解释器「怎么还原」
   推导」—— 这三步是攻击者还原字节码的必经环节。原来 seed 的输入全可预测
   （固定常量 + profile 名 + scope 枚举 + 函数名），能被离线算出。
 
-详见 nox 仓库 `docs/VMP覆盖清单.md` §0（含"已评估但决定不做"的三项及理由）。
+详见 nox 仓库 `docs/技术专题/VMP覆盖清单.md` §0（含"已评估但决定不做"的三项及理由）。
 
 ---
 
 ## 9. 一句话交接
 
-> **改 so 层的东西 = 去 `../nox` 改，本仓库里没有 `nc_guard_*.c`。**
-> 改完跑 `../nox/test.sh`（判据 0 失败）→ 打 `make-zip-lib.sh` → 换
+> **改 so 层的东西 = 去 `../../nox` 改，本仓库里没有 `nc_guard_*.c`。**
+> 改完跑 `../../nox/test.sh`（判据 0 失败）→ 打 `make-zip-lib.sh` → 换
 > `tools/nox.zip` → 跑 `test-so-lock.sh`（项数看输出末行）。
 >
-> 查段架构 → `../nox/docs/so防护架构.md` §15（唯一真相源）。
-> 查踩坑 → `../nox/docs/踩坑记录.md`。
+> 查段架构 → `../../nox/docs/so防护架构.md` §15（唯一真相源）。
+> 查踩坑 → `../../nox/docs/踩坑记录.md`。

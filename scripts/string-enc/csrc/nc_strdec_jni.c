@@ -519,7 +519,7 @@ static int nc_phdr_cb(struct dl_phdr_info *info, size_t size, void *data)
 }
 
 /* 纯 C 桩 ↔ 壳 so 联动（2026-11-10）。完整契约见
- * docs/模块联动关系.md 联动⑧ + §1.0。三个易错点：
+ * docs/技术专题/模块联动关系.md 联动⑧ + §1.0。三个易错点：
  * ① 壳侧必须 extern "C"，否则 mangling 成 _Z10ncg_strkeyv，dlsym 静默失败
  * ② 包壳时 cfg.h 不定义 NC_STRDEC_KEY_BYTES（回退分支编不进去 = 设计）
  * ③ 种子按大端拆字节，与 protect.sh 生成常量、set_key 读法三方一致 */

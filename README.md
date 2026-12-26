@@ -9,24 +9,24 @@ GitHub Actions 脚本集合，按配置顺序执行构建步骤。
 
 | 你要做什么 | 读哪份 |
 |---|---|
-| **改完代码要发版**（打 tag / 换分发包 / 跑构建的顺序） | **[docs/发布与验证流程.md](docs/发布与验证流程.md)** ← 每次发版前必读 |
+| **改完代码要发版**（打 tag / 换分发包 / 跑构建的顺序） | **[docs/操作手册/发布与验证流程.md](docs/操作手册/发布与验证流程.md)** ← 每次发版前必读 |
 | **第一次接触**（这个仓库干什么、目录怎么分、数据怎么流） | [docs/流程文档.md](docs/流程文档.md) §0（总览 + **§0.1b 全景图** + §0.2 目录树） |
 | **字符串加密怎么工作 / 联动怎么接** | [scripts/string-enc/README.md](scripts/string-enc/README.md) → `docs/流程文档.md` §3.7 |
 | **anti-diff 怎么设计的** | [scripts/anti-diff/README.md](scripts/anti-diff/README.md) |
-| **so 段加密怎么实现的 / 要改它** | [docs/上游仓库-nox.md](docs/上游仓库-nox.md) → 改完去 `../nox` 跑 `test.sh` |
+| **so 段加密怎么实现的 / 要改它** | [docs/技术专题/上游仓库-nox.md](docs/技术专题/上游仓库-nox.md) → 改完去 `../nox` 跑 `test.sh` |
 | **还有什么没做** | [docs/待办.md](docs/待办.md) |
 | **跑一次构建**（流程、参数、验收） | [docs/流程文档.md](docs/流程文档.md) |
 | **遇到报错**（现象 → 根因 → 修法） | [docs/报错速查.md](docs/报错速查.md) |
-| **要看 so 自检报告** | [docs/发布与验证流程.md](docs/发布与验证流程.md) 的「怎么看自检报告」一节 |
-| **查哪些函数进了 VMP**（谁没进 / 为什么跳过 / 膨胀多少） | **[docs/VMP覆盖清单.md](docs/VMP覆盖清单.md)** |
-| **改代码前的硬约束**（冻结清单、契约、纪律） | [docs/AI接手文档.md](docs/AI接手文档.md) |
+| **要看 so 自检报告** | [docs/操作手册/发布与验证流程.md](docs/操作手册/发布与验证流程.md) 的「怎么看自检报告」一节 |
+| **查哪些函数进了 VMP**（谁没进 / 为什么跳过 / 膨胀多少） | **[docs/技术专题/VMP覆盖清单.md](docs/技术专题/VMP覆盖清单.md)** |
+| **改代码前的硬约束**（冻结清单、契约、纪律） | [docs/技术专题/AI接手文档.md](docs/技术专题/AI接手文档.md) |
 | **改 so 层防护**（段布局 / VMP / 密钥链） | [../nox/docs/so防护架构.md](../nox/docs/so防护架构.md) §0 和 §15 |
 | **查某个决定当时为什么这么做** | [docs/变更历史/](docs/变更历史/README.md)（4 份分卷，**按关键词 grep**） |
-| **配置项怎么填** | [docs/配置schema.md](docs/配置schema.md) |
-| **模块之间怎么联动** | [docs/模块联动关系.md](docs/模块联动关系.md) |
+| **配置项怎么填** | [docs/操作手册/配置schema.md](docs/操作手册/配置schema.md) |
+| **模块之间怎么联动** | [docs/技术专题/模块联动关系.md](docs/技术专题/模块联动关系.md) |
 | **去签名校验模块**（`scripts/uncheck/`，**不是加固**） | [scripts/uncheck/README.md](scripts/uncheck/README.md) |
-| **签名校验接手的缺口与补法**（native 层 / IO 重定向 / 未验证项） | [docs/签名校验接手文档.md](docs/签名校验接手文档.md) |
-| **注入点怎么选**（进程启动时序 / attachBaseContext / Provider / appComponentFactory） | [docs/Android进程启动时序.md](docs/Android进程启动时序.md) |
+| **签名校验接手的缺口与补法**（native 层 / IO 重定向 / 未验证项） | [docs/操作手册/签名校验接手文档.md](docs/操作手册/签名校验接手文档.md) |
+| **注入点怎么选**（进程启动时序 / attachBaseContext / Provider / appComponentFactory） | [docs/技术专题/Android进程启动时序.md](docs/技术专题/Android进程启动时序.md) |
 
 ### ⚠️ 本仓库有两条方向相反的线
 

@@ -1,7 +1,7 @@
 /*
  * ProbeApp.java — uncheck 红绿测试的探针 Application。
  *
- * ==== 为什么需要它（2026-11-28，docs/签名校验接手文档.md §6 待办 1）====
+ * ==== 为什么需要它（2026-11-28，docs/操作手册/签名校验接手文档.md §6 待办 1）====
  * uncheck 的"生效"此前只有两个判据：
  *   ① adb logcat | grep USign 看到 "native hook install OK"（只证明 hook 装上了）
  *   ② 目标 App 业务正常（黑盒，且被 Java 层掩盖过 native 层失效 —— 见
