@@ -71,7 +71,7 @@ anti-diff-dex.py <解包目录> [--seed N] [--max-cond-flip N] [--no-f]
   E（条件反折）、C+（return 前 `const/4`）；跳过 `<init>/<clinit>`、native、
   含 try 的方法、系统/依赖类白名单。D 里 wide/long/double、invoke 的 J/D 参数、
   /range 区间寄存器锁定不拆，并按字段位宽（≤15/≤255/≤65535）分池置换。
-- 实测（`scripts/样本.apk` 的 7.26MB `classes.dex`）：C0+D+F+E+C+ 约 **10–15s**
+- 实测（**旧样本** 7.26MB `classes.dex`；2026-12-26 样本已更新为 9.38MB dex）：C0+D+F+E+C+ 约 **10–15s**
   （smali 路径云端 136s）；`normdiff.py` 归一化后有指令差异的方法
   **65.11%**（smali 版 50.32%）；产物通过 `DexVerify`；**v2（C0+D）真机已验证
   安装启动不闪退**（2026-12-26 用户实测）。
@@ -154,7 +154,8 @@ python3 scripts/anti-diff/tools/normdiff.py a.smali b.smali
 → 因此本工具是**近似尺，不等于 MT 100% 仿真**；MT 实机对比才是终判。
 
 自检：`python3 scripts/anti-diff/tests/test_normdiff.py`（10 断言，已挂 CI）。
-样本实测（normdiff 下）：smali 版 **50.32%** 方法有差异，字节层 v2 **65.11%**。
+样本实测（normdiff 下，**旧样本 7.26MB dex**）：smali 版 **50.32%** 方法有差异，字节层 v2 **65.11%**；
+字节层 v3 只改 goto 形态，差异比例不变（65.11%），体积更低（见上）。
 
 ## 性能特征（2026-12-10 实测，cProfile）
 
