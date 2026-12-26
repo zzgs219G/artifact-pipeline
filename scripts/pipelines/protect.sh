@@ -169,9 +169,9 @@ _use_byte_layer() {
 #    实测 55 个包：阈值 55000 → 24 个回退；阈值 65520 → 11 个。
 #
 # 判据：直接读 APK 里每个 dex 的 header（只读 112 字节，毫秒级）。
-# ⚠️ 为什么不用 `dex-rebalance.py --check`：它的 **rc 恒为 0**
-#    （`return 0 if check_only(...) in (0, 2) else 1` —— 0 和 2 都返回 0），
-#    拿不到「需要重排」这个事实。直接读 header 更简单。
+# ⚠️ 为什么不用 `dex-rebalance.py --check`：它的阈值是重排阈值（55000，按定义数
+#    × 系数估算），比这里粗；这里直接读每个 dex header 精确算 65536 余量。
+#    （其 `--check` 退出码原先恒 0，2026-12-26 已修为 0/2/1，但阈值口径不变。）
 DEX_INJECT_NEED=16          # 单坑实测增量 ≈ 3，取 16 当余量（5 倍多）
 _dex_has_room() {
   [[ -f "$IN_APK" ]] || return 0

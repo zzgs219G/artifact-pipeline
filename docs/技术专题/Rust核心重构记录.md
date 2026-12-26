@@ -281,4 +281,23 @@ so-lock 52 项 11 s · 编译 injectneeded 9 s（**cache 未命中那次；命�
 
 ---
 
+---
 
+## 8. 2026-12-27 第 0 步闸门验证 & 后续 Rust 化审计结论
+
+### 第 0 步闸门：✅ 通过
+
+| 判据 | 证据 |
+|---|---|
+| 三个核心现场编译 | 本机 `cargo 1.100.1`，`bash scripts/{lib/build-zipformat.sh,uncheck/build-axmlcore.sh,repack/build-injectneeded.sh}` 全部成功 |
+| 3/3 真的走 Rust | `python3 scripts/dev/rust-status.py` → 3/3 ✅（`BACKEND == 'rust'`） |
+| 三组对拍真的跑、不是 skip | `test_inject_needed.py` 74/0（T16a–e）、`test_zip_format.py` 54/0（T11a–f）、`test-axml.py <真实 manifest>` 全过（T16a–d），输出无「⏭️ 跳过」 |
+| CI step 级结论 | GitHub run `51977192849`：三个「编译 …（Rust 核心）」step 全 `success`；日志中 T16a/T16b/T11a 等真实打印（非 skipped） |
+| 反向验证（必须红过） | ① `zipformat::find_eocd` 返回值 +1 → `test_zip_format.py` rc=1；② `axn_pool_count` +1 → `test-axml.py` T16d「144 vs 143」失败、`test_axml_read.py` rc=1；③ `noxin_needed_list` 少写一条 → `test_inject_needed.py` 60 通过 / 14 失败。三处 `git checkout` 还原重编后均恢复全绿 |
+
+### 后续 Rust 化判断：没有"必须做"的项
+
+- **已覆盖**：ZIP（zipformat）、AXML（axmlcore）、ELF（injectneeded）底层解析与有界读写。
+- **明确不做**：`dexcore`（`lib-dex.py`，新增第二份实现且毫秒级无速度收益）、ELF 注入策略搬 Rust（已有 74 断言，写坏产物风险）、`apk-signing.py`（冻结跨语言契约，每包只解析 2~3 次）、Java dexlib2 热路径重写（大工程高风险，除非 anti-diff 成瓶颈）。
+- 剩余唯一可选清理：`axmlcore.py` 的 `_buf(data)` 每元素重复整块拷贝（R2，见 `docs/待办.md` §2），只影响 ms 级解析、属代码卫生。
+- 原则：**不为重构而重构；同一份逻辑不重复写两套**（继续保留 Rust 核心 + 缺 `.so` 时 Python 回落是刻意的健壮性设计，不新增第 4 套样板，除非有明确收益）。

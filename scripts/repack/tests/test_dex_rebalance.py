@@ -284,6 +284,43 @@ def main():
         else:
             bad('类丢失: %d / 20' % n)
 
+    # ── 10. --check 退出码（2026-12-26 修：原先 0 和 2 都返回 0）──
+    print('\n── 10. --check 退出码（0=无需重排 / 2=需要重排 / 1=失败）──')
+    with tempfile.TemporaryDirectory() as td:
+        apk_ok = os.path.join(td, 'ok.apk')
+        apk_big = os.path.join(td, 'big.apk')
+        apk_nodex = os.path.join(td, 'nodex.apk')
+        make_apk(apk_ok, [('classes.dex', 1000, 100, 100)])
+        make_apk(apk_big, [('classes.dex', 6000, 100, 100)])
+        with zipfile.ZipFile(apk_nodex, 'w') as z:
+            z.writestr('AndroidManifest.xml', b'\x03\x00\x08\x00' + b'\0' * 32)
+        r_ok = M.main(['--check', '--apk', apk_ok, '--threshold', '5000'])
+        r_big = M.main(['--check', '--apk', apk_big, '--threshold', '5000'])
+        r_bad = M.main(['--check', '--apk', apk_nodex, '--threshold', '5000'])
+        if r_ok == 0 and r_big == 2 and r_bad == 1:
+            ok('--check 退出码 0/2/1 正确（roomy=%d big=%d nodex=%d）'
+               % (r_ok, r_big, r_bad))
+        else:
+            bad('--check 退出码错: roomy=%d big=%d nodex=%d（期望 0/2/1）'
+                % (r_ok, r_big, r_bad))
+        # 非 --check 路径：APK 读不了（没 dex）不能装成「无需重排」
+        make_smali(td, 'smali', [('a.smali', 100)])
+        r_err = M.main([td, '--apk', apk_nodex, '--threshold', '5000'])
+        if r_err == 1:
+            ok('正常路径遇到无 dex 的 APK 返回 1（不再静默返回 0）')
+        else:
+            bad('正常路径无 dex APK 返回 %d（期望 1）' % r_err)
+
+    # ── 11. 单一入口定义（2026-12-26 删除文件尾重复副本）──
+    print('\n── 11. 文件内不重复定义 main / split_oversized ──')
+    src = open(TARGET, encoding='utf-8').read()
+    n_main = src.count('\ndef main(')
+    n_split = src.count('\ndef split_oversized(')
+    if n_main == 1 and n_split == 1:
+        ok('main / split_oversized 各只定义 1 次')
+    else:
+        bad('重复定义: main=%d split_oversized=%d' % (n_main, n_split))
+
     print('\n=== 结果: %d 通过, %d 失败 ===' % (PASS, FAIL))
     return 0 if FAIL == 0 else 1
 
