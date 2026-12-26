@@ -54,13 +54,13 @@ b_mul=$(echo "$BEFORE" | sed -n 's/.*mulLit8=\([0-9]*\).*/\1/p')
 a_mul=$(echo "$AFTER"  | sed -n 's/.*mulLit8=\([0-9]*\).*/\1/p')
 [ "$a_mul" -gt "$b_mul" ] || { echo "❌ mul-int/lit8 没增加: $b_mul -> $a_mul"; exit 1; }
 
-echo "== 幂等验证（--no-d：D 为随机置换本身不幂等）=="
-# 用原始未处理 dex 重跑 --no-d 两次，保证第二次真的零改动
+echo "== 幂等验证（--no-d --no-e：字节层 D/E 均不幂等，C0/F/C+ 幂等）=="
+# 用原始未处理 dex 重跑 --no-d --no-e 两次，保证第二次真的零改动
 mkdir -p "$WORK/idem"
 unzip -o -q "$SAMPLE" classes.dex -d "$WORK/idem"
-python3 "$HERE/../anti-diff-dex.py" "$WORK/idem" --no-d >/dev/null
+python3 "$HERE/../anti-diff-dex.py" "$WORK/idem" --no-d --no-e >/dev/null
 H1=$(sha256sum "$WORK/idem/classes.dex" | awk '{print $1}')
-OUT2="$(python3 "$HERE/../anti-diff-dex.py" "$WORK/idem" --no-d)"
+OUT2="$(python3 "$HERE/../anti-diff-dex.py" "$WORK/idem" --no-d --no-e)"
 echo "$OUT2"
 echo "$OUT2" | grep -q 'C0=0 D=0 F=0 E=0 C+=0' || { echo '❌ 第二次运行仍有改动（不幂等）'; exit 1; }
 H2=$(sha256sum "$WORK/idem/classes.dex" | awk '{print $1}')

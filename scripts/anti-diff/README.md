@@ -71,11 +71,15 @@ anti-diff-dex.py <解包目录> [--seed N] [--max-cond-flip N] [--no-f]
   E（条件反折）、C+（return 前 `const/4`）；跳过 `<init>/<clinit>`、native、
   含 try 的方法、系统/依赖类白名单。D 里 wide/long/double、invoke 的 J/D 参数、
   /range 区间寄存器锁定不拆，并按字段位宽（≤15/≤255/≤65535）分池置换。
-- 实测（`scripts/样本.apk` 的 7.26MB `classes.dex`）：C0+D+F+E+C+ 约 **9–11s**
+- 实测（`scripts/样本.apk` 的 7.26MB `classes.dex`）：C0+D+F+E+C+ 约 **10–15s**
   （smali 路径云端 136s）；`normdiff.py` 归一化后有指令差异的方法
   **65.11%**（smali 版 50.32%）；产物通过 `DexVerify`；**v2（C0+D）真机已验证
   安装启动不闪退**（2026-12-26 用户实测）。
-- 幂等：C0/F/E/C+ 幂等；D 是随机置换不幂等（流水线每次只跑一次）。
+- **体积**（2026-12-26 优化）：E 的 goto 从固定 `goto/32`（3 code units）改成
+  最短形态（DexPool `fixInstructions` 自动升级 10t/16t/32t），同强度下
+  `classes.dex` 原始 +73.4KB（+1.01%）、签名 APK 净增 **+36.8KB（+0.78%）**；
+  v2 原为 +53.1KB（+1.12%），smali 版 +69.5KB（+1.47%）。
+- **幂等**：C0/F/C+ 幂等；D（随机置换）与 E（自然 if-else 同形）不幂等（流水线每次只跑一次；测试幂等用 `--no-d --no-e`）。
 - 未做：B（块重排）/ A（dex 无标签名，两者本就不落 dex 差异）。
 - 回归：`bash scripts/anti-diff/tests/test-byte-smoke.sh`（已挂 CI）。
 

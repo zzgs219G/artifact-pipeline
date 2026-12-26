@@ -51,6 +51,7 @@ def main(argv=None):
     ap.add_argument('--no-f', action='store_true', help='关闭变换 F（shl⇄mul）')
     ap.add_argument('--no-d', action='store_true', help='关闭变换 D（寄存器重编号）')
     ap.add_argument('--no-c0', action='store_true', help='关闭变换 C0（locals 提升）')
+    ap.add_argument('--no-e', action='store_true', help='关闭变换 E（条件反折）')
     args = ap.parse_args(argv)
 
     root = os.path.abspath(args.decompiled)
@@ -75,6 +76,8 @@ def main(argv=None):
         cmd.append('--no-d')
     if args.no_c0:
         cmd.append('--no-c0')
+    if args.no_e:
+        cmd.append('--no-e')
     r = subprocess.run(cmd)
     return r.returncode
 

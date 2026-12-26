@@ -65,8 +65,8 @@ import java.util.Set;
  * 以及 {@code SKIP_CLASS_PREFIXES} 里的系统/依赖类。
  * 不做的：A（标签名在 dex 里不存在）、B（块重排，类内顺序不落 dex）。</p>
  *
- * <p>⚠️ 幂等：C0/F/E/C+ 幂等；<b>D 是随机置换、不幂等</b>（流水线每次只跑一次）。
- * 回归里验证幂等用 {@code --no-d}。</p>
+ * <p>⚠️ 幂等：C0/F/C+ 幂等；<b>D（随机置换）与 E（自然 if-else 形态与生成形态同形）不幂等</b>
+ * （流水线每次只跑一次）。回归里验证幂等用 {@code --no-d --no-e}。</p>
  *
  * <p>⚠️ 用 dexlib2 的 MutableMethodImplementation + DexPool 全量重写（与
  * {@code StringEncBridge} 同一条已验证的路）：插入/替换指令会移动后续指令地址，
@@ -102,6 +102,7 @@ public final class AntiDiffBridge {
         boolean enableF = true;
         boolean enableD = true;
         boolean enableC0 = true;
+        boolean enableE = true;
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
                 case "--dir": dir = args[++i]; break;
@@ -110,6 +111,7 @@ public final class AntiDiffBridge {
                 case "--no-f": enableF = false; break;
                 case "--no-d": enableD = false; break;
                 case "--no-c0": enableC0 = false; break;
+                case "--no-e": enableE = false; break;
                 default: fail("未知参数: " + args[i]);
             }
         }
@@ -122,7 +124,7 @@ public final class AntiDiffBridge {
         Arrays.sort(dexes);
         long t0 = System.nanoTime();
         for (File dex : dexes) {
-            processDex(dex, seed, maxCondFlip, enableF, enableD, enableC0);
+            processDex(dex, seed, maxCondFlip, enableF, enableD, enableC0, enableE);
         }
         System.out.println("✅ anti-diff(byte) 完成: 处理 " + statClasses + " 个类 / "
             + statMethods + " 个方法, C0=" + statC0 + " D=" + statD + " F=" + statF
@@ -131,7 +133,8 @@ public final class AntiDiffBridge {
     }
 
     private static void processDex(File dexFile, long seed, int maxCondFlip,
-                                   boolean enableF, boolean enableD, boolean enableC0)
+                                   boolean enableF, boolean enableD, boolean enableC0,
+                                   boolean enableE)
             throws Exception {
         byte[] raw = Files.readAllBytes(dexFile.toPath());
         DexBackedDexFile f = new DexBackedDexFile(Opcodes.getDefault(), raw);
@@ -145,8 +148,8 @@ public final class AntiDiffBridge {
             statClasses++;
             List<ImmutableMethod> dm = new ArrayList<ImmutableMethod>();
             List<ImmutableMethod> vm = new ArrayList<ImmutableMethod>();
-            for (Method m : c.getDirectMethods()) dm.add(rewriteMethod(c, m, seed, maxCondFlip, enableF, enableD, enableC0, ops));
-            for (Method m : c.getVirtualMethods()) vm.add(rewriteMethod(c, m, seed, maxCondFlip, enableF, enableD, enableC0, ops));
+            for (Method m : c.getDirectMethods()) dm.add(rewriteMethod(c, m, seed, maxCondFlip, enableF, enableD, enableC0, enableE, ops));
+            for (Method m : c.getVirtualMethods()) vm.add(rewriteMethod(c, m, seed, maxCondFlip, enableF, enableD, enableC0, enableE, ops));
             pool.internClass(new ImmutableClassDef(
                 c.getType(), c.getAccessFlags(), c.getSuperclass(), c.getInterfaces(),
                 c.getSourceFile(), c.getAnnotations(), c.getStaticFields(),
@@ -175,7 +178,7 @@ public final class AntiDiffBridge {
     private static ImmutableMethod rewriteMethod(ClassDef c, Method m, long seed,
                                                  int maxCondFlip, boolean enableF,
                                                  boolean enableD, boolean enableC0,
-                                                 Opcodes ops) {
+                                                 boolean enableE, Opcodes ops) {
         MethodImplementation mi = m.getImplementation();
         if (mi == null) return ImmutableMethod.of(m);
         String name = m.getName();
@@ -283,43 +286,19 @@ public final class AntiDiffBridge {
         }
 
         // ── E：条件反折（不含 try 的方法；最多 maxCondFlip 处）──
-        if (maxCondFlip > 0) {
+        if (enableE && maxCondFlip > 0) {
             List<BuilderInstruction> insns = mmi.getInstructions();
-            // 幂等：方法里已有我们生成的 `cond Lnew; goto/32 L; Lnew:` 形态 → 整个方法跳过 E
-            boolean alreadyE = false;
-            for (int i = 0; i + 2 < insns.size(); i++) {
-                BuilderInstruction bi = insns.get(i);
-                if (inverseCond(bi.getOpcode()) == null || !(bi instanceof BuilderOffsetInstruction)) continue;
-                Opcode nextOp = insns.get(i + 1).getOpcode();
-                if (nextOp != Opcode.GOTO_32) continue;
-                int tIdx = ((BuilderOffsetInstruction) bi).getTarget().getLocation().getIndex();
-                // C+ 可能在 return 前插了一条 const/4 → 目标落在 i+3
-                if (tIdx == i + 2
-                    || (tIdx == i + 3 && insns.get(i + 2).getOpcode() == Opcode.CONST_4)) {
-                    alreadyE = true;
-                    break;
-                }
-            }
             List<Integer> cands = new ArrayList<Integer>();
-            for (int i = 0; i + 1 < insns.size() && !alreadyE; i++) {
+            for (int i = 0; i + 1 < insns.size(); i++) {
                 BuilderInstruction bi = insns.get(i);
                 Opcode oc = bi.getOpcode();
                 Opcode inv = inverseCond(oc);
                 if (inv == null || !(bi instanceof BuilderOffsetInstruction)) continue;
                 Label target = ((BuilderOffsetInstruction) bi).getTarget();
                 MethodLocation nextLoc = insns.get(i + 1).getLocation();
-                // fall-through 恰为跳转目标：纯绕路，跳过
+                // fall-through 恰为跳转目标：纯绕路，跳过（自然 if-else 也会被反折，
+                // 所以字节层 E 不幂等；幂等只保证 C0/F/C+，流水线每次只跑一次）
                 if (target.getLocation() == nextLoc) continue;
-                // 幂等：已是我们生成的 `cond Lnew; goto L; Lnew:` 形态
-                Opcode nextOp = insns.get(i + 1).getOpcode();
-                if (nextOp == Opcode.GOTO_32) {
-                    int tIdx = target.getLocation().getIndex();
-                    if (tIdx == i + 2
-                        || (tIdx == i + 3 && i + 2 < insns.size()
-                            && insns.get(i + 2).getOpcode() == Opcode.CONST_4)) {
-                        continue;
-                    }
-                }
                 cands.add(i);
             }
             if (!cands.isEmpty()) {
@@ -351,7 +330,11 @@ public final class AntiDiffBridge {
                     } else {
                         continue;
                     }
-                    mmi.addInstruction(idx + 1, new BuilderInstruction30t(Opcode.GOTO_32, oldTarget));
+                    // 2026-12-26 体积：先写最短 goto（10t，1 code unit），
+                    // DexPool/MutableMethodImplementation 的 fixInstructions
+                    // 会在超范围时自动升级为 goto/16 或 goto/32 —— 与
+                    // smali 汇编器挑形态同义，最多省 4 B/处（无强度损失）。
+                    mmi.addInstruction(idx + 1, new BuilderInstruction10t(Opcode.GOTO, oldTarget));
                     e++;
                 }
             }
