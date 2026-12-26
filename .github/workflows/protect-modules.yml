@@ -660,6 +660,17 @@ jobs:
         if: steps.scope.outputs.code == 'true'
         run: bash scripts/anti-diff/tests/test-smoke.sh
 
+      # 2026-12-26：anti-diff 的 dex 字节层（不反汇编）—— 真实 7.2MB classes.dex
+      # 上验证 C0/D/F/E/C+ 生效、DexVerify 通过、类/方法数不变、二次运行幂等。
+      - name: anti-diff 字节层冒烟（真实样本 dex）
+        if: steps.scope.outputs.code == 'true'
+        run: bash scripts/anti-diff/tests/test-byte-smoke.sh
+
+      # normdiff 归一化对比工具自检（忽略标签/调试/.locals/nop，字符串保护，目录模式）
+      - name: anti-diff normdiff 工具自检
+        if: steps.scope.outputs.code == 'true'
+        run: python3 scripts/anti-diff/tests/test_normdiff.py
+
       - name: dex 容量检测（含报错五十九回归）
         if: steps.scope.outputs.code == 'true'
         run: python3 scripts/repack/tests/test_dex_capacity.py

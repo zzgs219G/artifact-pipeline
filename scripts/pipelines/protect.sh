@@ -99,26 +99,31 @@ _core_needs_so() {
 #   vs 现状（`-r` 反汇编）**14.6s**（解包 3.9 + 回编 10.7）。
 #
 # 为什么要有这个判据（而不是全局替换）：
-#   · **stringenc / anti-diff 还在改 smali**（用户明确：这两块不动）。
-#     勾了它们就必须走原来的 `-r`（反汇编）→ 字节层不能用。
+#   · **anti-diff 现在也能走字节层**（`anti-diff-dex.py` + `AntiDiffBridge.java`，
+#     2026-12-26 加）：不再需要为它反汇编 smali。
 #   · `--packer` 之后没有 smali 阶段的处理 → 不受影响。
 #   · `WANT_PROFILEABLE=1` 需要**文本 manifest**（`repack_unpack` 走完整解码）→ 同理。
 #
 # 判据（全部满足才走字节层）：
-#   1. 勾了 --dex2c（只有这条路径有字节层实现）
-#   2. 没勾 stringenc / anti-diff（它们改 smali）
+#   1. 勾了 --dex2c 或 --anti-diff（目前只有这两条路径有字节层实现）
+#   2. stringenc 必须是纯 C 桩且没勾 LINK_STUB（Java 桩/联动前置轮走 smali）
 #   3. 没勾 profileable（它要文本 manifest）
 #   4. tools/ 下三个 jar + 桥接 class 都在（缺一个就回落 smali 路径，不报错）
-#   5. **被注入的 `classes.dex` 三个池子还有余量** —— 见 `_dex_has_room`
+#   5. **需要注入时**，被注入的 `classes.dex` 三个池子还有余量 —— 见 `_dex_has_room`
 _use_byte_layer() {
-  [[ $WANT_TRANSPILE -eq 1 ]] || return 1
+  [[ $WANT_TRANSPILE -eq 1 || $WANT_ANTIDIFF -eq 1 ]] || return 1
+  # 2026-12-26：没有 dex2c 时只放开「纯 anti-diff」与「sigcheck + anti-diff」——
+  # 前者不注入 so；后者的 javacheck 字节注入已有实现。envcheck/native_stub
+  # 等其它组合仍走原 smali 路径（字节注入的类集合未按这些组合验证）。
+  if [[ $WANT_TRANSPILE -eq 0 ]]; then
+    [[ $WANT_ANTIDIFF -eq 1 ]] || return 1
+    if _core_needs_so && [[ $WANT_SIGCHECK -eq 0 ]]; then return 1; fi
+  fi
   # ⚠️ 2026-12-22：**stringenc 现在也能走字节层**（`encrypt-strings.py --dex-mode`，
   #    实测 4.9s vs smali 往返 13.5s）。判据：
   #      · 必须是纯 C 桩（STUB_IMPL=native，--stringenc 默认就是）——
   #        Java 桩的 SEED 字段/<clinit> 回填在字节层没有实现，遇到就回退 smali
   #      · 没有 LINK_STUB（dex2c 联动前置轮 —— 那一轮要提前解包/注入，走 smali）
-  #      · 没勾 anti-diff（它还只支持 smali）
-  [[ $WANT_ANTIDIFF -eq 0 ]] || return 1
   if [[ $WANT_STRINGENC -eq 1 ]]; then
     [[ "${STUB_IMPL:-native}" == "native" ]] || return 1
     # ⚠️ 用 ${LINK_STUB:-0}：调用点（:1690）比 LINK_STUB 的赋值（:1762）早，
@@ -133,9 +138,13 @@ _use_byte_layer() {
   # 桥接 class 可以**现场编**（javac 在 JDK 里，apktool 本来就要 JDK）。
   # 不把 .class 提交进仓库：`.gitignore` 有全局 `*.class`（第 29 行），
   # 而且编译产物进 git 会让「改了源码忘了重编」变成静默失效。
-  _ensure_dexbytes_classes || return 1
-  # 方法的 dex 满了就回退（`-s` 模式下没有 dex-rebalance 兜底）
-  _dex_has_room || return 1
+  # 纯 anti-diff（无 so 注入）不需要 ProtectBridge/SmallDex，只由
+  # anti-diff-dex.py 自己编 AntiDiffBridge —— 省掉两次 javac。
+  if _core_needs_so || [[ $WANT_TRANSPILE -eq 1 ]]; then
+    _ensure_dexbytes_classes || return 1
+    # 方法的 dex 满了就回退（`-s` 模式下没有 dex-rebalance 兜底）
+    _dex_has_room || return 1
+  fi
   return 0
 }
 
@@ -1723,10 +1732,8 @@ if _use_byte_layer; then
   log_info "dex 字节层已启用（apktool d -r -s 不反汇编 + DexPatcher 改字节）"
 else
   # 说清为什么没启用 —— 否则「怎么没快」要靠猜
-  if [[ $WANT_TRANSPILE -eq 1 ]]; then
-    if [[ $WANT_ANTIDIFF -eq 1 ]]; then
-      log_info "字节层未启用：anti-diff 改 smali → 必须走反汇编解包"
-    elif [[ $WANT_STRINGENC -eq 1 && "${STUB_IMPL:-native}" != "native" ]]; then
+  if [[ $WANT_TRANSPILE -eq 1 || $WANT_ANTIDIFF -eq 1 ]]; then
+    if [[ $WANT_STRINGENC -eq 1 && "${STUB_IMPL:-native}" != "native" ]]; then
       log_info "字节层未启用：stringenc 用 Java 桩（字节层只支持纯 C 桩）"
     elif [[ "${WANT_PROFILEABLE:-0}" == "1" ]]; then
       log_info "字节层未启用：profileable 需要文本 manifest → 走完整解码"
@@ -1885,7 +1892,9 @@ fi
 # ⚠️ 只在 **BYTE_LAYER=1 且 WANT_SIGCHECK=1** 时做 —— smali 路径（`-r` 反汇编）
 #    那边 javacheck 走的是 smali 注入（`_stage_javacheck`），不涉及这个问题。
 JC_PRE_WRAPPER=""
-if [[ $BYTE_LAYER -eq 1 && $WANT_SIGCHECK -eq 1 ]]; then
+# 2026-12-26：加 WANT_ENGINE 条件 —— 纯 sigcheck+anti-diff（无 dex2c）时
+# 没有「方法体被抽走」的问题，不必提前解包/插桩；主轮字节注入直接做。
+if [[ $BYTE_LAYER -eq 1 && $WANT_SIGCHECK -eq 1 && $WANT_ENGINE -eq 1 ]]; then
     # ⚠️ 必须在这里再打一个耗时锚点（2026-12-22 云端实测发现）：
     #    没有它，这段 apktool 解包 + javacheck 注入会被算进【上一个】锚点 ——
     #    实测构建里"STEP1 提取证书指纹 4.22s"就是这么来的（真值约 0.4s），
@@ -3061,7 +3070,10 @@ log_mark "STEP5 注入（字节层 / smali 各步）"
 #   · 第④层的 AXML 只动 manifest，与 dex 无关
 # ⚠️ 这 4 处在 BYTE_LAYER=1 时必须**跳过**（否则 smali 步骤会对着不存在的
 #    smali 目录操作 → 报错或静默无效）。条件见下面各处的 `BYTE_LAYER -eq 0`。
-if [[ $BYTE_LAYER -eq 1 ]]; then
+# ⚠️ 2026-12-26：加 `_core_needs_so` 条件 —— 纯 --anti-diff（不勾 so 相关模块）
+#    走字节层时没有注入类要做，不能去调 inject-dex-bytes.py（会往纯 dex 包里塞
+#    Guard/LoaderInit 并依赖 libnc.so）。
+if [[ $BYTE_LAYER -eq 1 ]] && _core_needs_so; then
   echo ""
   echo "⚡ BYTE_LAYER=1：dex 字节层注入（不反汇编）"
   # 开关与 smali 路径对齐（同样的名字、同样的语义）
@@ -4131,7 +4143,13 @@ if [[ $WANT_ANTIDIFF -eq 1 ]]; then
   log_mark "STEP5 防对比混淆（anti-diff）"
   # 变换 F（shl⇄mul 恒等重编码）已并入模块本体固定开启——原 antidiff.reencode
   # 子复选框（--anti-diff-f）已从 schema 下线（v1.2 回退），此处无条件传 --enable-f
-  python3 "$ROOT/scripts/anti-diff/anti-diff.py" "$WORK/decompiled" --enable-f
+  # 2026-12-26：字节层（BYTE_LAYER=1）直接改 classes*.dex（不反汇编 smali）。
+  if [[ $BYTE_LAYER -eq 1 ]]; then
+    log_info "防对比混淆走字节层（anti-diff-dex.py，不反汇编）"
+    python3 "$ROOT/scripts/anti-diff/anti-diff-dex.py" "$WORK/decompiled"
+  else
+    python3 "$ROOT/scripts/anti-diff/anti-diff.py" "$WORK/decompiled" --enable-f
+  fi
 fi
 
 # ⚠️ 2026-11-09 扩条件：纯 C 桩（$WANT_NATIVE_STUB）也必须放 so。

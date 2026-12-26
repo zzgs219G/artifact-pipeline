@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""anti-diff-dex.py — 防对比混淆的**dex 字节层**入口（不反汇编 smali）。
+
+替代 `anti-diff.py` 的「apktool 反汇编 → 改 smali → 回编」慢路径：
+直接改解包目录根部的 `classes*.dex`（`apktool d -r -s` 解出的形态），
+再 `apktool b` 只做 ZIP 打包。云端实测：smali 路径 anti-diff 136s，
+本路径在 7.26MB `classes.dex` 上约 5s。
+
+真正的指令改写实现在 `AntiDiffBridge.java`（dexlib2 的
+MutableMethodImplementation + DexPool），本脚本只负责：
+  ① 按需编译桥（缓存在 `scripts/anti-diff/classes/`，不进 git）
+  ② 调 Java 处理目录下全部 `classes*.dex`
+
+用法：
+    anti-diff-dex.py <解包目录> [--seed N] [--max-cond-flip 3] [--no-f]
+"""
+import argparse
+import os
+import subprocess
+import sys
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_ROOT = os.path.dirname(os.path.dirname(_HERE))
+_JAR = os.path.join(_ROOT, 'tools', 'smali-dexlib2.jar')
+_SRC = os.path.join(_HERE, 'AntiDiffBridge.java')
+_CLS = os.path.join(_HERE, 'classes')
+_DST = os.path.join(_CLS, 'dexbytes', 'AntiDiffBridge.class')
+
+
+def _ensure_bridge():
+    if os.path.isfile(_DST) and os.path.getmtime(_DST) >= os.path.getmtime(_SRC):
+        return True
+    os.makedirs(_CLS, exist_ok=True)
+    r = subprocess.run(
+        ['javac', '-cp', _JAR, '-d', _CLS, _SRC],
+        capture_output=True, text=True)
+    if r.returncode != 0:
+        print('❌ 编译 AntiDiffBridge 失败: ' + (r.stderr or '')[:800], file=sys.stderr)
+        return False
+    return True
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description='anti-diff 防对比混淆（dex 字节层）')
+    ap.add_argument('decompiled', help='apktool -r -s 解包目录（根部有 classes*.dex）')
+    ap.add_argument('--seed', type=lambda x: int(x, 0), default=0,
+                    help='确定性种子（默认 0）')
+    ap.add_argument('--max-cond-flip', type=int, default=3,
+                    help='单方法最多反折条件分支数（默认 3）')
+    ap.add_argument('--no-f', action='store_true', help='关闭变换 F（shl⇄mul）')
+    ap.add_argument('--no-d', action='store_true', help='关闭变换 D（寄存器重编号）')
+    ap.add_argument('--no-c0', action='store_true', help='关闭变换 C0（locals 提升）')
+    args = ap.parse_args(argv)
+
+    root = os.path.abspath(args.decompiled)
+    if not os.path.isdir(root):
+        print(f'❌ 解包目录不存在: {root}', file=sys.stderr)
+        return 1
+    dexes = sorted(n for n in os.listdir(root)
+                   if n.endswith('.dex') and os.path.isfile(os.path.join(root, n)))
+    if not dexes:
+        print(f'⚠️ 解包目录没有 classes*.dex（不是 -s 模式解出来的？）: {root}',
+              file=sys.stderr)
+        return 0
+    if not _ensure_bridge():
+        return 1
+    cp = os.pathsep.join([_JAR, _CLS])
+    cmd = ['java', '-cp', cp, 'dexbytes.AntiDiffBridge',
+           '--dir', root, '--seed', str(args.seed),
+           '--max-cond-flip', str(args.max_cond_flip)]
+    if args.no_f:
+        cmd.append('--no-f')
+    if args.no_d:
+        cmd.append('--no-d')
+    if args.no_c0:
+        cmd.append('--no-c0')
+    r = subprocess.run(cmd)
+    return r.returncode
+
+
+if __name__ == '__main__':
+    sys.exit(main())

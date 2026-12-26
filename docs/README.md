@@ -31,8 +31,10 @@
 | **去签名校验（`scripts/uncheck/`）模块** | `签名校验接手文档.md` → `../scripts/uncheck/README.md` | 不是加固，是去校验 |
 | **Rust 核心（zipformat / axmlcore / injectneeded）** | `Rust重构待办.md`（含 §9 下一轮候选） | Rust 化 |
 | **smali 层 / dex 字节层的东西在哪**（两张实现分布图） | **`流程文档.md` §0.1c** | 两条层线：哪步走哪条、文件在哪、哪些共享 |
+| **防对比混淆效果怎么量**（模拟 MT 忽略标签/调试/`.locals`/`nop` 的近似归一化对比） | `../scripts/anti-diff/tools/normdiff.py` + `../scripts/anti-diff/README.md` | 用法、与 MT 不完全等价的边界、smali vs 字节层数字 |
 | **我要写 smali/dex 解析，有没有现成的库** | **`../scripts/lib/README.md`**（能力→库对照表 20 项） | 别自己写 |
 | **字节层（DexPatcher，跳过 smali 往返）** | `待办-字节层接入.md` | 实测数字 + 坑（13 条） |
+| **量 anti-diff 防对比效果 / 为什么 normdiff 结果和 MT 不同** | **`../scripts/anti-diff/README.md`**（`scripts/anti-diff/tools/normdiff.py` 用法与边界） | 忽略 4 项（含 nop）+ 未模拟编译优化的说明 |
 | **AI 接手第一天的坑 / 踩过的血泪** | `AI接手文档.md` | 只写「不写下来一定会踩」的 |
 
 ---

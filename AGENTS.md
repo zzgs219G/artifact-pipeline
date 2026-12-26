@@ -56,6 +56,7 @@ configs/v1/config-schema.json 参数 schema（唯一真相，App 读它渲染 UI
 | 改 `docs/` 或本文件 | §4 尾（数字会漂）+ 跑 `test-docs-paths.py` |
 | 换一个 `tools/*.zip` | §1.1（只跑 `release-nox.sh`） |
 | 想统一重复代码 | §2.9（换调用方答案一样吗） |
+| 量 anti-diff 防对比效果（近似 MT 忽略） | `scripts/anti-diff/tools/normdiff.py`（说明见 `scripts/anti-diff/README.md`） |
 | **要写 smali 文本解析 / 参数槽 / 找 smali 文件 / 读 dex** | **`scripts/lib/README.md` 的「先找有没有现成的」表**（20 项：该用哪个库，别自己写） |
 | **要用 scripts/lib 里的东西** | 同上（A/B 两类边界 + `_ALIASES` 别名表） |
 | **读二进制 AXML / AndroidManifest** | `scripts/lib/README.md` 的表 → **`manifest.axml_to_text`**（不要用 androguard 的 `AXMLPrinter`，它要 lxml） |

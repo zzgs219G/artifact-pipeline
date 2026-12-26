@@ -57,6 +57,28 @@
 anti-diff.py <解包目录> [--seed-hex HEX] [--level 1] [--max-per-method N] [--max-cond-flip N]
 ```
 
+### 字节层（2026-12-26，快路径）
+
+`--anti-diff` 在 `protect.sh` 的字节层模式下不再反汇编 smali，直接改解包目录
+根部的 `classes*.dex`：
+
+```
+anti-diff-dex.py <解包目录> [--seed N] [--max-cond-flip N] [--no-f]
+```
+
+- 实现：`AntiDiffBridge.java`（dexlib2 的 `MutableMethodImplementation` +
+  `DexPool`），做 C0（locals→4）、D（局部寄存器重编号）、F（shl→mul）、
+  E（条件反折）、C+（return 前 `const/4`）；跳过 `<init>/<clinit>`、native、
+  含 try 的方法、系统/依赖类白名单。D 里 wide/long/double、invoke 的 J/D 参数、
+  /range 区间寄存器锁定不拆，并按字段位宽（≤15/≤255/≤65535）分池置换。
+- 实测（`scripts/样本.apk` 的 7.26MB `classes.dex`）：C0+D+F+E+C+ 约 **9–11s**
+  （smali 路径云端 136s）；`normdiff.py` 归一化后有指令差异的方法
+  **65.11%**（smali 版 50.32%）；产物通过 `DexVerify`；**v2（C0+D）真机已验证
+  安装启动不闪退**（2026-12-26 用户实测）。
+- 幂等：C0/F/E/C+ 幂等；D 是随机置换不幂等（流水线每次只跑一次）。
+- 未做：B（块重排）/ A（dex 无标签名，两者本就不落 dex 差异）。
+- 回归：`bash scripts/anti-diff/tests/test-byte-smoke.sh`（已挂 CI）。
+
 - 不给 `--seed-hex` 时,种子 = SHA-256(全部 smali 相对路径+内容),天然幂等;
 - 每个处理过的类写入 `# nc-antidiff-applied v1` 标记注释,重跑整类跳过。
 
@@ -97,6 +119,38 @@ bash scripts/anti-diff/tests/test-smoke.sh
 忽略nop指令
 
 所有要排除这四个因素进行对比
+
+### 怎么量「排除这些因素后还剩多少差异」：`scripts/anti-diff/tools/normdiff.py`
+
+以前这份脚本只在目录树里出现过一行路径，没写用法也没写边界，容易漏用。
+它是只读对比工具：把处理前后两份 smali（或两个 apktool 反汇编目录）逐方法归一化后比。
+
+```bash
+# 两个解包目录对比（默认只输出汇总）
+python3 scripts/anti-diff/tools/normdiff.py <处理前目录> <处理后目录>
+
+# 看具体方法的差异（最多前 20 个）
+python3 scripts/anti-diff/tools/normdiff.py <处理前目录> <处理后目录> --verbose --max-methods 20
+
+# 单文件对比（兼容原有用法；默认打印所有差异方法）
+python3 scripts/anti-diff/tools/normdiff.py a.smali b.smali
+```
+
+**归一化时去掉的东西**（2026-12-26 补齐 `nop` 过滤）：
+1. 标签名（`:goto_0` 等按引用出现顺序重编号，定义行不参与比较）；
+2. 调试行（`.line/.param/.local/.end local/.prologue` 等）与注释；
+3. `.registers` / `.locals` 声明行（这就是「忽略寄存器数量」）；
+4. `nop` 指令行（`--show-nop` 可关掉这项忽略做自检）。
+
+引号内的字符串（比如 `":cond_0"`）会被先保护，不会被当标签改名。
+
+**它没模拟的（边界，务必知道）**：
+- MT 的「**忽略编译优化**」内部算法未公开，脚本**不猜、不做**强度削减/指令调度归一化；
+- **寄存器编号本身不抹平**（MT 的忽略寄存器数量是声明行）：所以 D 寄存器置换会被它算成差异。
+→ 因此本工具是**近似尺，不等于 MT 100% 仿真**；MT 实机对比才是终判。
+
+自检：`python3 scripts/anti-diff/tests/test_normdiff.py`（10 断言，已挂 CI）。
+样本实测（normdiff 下）：smali 版 **50.32%** 方法有差异，字节层 v2 **65.11%**。
 
 ## 性能特征（2026-12-10 实测，cProfile）
 
