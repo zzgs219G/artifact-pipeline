@@ -11,8 +11,8 @@
     docs/操作手册/发布与验证流程.md §2.5   cp /tmp/vx/nox-<tag>.zip tools/nox.zip
                                   rm -rf tools/nox          ← 手工
     docs/技术专题/上游仓库-nox.md §7.2     cp dist/nox-<VER>.zip ...  ← 手工
-    docs/技术专题/AI接手文档.md §3         cp dist/nox-<版本>.zip ... ← 手工
-    docs/技术专题/AI接手文档.md §9         cp ../nox/dist/nox-*.zip   ← 手工
+    docs/AI接手文档.md §3         cp dist/nox-<版本>.zip ... ← 手工
+    docs/AI接手文档.md §9         cp ../nox/dist/nox-*.zip   ← 手工
 
 于是 AI 照文档做 → **必然绕过那个脚本**。2026-12-15 我自己就绕过了
 （手工 cp + rm -rf + 手改登记表 + 自己打 tag + 自己跑回归）。
@@ -56,7 +56,7 @@ WORKFLOW = os.path.join(ROOT, '.github', 'workflows', 'protect-modules.yml')
 SWAP_DOCS = [
     'docs/操作手册/发布与验证流程.md',
     'docs/技术专题/上游仓库-nox.md',
-    'docs/技术专题/AI接手文档.md',
+    'docs/AI接手文档.md',
 ]
 
 _pass = _fail = 0

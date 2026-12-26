@@ -165,9 +165,13 @@ try:
     if 'classes2.dex' in dexes2:
         d2 = open(os.path.join(DEC2, 'classes2.dex'), 'rb').read()
         n2 = struct.unpack_from('<I', d2, 0x60)[0]
-        # 本夹具的 classes2.dex 是「样本 classes.dex 改个名」当替身（6933 类）
-        # → 合并后应为 6933 + 1（桩）= 6934。判据只认「多了 1 个类」。
-        check('T1c classes2.dex 类数 +1（桩在里面）', n2 == 6933 + 1, f'{n2}')
+    # 本夹具的 classes2.dex 是「样本 classes.dex 改个名」当替身
+    # → 合并后应为「基线类数 + 1（桩）」。基线从夹具 dex 头现读，
+    #   不抄具体数字（样本 2026-12-26 从 6933 类更新到 8822 类）。
+    d0 = open(os.path.join(DEC2, 'classes.dex'), 'rb').read()
+    base_n = struct.unpack_from('<I', d0, 0x60)[0]
+    check('T1c classes2.dex 类数 +1（桩在里面）', n2 == base_n + 1,
+          f'{n2} (基线 {base_n})')
 
     print()
     print('── T2 幂等（再跑一次 = 0 条）──')
