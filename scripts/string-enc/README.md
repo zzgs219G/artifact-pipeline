@@ -528,12 +528,17 @@ amice 源码不在本仓库，引用行号为 2026-11-26 核对时的状态）�
 
 **未验证**：
 - `armeabi-v7a` 真机（本机只有 arm64，v7a 仅离线编译验证）
-- **纯 `--stringenc-native`（不带 `--sigcheck`）会崩** —— 该组合下 `.ncx`
-  只有算法（1120 字节）、缺 `.ncxr`，锁箱解锁链不完整。**必须配 `--sigcheck`。**
-- `--stringenc-native` 与 `--dex2c-stub` 的互斥在 CLI/protect.sh 层拦截。
-  **2026-11-27 现状**：`stub_impl` 已从 schema 删除（Java 桩 2026-11-22 归档），
-  `--stringenc` 直接隐含 `--stringenc-native`；`dex2c_stub` 因失去作用对象
-  改为 `hidden: true`（UI 不渲染，CLI 仍可用）。详见 `docs/操作手册/配置schema.md` §5.6。
+- ~~**纯 `--stringenc-native`（不带 `--sigcheck`）会崩** —— 该组合下 `.ncx`
+  只有算法（1120 字节）、缺 `.ncxr`，锁箱解锁链不完整。**必须配 `--sigcheck`。**~~
+  → **2026-12-27 复核：已不是问题**。2026-11-11 起密钥常量已放 `.ncxr`
+  （`nc_strdec_jni.c` 的 `nc_strdec_key_cipher`，锁箱器一并加密），纯
+  `--stringenc`（纯 C 桩、不勾 `--sigcheck`）本机整链路构建通过：
+  `libnc.so` 含 `.ncx`/`.ncxr`/`.ncxhr`，锁箱成功；不再要求配 `--sigcheck`。
+  （构建级已验证；真机启动未单独复测）
+- **UI 层互斥**（`dex2c_stub` × 纯 C 桩）：`dex2c_stub` 已 `hidden:true`（UI 不渲染）；
+  若有人直传 CLI，`trigger_build.py` / `protect.sh` 两层 fail-fast 兜底（已实测
+  返回 1）。schema 没有表达「互斥」的能力，故靠 `hidden` + CLI 兜底，`test-resolve-config.py`
+  的 T20–T22 钉住该契约。
 - ~~算法可选框（splitmix64 / ChaCha20）未实现~~ → **2026-11-09 已实现**：
   `stringenc.algo`（横向单选；原 `visible_when{stub_impl,c}` 依赖已随
   `stub_impl` 一起删除，现在是恒显示）。

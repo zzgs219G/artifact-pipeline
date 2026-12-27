@@ -429,5 +429,39 @@ check("T19e 回执里出现 dex2c_stub（不再被 visible_when 隐藏）",
 check("T19f 回执里不出现已下线的 stub_impl",
       rc == 0 and "解密桩实现" not in err, f"err={err}")
 
+
+# ── T20–T22: dex2c_stub × 纯 C 桩互斥的「UI 不渲染 + CLI 兜底」契约 ──
+# 起因（2026-12-27 复核 A3）：A3 曾记「UI 层不拦 dex2c_stub × 纯 C 桩互斥」。
+# 核实：schema 已把 dex2c_stub 设 hidden:true（UI 不渲染，选不到），
+# 直传 CLI 时 trigger_build.py / protect.sh 两层 fail-fast。schema 无互斥表达力，
+# 故用这三条把「hidden + 两层兜底」钉住；谁去掉 hidden 或删了 fail-fast 会红。
+import json as _json
+with open(SCHEMA, encoding="utf-8") as _f:
+    _schema = _json.load(_f)
+_se = next(m for m in _schema["modules"] if m.get("key") == "stringenc")
+_d2c = next((c for c in _se.get("children", []) if c.get("key") == "dex2c_stub"), {})
+check("T20 schema 里 stringenc.dex2c_stub 是 hidden:true（UI 不渲染，无法勾出冲突组合）",
+      _d2c.get("hidden") is True,
+      f"dex2c_stub={_d2c}")
+
+with tempfile.TemporaryDirectory(prefix="rc-t21-") as _td21:
+    _rc_guard = subprocess.run(
+        ["bash", os.path.join(ROOT, "scripts", "pipelines", "protect.sh"),
+         os.path.join(ROOT, "scripts", "样本.apk"),
+         os.path.join(_td21, "out.apk"),
+         "--stringenc-native", "--dex2c-stub"],
+        cwd=ROOT, capture_output=True, text=True)
+_out21 = (_rc_guard.stdout or "") + (_rc_guard.stderr or "")
+check("T21 protect.sh 直传 --stringenc-native + --dex2c-stub → rc=1 且报互斥",
+      _rc_guard.returncode == 1 and "互斥" in _out21,
+      f"rc={_rc_guard.returncode} out={_out21[-200:]}")
+
+with open(os.path.join(ROOT, "scripts", "trigger_build.py"), encoding="utf-8") as _f:
+    _tb = _f.read()
+check("T22 trigger_build.py 保留同款互斥 fail-fast（--stringenc-native 与 --dex2c-stub）",
+      "--stringenc-native 与 --dex2c-stub 互斥" in _tb
+      and "--all 预设含 dex2c_stub" in _tb,
+      "trigger_build.py 里找不到互斥报错文案")
+
 print(f"\n结果: {passed} 通过, {failed} 失败")
 sys.exit(1 if failed else 0)

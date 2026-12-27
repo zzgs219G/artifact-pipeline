@@ -538,6 +538,15 @@ else
   else
     ok; echo "   ✅ 包壳分支不编密钥常量（去掉壳 so 才会真的解不开）"
   fi
+  # 7d1b. 非包壳分支（else）必须【仍然】写编译期常量：
+  #       纯 stringenc（不勾 sigcheck/packer）就靠它；删掉 = 纯 stringenc 没密钥。
+  _else_line="$(awk -v s="$_cfg_line" 'NR>s && /^else$/ {print NR; exit}' "$ROOT/scripts/pipelines/protect.sh")"
+  _key_line="$(awk -v s="$_cfg_line" 'NR>s && /NC_STRDEC_KEY_BYTES/ {print NR; exit}' "$ROOT/scripts/pipelines/protect.sh")"
+  if [[ -n "$_else_line" && -n "$_key_line" && "$_key_line" -gt "$_else_line" ]]; then
+    ok; echo "   ✅ 非包壳分支编密钥常量（单勾 stringenc 不依赖 sigcheck）"
+  else
+    bad "非包壳分支缺 NC_STRDEC_KEY_BYTES（else=$_else_line key=$_key_line）—— 纯 stringenc 会没密钥"
+  fi
 fi
 
 # 7d2. 跨仓库契约：壳侧必须用 extern "C" 导出 ncg_strkey
