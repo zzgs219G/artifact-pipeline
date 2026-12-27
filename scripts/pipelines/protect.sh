@@ -142,8 +142,18 @@ _use_byte_layer() {
   # anti-diff-dex.py 自己编 AntiDiffBridge —— 省掉两次 javac。
   if _core_needs_so || [[ $WANT_TRANSPILE -eq 1 ]]; then
     _ensure_dexbytes_classes || return 1
-    # 方法的 dex 满了就回退（`-s` 模式下没有 dex-rebalance 兜底）
-    _dex_has_room || return 1
+    # 方法的 dex 满了：有 DexSplit（dexpatcher >= 0.2.12）就拆完再走字节层；
+    # 没有就只能回退 smali（`-s` 模式下没有 dex-rebalance 兜底）。
+    if ! _dex_has_room; then
+      if unzip -p "$ROOT/tools/dexpatcher.jar" dexpatcher/DexSplit.class >/dev/null 2>&1; then
+        NEED_BYTE_SPLIT=1
+        log_info "字节层：有 dex 池子贴顶 → 先用 DexSplit 拆分/重排再走字节层"
+      else
+        log_warn "字节层未启用：有 dex 池子贴顶（余量 < $DEX_INJECT_NEED；需 dex-rebalance 重排，-s 模式不支持，且当前 dexpatcher.jar 无 DexSplit）"
+        _BL_WARNED=1
+        return 1
+      fi
+    fi
   fi
   return 0
 }
@@ -196,11 +206,8 @@ with zipfile.ZipFile(apk) as z:
 sys.exit(0)
 PY
   # rc: 0 = 余量充足 / 2 = 贴顶 / 其它 = 判断不了（倾向放行）
-  if [[ $rc -eq 2 ]]; then
-    log_warn "字节层未启用：有 dex 三个池子贴顶（余量 < $DEX_INJECT_NEED；需 dex-rebalance 重排，-s 模式不支持）"
-    return 1
-  fi
-  return 0
+  # 具体原因由调用方（`_use_byte_layer`）统一打，避免「贴顶 + 缺 jar」重复误报（待办 B9）
+  [[ $rc -ne 2 ]]
 }
 
 # _ensure_dexbytes_classes — 确保桥接 class 已编译（幂等，就地编）
@@ -253,6 +260,34 @@ _ensure_dexbytes_classes() {
   #    SmallDex 用 **apktool.jar 的精简版**（SmaliBuilder 依赖 Opcodes(int) 构造器）。
   #    实测混用会 `NoSuchMethodError: Opcodes.<init>(int)`。
   javac -cp "$ROOT/tools/apktool.jar" -d "$cls" "$src/SmallDex.java" 2>/dev/null || return 1
+  return 0
+}
+
+# _ensure_split_dex_class — 编 dexbytes.SplitDex（调用 dexpatcher.DexSplit；0.2.12+）
+_ensure_split_dex_class() {
+  local src="$ROOT/scripts/repack/dexbytes"
+  local cls="$src/classes"
+  if [[ -f "$cls/dexbytes/SplitDex.class" ]] \
+     && [[ "$cls/dexbytes/SplitDex.class" -nt "$src/SplitDex.java" ]] \
+     && [[ "$cls/dexbytes/SplitDex.class" -nt "$ROOT/tools/dexpatcher.jar" ]]; then
+    return 0
+  fi
+  mkdir -p "$cls" || return 1
+  javac -cp "$ROOT/tools/dexpatcher.jar:$ROOT/tools/kotlin-stdlib.jar" \
+        -d "$cls" "$src/SplitDex.java" 2>/dev/null || return 1
+  return 0
+}
+
+# _byte_split_dexdir <解包目录> — NEED_BYTE_SPLIT=1 时把根部 classes*.dex 按池上限重排
+_byte_split_dexdir() {
+  local dir="$1"
+  [[ "${NEED_BYTE_SPLIT:-0}" == "1" && "${BYTE_LAYER_SPLIT_DONE:-0}" != "1" ]] || return 0
+  _ensure_split_dex_class || { log_err "SplitDex 编译失败（java 桥）"; return 1; }
+  local maxp="${DEX_SPLIT_MAX_POOLS:-65520}"
+  log_info "DexSplit：$dir 下 classes*.dex 按池上限 $maxp 拆分/重排（字节层，不反汇编）"
+  java -Xmx2g -cp "$ROOT/tools/dexpatcher.jar:$ROOT/tools/kotlin-stdlib.jar:$ROOT/tools/smali-dexlib2.jar:$ROOT/scripts/repack/dexbytes/classes" \
+    dexbytes.SplitDex "$dir" "$maxp" || { log_err "DexSplit 拆分失败"; return 1; }
+  BYTE_LAYER_SPLIT_DONE=1
   return 0
 }
 
@@ -1727,12 +1762,15 @@ log "勾选 $TOTAL 个模块，按固定顺序执行: sigcheck → dex2c → str
 # ⚠️ 判据要读 `$IN_APK`（`_dex_has_room` 会跑 `dex-rebalance --check`）
 #    → 所以赋值必须在 `normalize_path`（把 IN_APK 变成绝对路径）【之后】。
 BYTE_LAYER=0
+NEED_BYTE_SPLIT=0
+BYTE_LAYER_SPLIT_DONE=0
+_BL_WARNED=0
 if _use_byte_layer; then
   BYTE_LAYER=1
   log_info "dex 字节层已启用（apktool d -r -s 不反汇编 + DexPatcher 改字节）"
 else
-  # 说清为什么没启用 —— 否则「怎么没快」要靠猜
-  if [[ $WANT_TRANSPILE -eq 1 || $WANT_ANTIDIFF -eq 1 ]]; then
+  # 说清为什么没启用 —— 否则「怎么没快」要靠猜（若 _use_byte_layer 已打过具体原因，不重复误报）
+  if [[ $_BL_WARNED -eq 0 && ( $WANT_TRANSPILE -eq 1 || $WANT_ANTIDIFF -eq 1 ) ]]; then
     if [[ $WANT_STRINGENC -eq 1 && "${STUB_IMPL:-native}" != "native" ]]; then
       log_info "字节层未启用：stringenc 用 Java 桩（字节层只支持纯 C 桩）"
     elif [[ "${WANT_PROFILEABLE:-0}" == "1" ]]; then
@@ -1903,6 +1941,8 @@ if [[ $BYTE_LAYER -eq 1 && $WANT_SIGCHECK -eq 1 && $WANT_ENGINE -eq 1 ]]; then
     log_info "前置轮：先把 javacheck 的调用点插到 dex2c 之前（否则 onCreate 变 native 壳后插不进去）"
     # ① 解包（-r -s，与 STEP5 同一套参数）→ $WORK/jcpre
     repack_unpack "$WORK/jcpre" "$IN_APK"
+    # ①b 池子贴顶时先拆 dex（后续 javacheck 注入/字节层都要池余量）
+    _byte_split_dexdir "$WORK/jcpre" || exit 1
     # ② 只插 javacheck（3 个类 → n+1 的 dex + onCreate 调用点）
     #    ⚠️ 落点 dex 用 n+1（`lib-dex.next_dex_index`），**不是**硬编码
     #       classes2.dex —— 多 dex 包那样会覆盖掉原 classes2.dex（实测
@@ -3054,6 +3094,10 @@ if [[ -n "$JC_PRE_WRAPPER" && -d "$WORK/jcpre" ]]; then
 else
   repack_unpack "$WORK/decompiled" "$STEP5_APK"
 fi
+# 字节层：入参 dex 池子贴顶时先按池上限拆分/重排（DexSplit；不反汇编）
+if [[ $BYTE_LAYER -eq 1 ]]; then
+  _byte_split_dexdir "$WORK/decompiled" || exit 1
+fi
 log_mark "STEP5 注入（字节层 / smali 各步）"
 
 # ── 字节层路径（BYTE_LAYER=1）：一次做完 4 个 smali 步骤 ──────────────
@@ -3827,7 +3871,7 @@ if [[ $WANT_TRANSPILE -eq 1 ]]; then
   python3 "$ROOT/scripts/repack/mark-native.py" \
     "$WORK/project/jni/nc/compiled_methods.txt" "$WORK/decompiled"
   fi
-elif [[ $WANT_SIGCHECK -eq 1 || $WANT_ENVCHECK -eq 1 ]]; then
+elif [[ $BYTE_LAYER -eq 0 && ( $WANT_SIGCHECK -eq 1 || $WANT_ENVCHECK -eq 1 ) ]]; then
   # 只有 so、没有 dex2c 转译时，必须显式插 loadLibrary("nc") —— 否则
   # so 编出来了但没有任何 Java 代码去 dlopen 它，等于装了个摆设。
   #
