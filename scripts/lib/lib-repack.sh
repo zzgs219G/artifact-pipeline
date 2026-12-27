@@ -258,10 +258,27 @@ else:
 PY
 }
 
-# repack_build <解包目录> <输出未对齐.apk>
+# repack_build <解包目录> <输出未对齐.apk> [底包.apk]
+#
+# 2026-12-27：给了底包且不是 profileable 完整解码模式时，优先走
+# `scripts/repack/fast-repack.py`（字节层 -s：未改动条目原压缩字节复用，
+# 只重压改动/新增条目；支持多线程）；不适用（smali 模式 / ZIP64 等）或失败
+# 自动回落 `apktool b`，产物行为不变。
 repack_build() {
-  local decompiled="$1" out="$2"
-  java -jar "$APKTOOL_JAR" b -o "$out" "$decompiled"
+  local decompiled="$1" out="$2" base="${3:-}"
+  local fast_ok=0
+  if [[ -n "$base" && -f "$base" && "${WANT_PROFILEABLE:-0}" != "1" \
+        && -f "$ROOT/scripts/repack/fast-repack.py" ]]; then
+    if python3 "$ROOT/scripts/repack/fast-repack.py" "$base" "$decompiled" "$out"; then
+      fast_ok=1
+    else
+      echo "⚠️ [repack] fast-repack 不适用/失败，回落 apktool b"
+      rm -f "$out"
+    fi
+  fi
+  if [[ $fast_ok -ne 1 ]]; then
+    java -jar "$APKTOOL_JAR" b -o "$out" "$decompiled"
+  fi
   # 报错十八: 回编后按解包时记录的原始版本逐 dex 恢复(只升不降,
   # max(原版本, minSdk 推导下限)),对任意 App/minSdk 组合通用
   python3 "$ROOT/scripts/repack/patch-dex-version.py" restore "$out" "$decompiled"

@@ -1903,7 +1903,7 @@ if [[ $LINK_STUB -eq 1 ]]; then
     exit 1
   fi
   log_info "联动 filter: $(cat "$WORK/stub_filter.txt")"
-  repack_build "$WORK/pre" "$WORK/pre-encrypted.apk"
+  repack_build "$WORK/pre" "$WORK/pre-encrypted.apk" "$IN_APK"
   LINK_APK="$WORK/pre-encrypted.apk"
 else
   LINK_APK="$IN_APK"
@@ -3076,8 +3076,10 @@ fi
 # stringenc 已在 STEP2 前跑完并回编成 APK',解原始包会把密文+桩全部丢掉,
 # 只剩 mark-native 把 dn() 改壳后指向一个不存在的桩类 → UnsatisfiedLinkError。
 STEP5_APK="$IN_APK"
+STEP5_DECOMPILED_BASE="$STEP5_APK"
 if [[ $LINK_STUB -eq 1 ]]; then
   STEP5_APK="$WORK/pre-encrypted.apk"
+  STEP5_DECOMPILED_BASE="$STEP5_APK"
 fi
 
 log_step 5 6 "解包注入重打包"
@@ -3090,6 +3092,8 @@ log_step 5 6 "解包注入重打包"
 if [[ -n "$JC_PRE_WRAPPER" && -d "$WORK/jcpre" ]]; then
   rm -rf "$WORK/decompiled"
   mv "$WORK/jcpre" "$WORK/decompiled"
+  # jcpre 是从 IN_APK 解出来的（不是 pre-encrypted）→ 回编底包对应 IN_APK
+  STEP5_DECOMPILED_BASE="$IN_APK"
   echo "♻️ 复用前置轮的解包目录（不重新解包）"
 else
   repack_unpack "$WORK/decompiled" "$STEP5_APK"
@@ -4372,7 +4376,7 @@ else
 fi
 
 log_mark "STEP5b 回编 + 对齐"
-repack_build "$WORK/decompiled" "$WORK/unsigned.apk"
+repack_build "$WORK/decompiled" "$WORK/unsigned.apk" "$STEP5_DECOMPILED_BASE"
 
 # ── NC_HIDE_LOAD 的产物断言（2026-12-10）─────────────────────────────
 #

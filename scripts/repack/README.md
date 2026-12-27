@@ -15,6 +15,7 @@ apktool 回编会丢属性、降 dex 版本。
 | `dex-capacity.py` | dex 方法数容量检测 + 注入落点选择（纯 stdlib，零依赖） |
 | `dex-rebalance.py` | 重排 smali 目录，让每个 dex 的 `method_ids` 留足余量 |
 | `partial-reuse.py` | 手写 ZIP，让与 `origin.apk` 内容相同的条目指回它的内部偏移（119MB → 69MB） |
+| `fast-repack.py` | 字节层 `-s` 增量 ZIP 重打包（取代 `apktool b` 全量重建）：以底包为底，未改动条目按原始压缩字节直拷、只重压改动/新增条目（多线程 zlib）；`unknown/` 映射回根、省略底包里解包目录不存在的旧签名条目；不适用（smali 模式/ZIP64）返回 3 由 `repack_build` 回落 `apktool b` |
 | `keep-sig-block.py` | 回编后把原包的 APK Signing Block 原地写回（证书 DER 可读）。**2026-12-19 接 zip_format**：EOCD 定位走 `scripts/lib/zip-format.py` 的 `find_eocd` / `read_eocd_summary`（已接 Rust zipformat）—— 原来的 `data.rfind(b"PK\x05\x06")` 会被 **comment 里的假 EOCD 签名**骗到。**2026-12-27 提速**：只读文件尾窗口+签名块本身，不再整包读入内存；注入改为原地只搬 `cd_off` 之后的中央目录/EOCD 并插入块（0.59s → 0.036s） |
 | `verify_text_crc_ready.py` | 校验 `.text` 是否满足「代码自绑定」的前提 |
 
