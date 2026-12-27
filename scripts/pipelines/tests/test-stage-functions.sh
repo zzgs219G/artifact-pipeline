@@ -27,6 +27,9 @@
 # T10 _stage_assert_hide_load：注入写错名（a.so）→ 必须 exit 4
 # T11 _stage_assert_hide_load：写了 libnc.so 但包里没有文件 → 必须 exit 3
 # T12 _stage_assert_hide_load：没有业务 so（只有 libnc.so）→ 不适用，放行
+# T13 _use_byte_layer：贴顶 + jar 无 DexSplit → 只报贴顶/无 DexSplit，不报缺 jar（B9）
+# T14 _use_byte_layer：贴顶 + jar 有 DexSplit → 放行并置 NEED_BYTE_SPLIT=1
+# T15 _use_byte_layer：池有余量 + jar 无 DexSplit → 放行，不置拆分标志
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
@@ -42,7 +45,8 @@ check(){ if [[ "$2" == "$3" ]]; then ok "$1"; else bad "$1" "期望[$3] 实际[$
 
 # ── 抽出函数定义（只取 _stage_* ，不取主流程）─────────────────────────
 FN="$WORK/functions.sh"
-for f in _stage_javacheck _stage_mark_dex2c _stage_lock_so _stage_assert_hide_load; do
+for f in _stage_javacheck _stage_mark_dex2c _stage_lock_so _stage_assert_hide_load \
+         _core_needs_so _use_byte_layer _dex_has_room; do
     awk -v fn="$f" '
         $0 ~ "^" fn "\\(\\) \\{" { on = 1 }
         on { print }
@@ -61,11 +65,17 @@ else
     bad "T0 抽出的函数有语法错误"
 fi
 
+# 调用处的兜底告警块（BYTE_LAYER=0 … fi）：B9 误报就发生在 else 的「缺 jar」里
+BLOCK="$WORK/byte_layer_block.sh"
+awk '/^BYTE_LAYER=0$/{on=1} on{print} on && /^fi$/{exit}' "$SRC" > "$BLOCK"
+
 # 日志函数在 protect.sh 里来自 common.sh，这里给最小替身
 # ⚠️ 不用真的 source common.sh —— 那会拉进 ensure_nox 等副作用。
 log_err()  { echo "❌ $*" >&2; }
 log_warn() { echo "⚠️ $*"; }
 log_info() { echo "ℹ️ $*"; }
+# _use_byte_layer 需要现场编桥接 class；本测试只验判据，stub 掉 javac 步骤
+_ensure_dexbytes_classes() { return 0; }
 
 # shellcheck disable=SC1090
 source "$FN"
@@ -406,6 +416,128 @@ _mk_hide_apk "$d/unsigned.apk" 'lib/arm64-v8a/libnc.so|'
 rc=0
 ( ROOT="$REPO_ROOT"; WORK="$d"; IN_APK="$d/in.apk"; _stage_assert_hide_load ) >/dev/null 2>&1 || rc=$?
 check "T12 无业务 so → 本层不适用，放行" "$rc" "0"
+
+# ══════════════════════════════════════════════════════════════════════
+echo
+echo "═══ T13-T15：_use_byte_layer 贴顶判据与误报拦截（B9）═══"
+# ══════════════════════════════════════════════════════════════════════
+# 旧问题：贴顶时 _dex_has_room 打「贴顶」、调用处兜底 else 又补打「缺 jar/桥接 class」。
+# 现在：_dex_has_room 静默返回，_use_byte_layer 按真实原因打一次并置 _BL_WARNED；
+#       有 DexSplit 时改标 NEED_BYTE_SPLIT=1 继续走字节层。
+
+# 造一个只含最小 dex 头的 APK 夹具；$2=method_ids_size
+_mk_dex_apk() {
+    python3 - "$1" "$2" <<'PYEOF'
+import struct, sys, zipfile
+out, methods = sys.argv[1], int(sys.argv[2])
+b = bytearray(112)
+b[0:8] = b'dex\n035\x00'
+struct.pack_into('<I', b, 0x20, 112)        # file_size
+struct.pack_into('<I', b, 0x24, 112)        # header_size
+struct.pack_into('<I', b, 0x28, 0x12345678) # endian_tag
+struct.pack_into('<I', b, 0x58, methods)    # method_ids_size
+with zipfile.ZipFile(out, 'w') as z:
+    z.writestr('classes.dex', bytes(b))
+PYEOF
+}
+
+# 造一个临时 ROOT：tools/ 三个 jar 在；lib-dex.py 在；DexSplit.class 按参数决定有无
+_mk_bl_root() {
+    local root="$1" has_split="$2"
+    mkdir -p "$root/tools" "$root/scripts/lib"
+    cp "$REPO_ROOT/scripts/lib/lib-dex.py" "$root/scripts/lib/lib-dex.py"
+    python3 - "$root/tools" "$has_split" <<'PYEOF'
+import os, sys, zipfile
+tools, has_split = sys.argv[1], sys.argv[2] == '1'
+for name in ('dexpatcher.jar', 'kotlin-stdlib.jar', 'smali-dexlib2.jar'):
+    with zipfile.ZipFile(os.path.join(tools, name), 'w') as z:
+        z.writestr('META-INF/MANIFEST.MF', 'Manifest-Version: 1.0\n')
+        if name == 'dexpatcher.jar' and has_split:
+            z.writestr('dexpatcher/DexSplit.class', b'x')
+PYEOF
+}
+
+# 跑一次 _use_byte_layer，输出统一带 RC/SPLIT/WARN
+_run_bl() {   # $1=ROOT $2=IN_APK
+    ROOT="$1"; IN_APK="$2"
+    WANT_TRANSPILE=0 WANT_ANTIDIFF=1 WANT_SIGCHECK=1 WANT_STRINGENC=0
+    STUB_IMPL=native LINK_STUB=0 WANT_PROFILEABLE=0 WANT_ENVCHECK=0 WANT_NATIVE_STUB=0
+    NEED_BYTE_SPLIT=0 _BL_WARNED=0 DEX_INJECT_NEED=16
+    local rc=0
+    _use_byte_layer
+    rc=$?
+    printf 'RC=%s SPLIT=%s WARN=%s\n' "$rc" "$NEED_BYTE_SPLIT" "$_BL_WARNED"
+}
+
+# 跑 protect.sh 真实的调用处兜底块（含 else 里的「缺 jar」告警）
+_run_bl_block() {   # $1=ROOT $2=IN_APK
+    ROOT="$1"; IN_APK="$2"
+    WANT_TRANSPILE=0 WANT_ANTIDIFF=1 WANT_SIGCHECK=1 WANT_STRINGENC=0
+    STUB_IMPL=native LINK_STUB=0 WANT_PROFILEABLE=0 WANT_ENVCHECK=0 WANT_NATIVE_STUB=0
+    DEX_INJECT_NEED=16
+    # shellcheck disable=SC1090
+    source "$BLOCK"
+    printf 'BYTE=%s SPLIT=%s WARN=%s\n' "$BYTE_LAYER" "$NEED_BYTE_SPLIT" "$_BL_WARNED"
+}
+
+# T13：贴顶 + jar 无 DexSplit → 失败，报贴顶/无 DexSplit，不报「缺 dexpatcher.jar」
+d="$WORK/t13"; mkdir -p "$d"
+_mk_dex_apk "$d/top.apk" 65530
+_mk_bl_root "$d/root" 0
+out="$(_run_bl "$d/root" "$d/top.apk" 2>&1)"
+if [[ "$out" == *"RC=1 SPLIT=0 WARN=1"* && "$out" == *"贴顶"* && "$out" == *"无 DexSplit"* ]]; then
+    ok "T13 贴顶且无 DexSplit → 失败并只报贴顶/无 DexSplit"
+else
+    bad "T13 贴顶且无 DexSplit 行为不对" "$(echo "$out" | tr '\n' ' ' | cut -c1-180)"
+fi
+if [[ "$out" != *"缺 dexpatcher.jar"* && "$out" != *"缺 jar"* ]]; then
+    ok "T13b 不再误报「缺 dexpatcher.jar / 缺 jar」"
+else
+    bad "T13b 出现缺 jar 误报" "$(echo "$out" | tr '\n' ' ' | cut -c1-180)"
+fi
+if grep -q 'if \[\[ \$_BL_WARNED -eq 0' "$SRC"; then
+    ok "T13c 调用处兜底 else 受 _BL_WARNED 守卫"
+else
+    bad "T13c 调用处兜底 else 缺 _BL_WARNED 守卫"
+fi
+
+# T13d：真实调用处兜底块也不能补打「缺 jar」（旧 bug 的现场）
+out="$(_run_bl_block "$d/root" "$d/top.apk" 2>&1)"
+if [[ "$out" == *"BYTE=0 SPLIT=0 WARN=1"* && "$out" == *"贴顶"* && "$out" != *"缺 dexpatcher.jar"* ]]; then
+    ok "T13d 调用处 else 不再补打「缺 dexpatcher.jar」"
+else
+    bad "T13d 调用处仍有缺 jar 误报" "$(echo "$out" | tr '\n' ' ' | cut -c1-200)"
+fi
+
+# T14：贴顶 + jar 有 DexSplit → 放行，置 NEED_BYTE_SPLIT=1
+d="$WORK/t14"; mkdir -p "$d"
+_mk_dex_apk "$d/top.apk" 65530
+_mk_bl_root "$d/root" 1
+out="$(_run_bl "$d/root" "$d/top.apk" 2>&1)"
+if [[ "$out" == *"RC=0 SPLIT=1 WARN=0"* && "$out" == *"贴顶"* && "$out" == *"DexSplit 拆分"* ]]; then
+    ok "T14 贴顶且有 DexSplit → 放行并标记拆分"
+else
+    bad "T14 贴顶且有 DexSplit 行为不对" "$(echo "$out" | tr '\n' ' ' | cut -c1-180)"
+fi
+
+# T14b：真实调用处兜底块：有 DexSplit 时启用字节层、不出现「未启用」
+out="$(_run_bl_block "$d/root" "$d/top.apk" 2>&1)"
+if [[ "$out" == *"BYTE=1 SPLIT=1"* && "$out" == *"dex 字节层已启用"* && "$out" != *"未启用"* ]]; then
+    ok "T14b 调用处启用字节层并标记拆分"
+else
+    bad "T14b 调用处没启用字节层" "$(echo "$out" | tr '\n' ' ' | cut -c1-200)"
+fi
+
+# T15：池有余量 + jar 无 DexSplit → 放行，不标拆分、不告警
+d="$WORK/t15"; mkdir -p "$d"
+_mk_dex_apk "$d/ok.apk" 100
+_mk_bl_root "$d/root" 0
+out="$(_run_bl "$d/root" "$d/ok.apk" 2>&1)"
+if [[ "$out" == *"RC=0 SPLIT=0 WARN=0"* && "$out" != *"未启用"* ]]; then
+    ok "T15 池有余量且无 DexSplit → 正常放行不告警"
+else
+    bad "T15 池有余量行为不对" "$(echo "$out" | tr '\n' ' ' | cut -c1-180)"
+fi
 
 echo
 echo "──────────────────────────────────────────────────"
