@@ -52,7 +52,8 @@ fn truncated_and_mutated_inputs_never_panic() {
     // 任意截断都必须是 Err（内部 panic 也会被 catch_unwind 转成 Err；绝不崩溃）
     for n in [0usize, 1, 4, 8, 16, 64, 111, 112, 200, 475] {
         let r = process_dex(&TINY[..n.min(TINY.len())], &opts());
-        assert!(r.is_err(), "截断到 {n} B 应拒绝");
+        let e = r.expect_err("截断应拒绝");
+        assert!(!e.message().contains("内部异常"), "截断 {n} B 不应靠 catch_unwind 兜底: {e}");
     }
     // 确定性伪随机改字节：不 panic；若碰巧仍能产出，则 header/file_size 必须自洽
     let mut state = 0x1234_5678u32;

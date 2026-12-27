@@ -96,6 +96,14 @@ pub(crate) struct CodeParsed {
     pub(crate) total_len: usize,
 }
 
+fn checked_table(raw: &[u8], off: u32, count: u32, item_size: usize, what: &str) -> Result<(), String> {
+    let end = (off as u64).checked_add((count as u64).checked_mul(item_size as u64).ok_or("表数量溢出")?);
+    if end.is_none_or(|e| e > raw.len() as u64) {
+        return Err(format!("{what} 越界/数量异常: off={off} count={count} item={item_size} file={}", raw.len()));
+    }
+    Ok(())
+}
+
 pub(crate) fn parse_code_item(raw: &[u8], off: usize) -> Result<CodeParsed, String> {
     if off + 16 > raw.len() { return Err("code_item 越界".into()); }
     let regs = ru16(raw, off);
@@ -105,8 +113,11 @@ pub(crate) fn parse_code_item(raw: &[u8], off: usize) -> Result<CodeParsed, Stri
     let _debug = ru32(raw, off + 8);
     let insns_size = ru32(raw, off + 12);
     let insns_start = off + 16;
-    let insns_bytes = insns_size as usize * 2;
-    if insns_start + insns_bytes > raw.len() { return Err("code_item insns 越界".into()); }
+    let insns_bytes_u64 = (insns_size as u64) * 2;
+    if (insns_start as u64) + insns_bytes_u64 > raw.len() as u64 {
+        return Err("code_item insns 越界".into());
+    }
+    let insns_bytes = insns_bytes_u64 as usize;
     let mut insns = Vec::with_capacity(insns_size as usize);
     for i in 0..insns_size as usize { insns.push(ru16(raw, insns_start + i * 2)); }
     let mut p = insns_start + insns_bytes;
@@ -157,72 +168,105 @@ pub(crate) struct DexCtx {
 
 fn parse_dex_context(raw: &[u8]) -> Result<DexCtx, String> {
     if raw.len() < 112 || &raw[0..4] != b"dex\n" { return Err("不是 dex".into()); }
-    let ss = ru32(raw, H_STRING_IDS_SIZE) as usize;
-    let so = ru32(raw, H_STRING_IDS_OFF) as usize;
+    let ss_u = ru32(raw, H_STRING_IDS_SIZE);
+    let so_u = ru32(raw, H_STRING_IDS_OFF);
+    checked_table(raw, so_u, ss_u, 4, "string_ids")?;
+    let ss = ss_u as usize;
+    let so = so_u as usize;
     let mut strings = Vec::with_capacity(ss);
     for i in 0..ss {
         let sd = ru32(raw, so + i * 4) as usize;
+        if sd >= raw.len() { return Err(format!("string_ids[{i}] 偏移越界: {sd}")); }
         let (_, mut p) = read_uleb(raw, sd)?;
         let start = p;
         while p < raw.len() && raw[p] != 0 { p += 1; }
+        if p >= raw.len() { return Err(format!("string_data@{sd} 缺少结尾 00")); }
         strings.push(decode_mutf8(&raw[start..p]));
     }
-    let ts = ru32(raw, H_TYPE_IDS_SIZE) as usize;
-    let to = ru32(raw, H_TYPE_IDS_OFF) as usize;
+    let ts_u = ru32(raw, H_TYPE_IDS_SIZE);
+    let to_u = ru32(raw, H_TYPE_IDS_OFF);
+    checked_table(raw, to_u, ts_u, 4, "type_ids")?;
+    let ts = ts_u as usize;
+    let to = to_u as usize;
     let mut types = Vec::with_capacity(ts);
     for i in 0..ts {
         let si = ru32(raw, to + i * 4) as usize;
-        types.push(strings.get(si).cloned().unwrap_or_default());
+        if si >= strings.len() { return Err(format!("type_ids[{i}] 字符串下标越界: {si}/{}", strings.len())); }
+        types.push(strings[si].clone());
     }
-    let ps = ru32(raw, H_PROTO_IDS_SIZE) as usize;
-    let po = ru32(raw, H_PROTO_IDS_OFF) as usize;
+    let ps_u = ru32(raw, H_PROTO_IDS_SIZE);
+    let po_u = ru32(raw, H_PROTO_IDS_OFF);
+    checked_table(raw, po_u, ps_u, 12, "proto_ids")?;
+    let ps = ps_u as usize;
+    let po = po_u as usize;
     let mut protos = Vec::with_capacity(ps);
     for i in 0..ps {
         let params_off = ru32(raw, po + i * 12 + 8) as usize;
         let mut wide = Vec::new();
         if params_off != 0 {
-            let n = ru32(raw, params_off) as usize;
-            for k in 0..n {
-                let ti = ru16(raw, params_off + 4 + k * 2) as usize;
-                let d = types.get(ti).map(|s| s.as_str()).unwrap_or("");
-                wide.push(d == "J" || d == "D");
+            if params_off < raw.len() && params_off + 4 <= raw.len() {
+                let n = ru32(raw, params_off) as usize;
+                if (params_off as u64) + 4 + (n as u64) * 2 > raw.len() as u64 {
+                    return Err(format!("proto[{i}] type_list 越界: off={params_off} n={n}"));
+                }
+                for k in 0..n {
+                    let ti = ru16(raw, params_off + 4 + k * 2) as usize;
+                    if ti >= types.len() { return Err(format!("proto[{i}] 参数类型下标越界: {ti}/{}", types.len())); }
+                    let d = types[ti].as_str();
+                    wide.push(d == "J" || d == "D");
+                }
+            } else {
+                return Err(format!("proto[{i}] parameters_off 越界: {params_off}"));
             }
         }
         let slots: usize = wide.iter().map(|&w| if w { 2 } else { 1 }).sum();
         protos.push(ProtoInfo { wide, slots });
     }
-    let ms = ru32(raw, H_METHOD_IDS_SIZE) as usize;
-    let mo = ru32(raw, H_METHOD_IDS_OFF) as usize;
+    let ms_u = ru32(raw, H_METHOD_IDS_SIZE);
+    let mo_u = ru32(raw, H_METHOD_IDS_OFF);
+    checked_table(raw, mo_u, ms_u, 8, "method_ids")?;
+    let ms = ms_u as usize;
+    let mo = mo_u as usize;
     let mut method_proto = Vec::with_capacity(ms);
     for i in 0..ms { method_proto.push(ru16(raw, mo + i * 8 + 2)); }
 
-    let cs = ru32(raw, H_CLASS_DEFS_SIZE) as usize;
-    let co = ru32(raw, H_CLASS_DEFS_OFF) as usize;
+    let cs_u = ru32(raw, H_CLASS_DEFS_SIZE);
+    let co_u = ru32(raw, H_CLASS_DEFS_OFF);
+    checked_table(raw, co_u, cs_u, 32, "class_defs")?;
+    let cs = cs_u as usize;
+    let co = co_u as usize;
     let mut classes = Vec::with_capacity(cs);
     let mut metas = Vec::new();
     let mut code_meta: HashMap<u32, usize> = HashMap::new();
     for ci in 0..cs {
         let o = co + ci * 32;
-        let class_idx = ru32(raw, o);
-        let descriptor = types.get(class_idx as usize).cloned().unwrap_or_default();
+        let class_idx = ru32(raw, o) as usize;
+        if class_idx >= types.len() { return Err(format!("class_defs[{ci}] type_idx 越界: {class_idx}/{}", types.len())); }
+        let descriptor = types[class_idx].clone();
         let class_data_off = ru32(raw, o + 24);
         let mut data = None;
         if class_data_off != 0 {
             let mut p = class_data_off as usize;
+            if p >= raw.len() { return Err(format!("class_defs[{ci}] class_data_off 越界: {p}")); }
             let (sf, np) = read_uleb(raw, p)?; p = np;
             let (inf, np) = read_uleb(raw, p)?; p = np;
             let (dm, np) = read_uleb(raw, p)?; p = np;
             let (vm, np) = read_uleb(raw, p)?; p = np;
-            let mut fields = Vec::with_capacity((sf + inf) as usize);
-            for _ in 0..(sf + inf) {
+            let nf = sf.checked_add(inf).ok_or("class_data 字段数溢出")?;
+            let nm = dm.checked_add(vm).ok_or("class_data 方法数溢出")?;
+            if (nf as u64) + (nm as u64) > raw.len() as u64 {
+                return Err(format!("class_data@{class_data_off} 计数异常: fields={nf} methods={nm}"));
+            }
+            let mut fields = Vec::with_capacity(nf as usize);
+            for _ in 0..nf {
                 let (idx, np2) = read_uleb(raw, p)?; p = np2;
                 let (acc, np3) = read_uleb(raw, p)?; p = np3;
                 fields.push((idx, acc));
             }
-            let mut methods = Vec::with_capacity((dm + vm) as usize);
+            let mut methods = Vec::with_capacity(nm as usize);
             let mut direct_cum: u32 = 0;
             let mut virtual_cum: u32 = 0;
-            for li in 0..(dm + vm) {
+            for li in 0..nm {
                 let (idx_diff, np2) = read_uleb(raw, p)?; p = np2;
                 let (acc, np3) = read_uleb(raw, p)?; p = np3;
                 let (code_off, np4) = read_uleb(raw, p)?; p = np4;
@@ -234,13 +278,14 @@ fn parse_dex_context(raw: &[u8]) -> Result<DexCtx, String> {
                 };
                 methods.push((idx_diff, acc, code_off));
                 if code_off != 0 {
-                    let proto_idx = method_proto.get(method_idx as usize).copied().unwrap_or(0) as usize;
-                    let slots = if (acc & ACC_STATIC) != 0 { 0usize } else { 1usize }
-                        + protos.get(proto_idx).map(|p| p.slots).unwrap_or(0);
-                    let name_idx = if (method_idx as usize) < ms {
-                        ru32(raw, mo + (method_idx as usize) * 8 + 4) as usize
-                    } else { 0 };
-                    let name = strings.get(name_idx).cloned().unwrap_or_default();
+                    if code_off as usize >= raw.len() { return Err(format!("class_data code_off 越界: {code_off}")); }
+                    if (method_idx as usize) >= ms { return Err(format!("class_data method_idx 越界: {method_idx}/{ms}")); }
+                    let proto_idx = method_proto[method_idx as usize] as usize;
+                    if proto_idx >= protos.len() { return Err(format!("method proto_idx 越界: {proto_idx}/{}", protos.len())); }
+                    let slots = if (acc & ACC_STATIC) != 0 { 0usize } else { 1usize } + protos[proto_idx].slots;
+                    let name_idx = ru32(raw, mo + (method_idx as usize) * 8 + 4) as usize;
+                    if name_idx >= strings.len() { return Err(format!("method name_idx 越界: {name_idx}/{}", strings.len())); }
+                    let name = strings[name_idx].clone();
                     let meta_idx = metas.len();
                     metas.push(MethodMeta {
                         skip_class: skip_class_type(&descriptor),
@@ -254,7 +299,6 @@ fn parse_dex_context(raw: &[u8]) -> Result<DexCtx, String> {
         }
         classes.push(ClassInfo { class_data_off, descriptor, data });
     }
-    let _ = (strings.len(), types.len());
     Ok(DexCtx { protos, method_proto, classes, metas, code_meta })
 }
 
@@ -384,11 +428,22 @@ pub(crate) fn process_dex(raw: &[u8], opts: &Opts) -> Result<(Vec<u8>, Stats), S
     let ctx = parse_dex_context(raw)?;
     let data_off = ru32(raw, H_DATA_OFF) as usize;
     let map_off = ru32(raw, H_MAP_OFF) as usize;
+    if data_off > raw.len() { return Err(format!("data_off 越界: {data_off}/{}", raw.len())); }
+    if map_off >= raw.len() { return Err(format!("map_off 越界: {map_off}/{}", raw.len())); }
     let map_count = ru32(raw, map_off) as usize;
+    if (map_off as u64) + 4 + (map_count as u64) * 12 > raw.len() as u64 {
+        return Err(format!("map_list 越界: off={map_off} count={map_count}"));
+    }
     let mut map: Vec<MapEntry> = Vec::with_capacity(map_count);
     for i in 0..map_count {
         let o = map_off + 4 + i * 12;
-        map.push(MapEntry { typ: ru16(raw, o), count: ru32(raw, o + 4), off: ru32(raw, o + 8) });
+        let typ = ru16(raw, o);
+        let count = ru32(raw, o + 4);
+        let off = ru32(raw, o + 8);
+        if off as usize > raw.len() || count as usize > raw.len() {
+            return Err(format!("map[{i}] 越界: type=0x{typ:04x} count={count} off={off}"));
+        }
+        map.push(MapEntry { typ, count, off });
     }
     // 未知 section / 非常规布局：交给 Java fallback，避免丢段或错算偏移
     const KNOWN_TYPES: &[u16] = &[
