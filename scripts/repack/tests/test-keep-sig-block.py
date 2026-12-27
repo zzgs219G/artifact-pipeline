@@ -112,7 +112,19 @@ def main(argv):
         return 1
     ok("T1a 重写条目后签名块确实丢失（复现 apktool b 行为）")
 
+    # 记录注入前（无签名块）的原始字节与 CD 偏移：注入后 cd_off 之前的前缀
+    # 必须逐字节不变（证明是原地插入，而不是整包重写）
+    before_inject = open(stripped, "rb").read()
+    e0 = before_inject.rfind(b"PK\x05\x06")
+    cd0 = struct.unpack_from("<I", before_inject, e0 + 16)[0]
     ksb.inject_sig_block(stripped, blk)
+    after_inject = open(stripped, "rb").read()
+    if len(after_inject) != len(before_inject) + len(blk):
+        bad(f"T1a2 注入后文件长度不对: {len(before_inject)} + {len(blk)} vs {len(after_inject)}")
+    elif after_inject[:cd0] != before_inject[:cd0]:
+        bad("T1a2 注入改写了 CD 之前的内容（应为原地插入）")
+    else:
+        ok(f"T1a2 原地插入：CD 前前缀逐字节不变（只搬尾 {len(before_inject) - cd0} B + 插入块）")
     if not has_block(stripped):
         bad("T1b 注入后仍无签名块")
         return 1

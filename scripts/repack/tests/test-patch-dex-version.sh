@@ -89,6 +89,67 @@ else
   bad "save 未产出 dex-versions.json"
 fi
 
+echo "=== C. restore 快路径（raw-copy：只重压改动 dex，其余条目原样） ==="
+# 不依赖 androguard：模块导入后把 read_manifest_min_sdk 打桩为 24（下限=037）
+python3 - "$SCRIPT" "$tmp" <<'PY'
+import importlib.util
+import os
+import sys
+import zipfile
+
+script, tmp = sys.argv[1], sys.argv[2]
+spec = importlib.util.spec_from_file_location("pdv", script)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+mod.read_manifest_min_sdk = lambda _p: 24          # 下限 037，不依赖 androguard
+
+def dex(ver: bytes) -> bytes:
+    return b"dex\n" + ver + b"\x00" + bytes(range(256)) * 64
+
+apk = os.path.join(tmp, "restore.apk")
+raw_arsc = b"RAW-ARSC-" * 4096
+raw_lib = b"\x7fELF" + b"X" * 20000
+with zipfile.ZipFile(apk, "w") as z:
+    z.writestr(zipfile.ZipInfo("classes.dex"), dex(b"035"), compress_type=zipfile.ZIP_STORED)
+    z.writestr("classes2.dex", dex(b"035"), compress_type=zipfile.ZIP_DEFLATED)
+    z.writestr("classes3.dex", dex(b"038"), compress_type=zipfile.ZIP_DEFLATED)
+    z.writestr("resources.arsc", raw_arsc, compress_type=zipfile.ZIP_STORED)
+    z.writestr("lib/arm64-v8a/libx.so", raw_lib, compress_type=zipfile.ZIP_DEFLATED)
+
+dec = os.path.join(tmp, "restore-dec")
+os.makedirs(dec, exist_ok=True)
+import json
+with open(os.path.join(dec, "dex-versions.json"), "w") as f:
+    json.dump({"classes.dex": "038", "classes3.dex": "038"}, f)
+
+rc = mod.cmd_restore(apk, dec)
+assert rc == 0, rc
+with zipfile.ZipFile(apk) as z:
+    assert z.testzip() is None, "testzip failed"
+    infos = z.infolist()
+    names = [i.filename for i in infos]
+    assert names == ["classes.dex", "classes2.dex", "classes3.dex",
+                     "resources.arsc", "lib/arm64-v8a/libx.so"], names
+    by = {i.filename: i for i in infos}
+    assert by["classes.dex"].compress_type == zipfile.ZIP_STORED
+    assert by["classes2.dex"].compress_type == zipfile.ZIP_DEFLATED
+    got = {n: z.read(n) for n in names}
+assert got["classes.dex"][4:8] == b"038\x00", got["classes.dex"][:8]
+assert got["classes2.dex"][4:8] == b"037\x00", got["classes2.dex"][:8]
+assert got["classes3.dex"][4:8] == b"038\x00", got["classes3.dex"][:8]
+assert got["classes.dex"][8:] == dex(b"035")[8:]
+assert got["classes2.dex"][8:] == dex(b"035")[8:]
+assert got["resources.arsc"] == raw_arsc
+assert got["lib/arm64-v8a/libx.so"] == raw_lib
+before = open(apk, "rb").read()
+# 全已达标 → 第二次不得改文件（无改动直接 return，不重写）
+rc = mod.cmd_restore(apk, dec)
+assert rc == 0
+assert open(apk, "rb").read() == before, "无改动时不应重写 APK"
+print("  ✅ restore 快路径：只改目标 dex 头，其余条目原样；无改动不改文件")
+PY
+if [ $? -eq 0 ]; then ok "restore 快路径回归通过"; else bad "restore 快路径回归失败"; fi
+
 echo
 echo "通过 $pass 项,失败 $fail 项"
 [ "$fail" -eq 0 ]

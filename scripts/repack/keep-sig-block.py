@@ -69,45 +69,92 @@ def _locate_eocd(data):
     return off, s['cd_off']
 
 
+_TAIL_WINDOW = 22 + 0xFFFF      # EOCD 最大长度（固定 22 + comment 最多 65535）
+_SHIFT_CHUNK = 1 << 20          # 尾部搬移块大小（1MB）
+
+
+def _find_eocd_in_file(f, file_size):
+    """只读文件尾窗口定位 EOCD。返回 (eocd_off, cd_off) 或 (None, None)。"""
+    win = min(file_size, _TAIL_WINDOW)
+    f.seek(file_size - win)
+    tail = f.read(win)
+    rel = _ZF.find_eocd(tail)
+    if rel is None:
+        return None, None
+    eocd_off = file_size - win + rel
+    if rel + 22 > len(tail):
+        return None, None
+    cd_off = struct.unpack_from("<I", tail, rel + 16)[0]
+    return eocd_off, cd_off
+
+
 def extract_sig_block(apk_path):
-    """取签名块原始字节。返回 (block_bytes, start_off) 或 (None, None)。"""
+    """取签名块原始字节。返回 (block_bytes, start_off) 或 (None, None)。
+
+    ⚠️ 只读文件尾窗口 + 签名块本身（几 KB），不再把 ~97MB APK 整个读进内存。
+    """
     with open(apk_path, "rb") as f:
-        data = f.read()
-    eocd, cd_off = _locate_eocd(data)
-    if eocd is None:
-        return None, None
-    if cd_off < 32 or cd_off > len(data):
-        return None, None
-    if data[cd_off - 16:cd_off] != SIG_BLOCK_MAGIC:
-        return None, None
-    size_total = struct.unpack_from("<Q", data, cd_off - 24)[0]
-    if size_total + 8 > cd_off:
-        return None, None
-    start = cd_off - 8 - size_total
-    return data[start:cd_off], start
+        file_size = f.seek(0, os.SEEK_END)
+        eocd, cd_off = _find_eocd_in_file(f, file_size)
+        if eocd is None:
+            return None, None
+        if cd_off < 32 or cd_off > file_size:
+            return None, None
+        f.seek(cd_off - 24)
+        foot = f.read(24)
+        if len(foot) != 24 or foot[8:24] != SIG_BLOCK_MAGIC:
+            return None, None
+        size_total = struct.unpack_from("<Q", foot, 0)[0]
+        if size_total + 8 > cd_off:
+            return None, None
+        start = cd_off - 8 - size_total
+        f.seek(start)
+        blk = f.read(cd_off - start)
+        if len(blk) != cd_off - start:
+            return None, None
+        return blk, start
 
 
 def inject_sig_block(apk_path, sig_block):
-    """把签名块插到中央目录之前，并修正 EOCD 的 CD offset。幂等。"""
-    with open(apk_path, "rb") as f:
-        data = f.read()
-    eocd, cd_off = _locate_eocd(data)
-    if eocd is None:
-        raise RuntimeError("%s: 找不到 EOCD（不是合法 ZIP）" % apk_path)
-    if cd_off >= 16 and data[cd_off - 16:cd_off] == SIG_BLOCK_MAGIC:
-        return False    # 已有签名块（幂等）
-    new_cd_off = cd_off + len(sig_block)
-    if new_cd_off > 0xFFFFFFFF:
-        raise RuntimeError("注入后 CD offset 超 32 位（>4GB 包不支持）")
-    out = bytearray()
-    out += data[:cd_off]
-    out += sig_block
-    out += data[cd_off:eocd]
-    new_eocd = bytearray(data[eocd:])
-    struct.pack_into("<I", new_eocd, 16, new_cd_off)
-    out += new_eocd
-    with open(apk_path, "wb") as f:
-        f.write(out)
+    """把签名块插到中央目录之前，并修正 EOCD 的 CD offset。幂等。
+
+    ⚠️ 原地插入：只搬动 `cd_off` 之后的中央目录+EOCD（通常几百 KB），
+       不再把 97MB 的条目数据读进内存再整包重写。
+    """
+    blen = len(sig_block)
+    with open(apk_path, "r+b") as f:
+        file_size = f.seek(0, os.SEEK_END)
+        eocd, cd_off = _find_eocd_in_file(f, file_size)
+        if eocd is None:
+            raise RuntimeError("%s: 找不到 EOCD（不是合法 ZIP）" % apk_path)
+        if cd_off < 16 or cd_off > file_size:
+            raise RuntimeError("%s: CD offset 非法: %d" % (apk_path, cd_off))
+        f.seek(cd_off - 16)
+        if f.read(16) == SIG_BLOCK_MAGIC:
+            return False    # 已有签名块（幂等）
+        new_cd_off = cd_off + blen
+        if new_cd_off > 0xFFFFFFFF:
+            raise RuntimeError("注入后 CD offset 超 32 位（>4GB 包不支持）")
+
+        # 从后往前搬动 [cd_off, file_size) 到 [cd_off+blen, file_size+blen)
+        f.truncate(file_size + blen)
+        pos = file_size
+        while pos > cd_off:
+            start = max(cd_off, pos - _SHIFT_CHUNK)
+            n = pos - start
+            f.seek(start)
+            chunk = f.read(n)
+            if len(chunk) != n:
+                raise RuntimeError("%s: 搬移尾部时读短了" % apk_path)
+            f.seek(start + blen)
+            f.write(chunk)
+            pos = start
+        f.seek(cd_off)
+        f.write(sig_block)
+        # EOCD 也被搬了 blen；改写它的 CD offset 字段（EOCD+16）
+        f.seek(eocd + blen + 16)
+        f.write(struct.pack("<I", new_cd_off))
+        f.flush()
     return True
 
 
