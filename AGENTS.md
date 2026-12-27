@@ -198,23 +198,23 @@ bash scripts/tools/release-nox.sh ../nox vX.Y.Z-xxx-obf        [--auto]
 `docs/AI接手文档.md` §3、§9）里写的都是**手工 cp 流程**，**没有一处提到这个脚本**
 → AI 照着文档做就必然绕过它。现已在这些位置加指针。
 
-### 1.2 段名中性化对照表(2026-10-19 改名,2026-10-20 补表)
+### 1.2 段名中性化对照表(2026-10-19 改名,2026-10-20 补表；2026-12-27 对齐 `.xv3n`)
 
-| 旧名(2026-12 ~ 2026-10-18) | 现行名 | 用途 |
+| 旧名 | 现行名 | 用途 |
 |---|---|---|
 | `.ncguard` | `.ncx` | 加密代码段(AXR,可执行) |
 | `.ncguard_ro` | `.ncxr` | 加密常量表段(AWR,不可执行) |
-| `.ncguard_head` | `.ncxh` | unlock 本体(二级锁箱对象) |
+| `.ncguard_head` → `.ncxh`(10-19 版) | `.xv3n`(12-07 起) | unlock 本体(二级锁箱对象)。⚠️ `.ncxh` 已在 2026-12-07 再次改名为 `.xv3n`，以免带 `nc` 前缀变成诱饵段里的路标；真源 `nc_guard_layout.h` 的 `NC_SEC_HEAD` |
 | `.ncguard_head_ro` | `.ncxhr` | master 数据段(AWR,32B) |
 | `.nckey` | `.nck` | 一级密钥槽 |
 | `.nckey_stub` | `.ncks` | 二级 stub 密钥槽 |
 
 改名的理由:旧名自解释(`ncguard`/`nckey` 一眼看出机制),`readelf -S`
-即可列举出全部加固结构。现行名无语义,仅缩短。
+即可列举出全部加固结构。现行名无语义，且尽量不带 `nc` 前缀以免在诱饵段里当路标。
 
 ⚠️ 例外:`scripts/guard/archive/nc_guard_unlock.c` 是历史存档(2026-10-20
 已移出 src/),**刻意保留旧段名**——读到 `.ncguard` 说明那是旧版实现,不要照着改。
-现行实现在上游 nox 仓库的 `nc_guard_boot.c`(用 `.ncxh`/`.ncxhr`),见 §1.1。
+现行实现在上游 nox 仓库的 `nc_guard_boot.c`(用 `NC_SEC_HEAD` = `.xv3n` / `.ncxhr`),见 §1.1。
 
 **契约常数的单一真相源是 `nc_guard_layout.h`**(2026-10-30 起位于上游 nox 仓库;
 本仓库解压态在 `tools/nox/so-guard/`):
