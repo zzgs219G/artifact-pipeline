@@ -7,7 +7,7 @@ import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 
 /**
- * SplitDex — 字节层 dex 拆分入口（protect.sh 调；内核是 DexPatcher 0.2.12 的 DexSplit）。
+ * SplitDex — 字节层 dex 拆分入口（protect.sh 调；内核是 DexPatcher 0.2.13 的 DexSplit（0.2.13 起纯 JVM 原始字节实现、不依赖 dexlib2））。
  *
  * 用法：{@code java -cp dexpatcher.jar:kotlin-stdlib.jar:smali-dexlib2.jar:classes dexbytes.SplitDex <解包目录> [maxPoolIds]}
  *
