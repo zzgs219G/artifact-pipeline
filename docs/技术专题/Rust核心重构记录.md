@@ -312,3 +312,4 @@ so-lock 52 项 11 s · 编译 injectneeded 9 s（**cache 未命中那次；命�
 - 97MB 包 anti-diff **75s → 3–4s**（整条 protect 129.6s→61s）；强度 `normdiff` 65.68% vs Java 65.67%；覆盖 6 包 49 dex（035/037/038）+97MB 22 dex 结构/分支/payload 0 错，真机启动无闪退。
 - `anti-diff-dex.py` 默认优先 Rust；无二进制/不支持版本/结构/失败自动回落 Java 桥（并修了 Java 桥 invoke 宽参数接收者偏移 bug + 原子写防二次变换）。
 - `scripts/dev/rust-status.py` 已纳入第 4 个核心（现 4/4 才算齐）。
+- 质量整改：原本单文件 `main.rs` 拆为 `lib.rs`（公开 API + `catch_unwind`）/ `dex.rs`（解析、段重排、偏移修补）/ `transform.rs`（C0/D/F/E/C+）/ `insn.rs` / `util.rs` / `opcode_table.rs` / `main.rs`（仅 CLI + 原子目录写）；`#![forbid(unsafe_code)]`，CLI 去 `expect/unwrap`，panic 转 `Err` 供 Java 回落；新增 16 条 Rust 测试（含 476B 最小 dex 夹具、截断/随机变异不崩、版本拒绝、幂等、payload 对齐、invoke 宽参数锁），`cargo clippy --all-targets -- -D warnings` 全绿。

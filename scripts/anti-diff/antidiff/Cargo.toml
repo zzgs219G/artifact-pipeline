@@ -5,6 +5,10 @@ edition = "2021"
 rust-version = "1.85"
 description = "anti-diff 的 Rust 字节层核心：直接改 dex code_item/class_data，不重建池"
 
+[lib]
+name = "antidiff"
+path = "src/lib.rs"
+
 [[bin]]
 name = "antidiff"
 path = "src/main.rs"
@@ -16,4 +20,3 @@ opt-level = 3
 strip = "symbols"
 lto = true
 codegen-units = 1
-panic = "abort"

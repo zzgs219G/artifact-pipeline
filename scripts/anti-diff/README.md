@@ -107,6 +107,7 @@ anti-diff-dex.py <解包目录> [--seed N] [--max-cond-flip N] [--no-f]
   payload 对齐 / 分支目标 0 错；97MB 包真机启动无闪退。
 - 环境变量：`ANTIDIFF_RUST_BIN` 指定 Rust 可执行文件；`ANTIDIFF_DISABLE_RUST=1`
   强制走 Java 桥（测试/兜底用）。
+- 源码结构（质量整改后）：`src/lib.rs`（公开 API + `catch_unwind` 兜底）、`dex.rs`（解析/段重排/class_data/校验和）、`transform.rs`（C0/D/F/E/C+）、`insn.rs`（指令/分支/payload）、`util.rs`（字节/LEB/MUTF-8/SHA1/Adler32）、`opcode_table.rs`（生成表）、`main.rs`（仅 CLI+原子写目录）。`#![forbid(unsafe_code)]`；panic=unwind，畸形 dex 的 panic 在入口转 `Err` 回落 Java；CLI 无 `expect/unwrap`。测试 16 条（12 unit + 4 integration，含 476B 夹具、截断/随机改字节不崩、版本拒绝、幂等、payload 对齐、invoke 宽参数锁），`cargo clippy --all-targets -- -D warnings` 全绿。
 - ⚠️ 与 Java 差异：Rust 全量剥 `debug_info`（与 smali `--no-debug-info` 对齐），
   Java 桥保留白名单类 debug；Rust 的 D/E 随机序列和 Java `Random` 不逐字节一致。
 

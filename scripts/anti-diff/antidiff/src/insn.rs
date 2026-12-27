@@ -55,7 +55,7 @@ pub fn parse_insns(insns: &[u16]) -> Result<Vec<Insn>, String> {
                     let width = size;
                     if width == 0 { return Err("array payload width=0".into()); }
                     let count = ((insns[pc + 2] as u32) | ((insns[pc + 3] as u32) << 16)) as usize;
-                    (3u8, 4usize + (width * count + 1) / 2)
+                    (3u8, 4usize + (width * count).div_ceil(2))
                 }
             };
             if pc + len > insns.len() { return Err("payload 超长".into()); }
@@ -519,9 +519,20 @@ mod tests {
     }
 
     #[test]
+    fn shared_switch_payload_is_rejected() {
+        // pc0/pc3 两条 packed-switch 都指向 pc6 的同一个 payload
+        let mut words = vec![0u16; 6];
+        words[0] = 0x002b; words[1] = 6; words[2] = 0;
+        words[3] = 0x002b; words[4] = 3; words[5] = 0; // pc3 + 3 = pc6
+        words.extend_from_slice(&[0x0100, 0, 0, 0]);
+        let err = parse_insns(&words).unwrap_err();
+        assert!(err.contains("共享"), "应拒绝共享 switch payload，实得: {err}");
+    }
+
+    #[test]
     fn map_regs_12x_rewrites_both_nibbles() {
         let mut it = Insn::new_simple(Fmt::Format12x, 0x01, vec![0x0001 | (2 << 8) | (3 << 12)], 1);
-        let touched = map_regs(&mut it, |r, max| match r {
+        let touched = map_regs(&mut it, |r, _max| match r {
             2 => 5,
             3 => 7,
             _ => r,
