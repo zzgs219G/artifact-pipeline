@@ -5,7 +5,7 @@
 ═══════════════════════════════════════════════════════════════════════
 为什么有这个（2026-12-19，用户问「所以现在我怎么知道有没有效果」）
 ═══════════════════════════════════════════════════════════════════════
-三个 Rust 核心都遵守「**有 .so 就用 Rust；没有就回落纯 Python**」（结果是
+Rust 核心都遵守「**有 Rust 产物就用 Rust；没有就回落 Python/Java**」（结果是
 逐字节一致的，所以「结果对不对」看不出差别）。
 
 于是「有没有效果」= **哪条路径在跑**，而这件事**只能看 `BACKEND`**：
@@ -43,6 +43,7 @@ CORES = [
     ("injectneeded", "scripts/repack/inject-needed.py", "_IN", "脚本/repack/inject-needed.py"),
     ("axmlcore",     "scripts/uncheck/axml_edit.py",    "_AC", "脚本/uncheck/axml_edit.py"),
     ("zipformat",    "scripts/lib/zip-format.py",       "_ZF", "scripts/lib/zip-format.py"),
+    ("antidiff",     "scripts/anti-diff/anti-diff-dex.py", None, "scripts/anti-diff/anti-diff-dex.py"),
 ]
 
 
@@ -57,7 +58,9 @@ def _load(path):
 
 
 def _backend_of(mod, var):
-    """取 `mod.<var>.BACKEND`（没有就 None）。"""
+    """取 `mod.<var>.BACKEND`（var=None 时直接取模块顶层 BACKEND）。"""
+    if var is None:
+        return getattr(mod, 'BACKEND', None)
     m = getattr(mod, var, None)
     if m is None:
         return None
@@ -95,13 +98,13 @@ def main(argv):
     print('─' * 62)
     for r in rows:
         b = r['backend']
-        mark = '✅ rust' if b == 'rust' else ('⚠️  python' if b == 'python' else '❌ ?')
+        mark = '✅ rust' if b == 'rust' else (f'⚠️  {b}' if b in ('python', 'java') else '❌ ?')
         print(f"  {mark:<11}  {r['name']:<13} {r['path']}")
         if r['why']:
             print(f"                └─ {r['why']}")
     print('─' * 62)
     print(f"  {n_rust}/{len(rows)} 走 Rust" + ('' if n_rust == len(rows)
-          else '  → 缺 .so 的跑 build-*.sh 编（没有 cargo 也不影响结果）'))
+          else '  → 缺 Rust 产物的跑 build-*.sh 编（没有 cargo 也不影响结果）'))
     return 0 if n_rust == len(rows) else 1
 
 

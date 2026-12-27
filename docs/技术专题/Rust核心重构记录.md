@@ -301,3 +301,14 @@ so-lock 52 项 11 s · 编译 injectneeded 9 s（**cache 未命中那次；命�
 - **明确不做**：`dexcore`（`lib-dex.py`，新增第二份实现且毫秒级无速度收益）、ELF 注入策略搬 Rust（已有 74 断言，写坏产物风险）、`apk-signing.py`（冻结跨语言契约，每包只解析 2~3 次）、Java dexlib2 热路径重写（大工程高风险，除非 anti-diff 成瓶颈）。
 - 剩余唯一可选清理：`axmlcore.py` 的 `_buf(data)` 每元素重复整块拷贝（R2，见 `docs/待办.md` §2），只影响 ms 级解析、属代码卫生。
 - 原则：**不为重构而重构；同一份逻辑不重复写两套**（继续保留 Rust 核心 + 缺 `.so` 时 Python 回落是刻意的健壮性设计，不新增第 4 套样板，除非有明确收益）。
+
+---
+
+## 2026-12-27 追加：第 4 个 Rust 核心 `antidiff`（anti-diff 字节层热路径）
+
+用户点名评估「Java dexlib2 热路径改 Rust」（原候选 C）后落地：
+- 位置 `scripts/anti-diff/antidiff/`（纯 std），`build-antidiff.sh` 编成 **host 可执行文件** `scripts/anti-diff/rust-antidiff`（不是 `.so`；Python 用 subprocess 调）。
+- 不重建 DexPool：池子表/字符串/注解原样保留，只重写 `code_item`/`class_data` + `map_list`/SHA-1/Adler32；做同套 C0/D/F/E/C+。
+- 97MB 包 anti-diff **75s → 3–4s**（整条 protect 129.6s→61s）；强度 `normdiff` 65.68% vs Java 65.67%；覆盖 6 包 49 dex（035/037/038）+97MB 22 dex 结构/分支/payload 0 错，真机启动无闪退。
+- `anti-diff-dex.py` 默认优先 Rust；无二进制/不支持版本/结构/失败自动回落 Java 桥（并修了 Java 桥 invoke 宽参数接收者偏移 bug + 原子写防二次变换）。
+- `scripts/dev/rust-status.py` 已纳入第 4 个核心（现 4/4 才算齐）。

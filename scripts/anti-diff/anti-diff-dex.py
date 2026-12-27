@@ -36,6 +36,16 @@ _DST = os.path.join(_CLS, 'dexbytes', 'AntiDiffBridge.class')
 _RUST_BIN = os.path.join(_HERE, 'rust-antidiff')
 
 
+def _rust_bin_ready():
+    rb = os.environ.get('ANTIDIFF_RUST_BIN', _RUST_BIN)
+    return bool(rb) and os.path.isfile(rb) and os.access(rb, os.X_OK)
+
+
+# 给 scripts/dev/rust-status.py 看「这个核心当前会走谁」（rust / java）
+BACKEND = ('rust' if (os.environ.get('ANTIDIFF_DISABLE_RUST', '') not in ('1', 'true', 'yes')
+                      and _rust_bin_ready()) else 'java')
+
+
 def _ensure_bridge():
     if os.path.isfile(_DST) and os.path.getmtime(_DST) >= os.path.getmtime(_SRC):
         return True
