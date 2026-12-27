@@ -7,10 +7,17 @@
 再 `apktool b` 只做 ZIP 打包。云端实测：smali 路径 anti-diff 136s，
 本路径在 7.26MB `classes.dex` 上约 5s。
 
-真正的指令改写实现在 `AntiDiffBridge.java`（dexlib2 的
-MutableMethodImplementation + DexPool），本脚本只负责：
-  ① 按需编译桥（缓存在 `scripts/anti-diff/classes/`，不进 git）
-  ② 调 Java 处理目录下全部 `classes*.dex`
+真正的指令改写实现有两条路：
+  · **Rust 核心** `scripts/anti-diff/antidiff/`（`build-antidiff.sh` 编出
+    `rust-antidiff` 可执行文件，默认优先用）——直接改 dex 二进制，池子表原样保留，
+    只重写 code_item/class_data；97MB 包实测 ~3s（Java 桥 ~75s）。
+  · Java 桥 `AntiDiffBridge.java`（dexlib2 的 MutableMethodImplementation + DexPool）
+    ——Rust 二进制不存在 / 不支持该 dex 版本 / 运行失败时自动回落。
+
+本脚本只负责：
+  ① 优先调 Rust 可执行文件处理目录下全部 `classes*.dex`；失败则回落 Java（Rust 侧
+     先写临时文件、全部成功才替换，失败不会留下半成品被 Java 二次变换）
+  ② 回落时按需编译 Java 桥（缓存在 `scripts/anti-diff/classes/`，不进 git）
 
 用法：
     anti-diff-dex.py <解包目录> [--seed N] [--max-cond-flip 3] [--no-f]
@@ -26,6 +33,7 @@ _JAR = os.path.join(_ROOT, 'tools', 'smali-dexlib2.jar')
 _SRC = os.path.join(_HERE, 'AntiDiffBridge.java')
 _CLS = os.path.join(_HERE, 'classes')
 _DST = os.path.join(_CLS, 'dexbytes', 'AntiDiffBridge.class')
+_RUST_BIN = os.path.join(_HERE, 'rust-antidiff')
 
 
 def _ensure_bridge():
@@ -64,6 +72,23 @@ def main(argv=None):
         print(f'⚠️ 解包目录没有 classes*.dex（不是 -s 模式解出来的？）: {root}',
               file=sys.stderr)
         return 0
+    rust_bin = os.environ.get('ANTIDIFF_RUST_BIN', _RUST_BIN)
+    disable_rust = os.environ.get('ANTIDIFF_DISABLE_RUST', '') in ('1', 'true', 'yes')
+    if (not disable_rust) and rust_bin and os.path.isfile(rust_bin) and os.access(rust_bin, os.X_OK):
+        rcmd = [rust_bin, '--dir', root, '--seed', str(args.seed),
+                '--max-cond-flip', str(args.max_cond_flip)]
+        if args.no_f:
+            rcmd.append('--no-f')
+        if args.no_d:
+            rcmd.append('--no-d')
+        if args.no_c0:
+            rcmd.append('--no-c0')
+        if args.no_e:
+            rcmd.append('--no-e')
+        rr = subprocess.run(rcmd)
+        if rr.returncode == 0:
+            return 0
+        print(f'⚠️ Rust anti-diff 失败（rc={rr.returncode}），回落 Java 桥', file=sys.stderr)
     if not _ensure_bridge():
         return 1
     cp = os.pathsep.join([_JAR, _CLS])

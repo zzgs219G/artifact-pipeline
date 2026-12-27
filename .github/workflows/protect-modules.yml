@@ -203,8 +203,11 @@ jobs:
             scripts/uncheck/libaxmlcore.so.stamp
             scripts/lib/libzipformat.so
             scripts/lib/libzipformat.so.stamp
+            scripts/anti-diff/antidiff/target
+            scripts/anti-diff/rust-antidiff
+            scripts/anti-diff/rust-antidiff.stamp
             ~/.cargo/registry
-          key: cargo-target-${{ runner.os }}-${{ hashFiles('scripts/repack/injectneeded/Cargo.lock', 'scripts/uncheck/axmlcore/Cargo.lock', 'scripts/lib/zipformat/Cargo.lock', 'scripts/repack/injectneeded/src/lib.rs', 'scripts/uncheck/axmlcore/src/lib.rs', 'scripts/lib/zipformat/src/lib.rs', 'scripts/repack/injectneeded/Cargo.toml', 'scripts/uncheck/axmlcore/Cargo.toml', 'scripts/lib/zipformat/Cargo.toml', 'scripts/repack/build-injectneeded.sh', 'scripts/uncheck/build-axmlcore.sh', 'scripts/lib/build-zipformat.sh') }}
+          key: cargo-target-${{ runner.os }}-${{ hashFiles('scripts/repack/injectneeded/Cargo.lock', 'scripts/uncheck/axmlcore/Cargo.lock', 'scripts/lib/zipformat/Cargo.lock', 'scripts/repack/injectneeded/src/lib.rs', 'scripts/uncheck/axmlcore/src/lib.rs', 'scripts/lib/zipformat/src/lib.rs', 'scripts/repack/injectneeded/Cargo.toml', 'scripts/uncheck/axmlcore/Cargo.toml', 'scripts/lib/zipformat/Cargo.toml', 'scripts/repack/build-injectneeded.sh', 'scripts/uncheck/build-axmlcore.sh', 'scripts/lib/build-zipformat.sh', 'scripts/anti-diff/antidiff/Cargo.lock', 'scripts/anti-diff/antidiff/src/main.rs', 'scripts/anti-diff/antidiff/src/insn.rs', 'scripts/anti-diff/antidiff/src/opcode_table.rs', 'scripts/anti-diff/antidiff/Cargo.toml', 'scripts/anti-diff/build-antidiff.sh') }}
           restore-keys: |
             cargo-target-${{ runner.os }}-
 
@@ -242,6 +245,18 @@ jobs:
             bash scripts/lib/build-zipformat.sh
           else
             echo "⚠️ 没有 cargo → 跳过（T11 会 skip 并明示走纯 Python）"
+          fi
+
+      # 2026-12-27：Rust anti-diff 核心（不编则 anti-diff-dex.py 回落 Java 桥；
+      # 编出来 anti-diff 字节层冒烟会断言真的走了 Rust）。
+      - name: 编译 antidiff（Rust anti-diff 字节层核心）
+        if: steps.scope.outputs.code == 'true'
+        run: |
+          if command -v cargo >/dev/null 2>&1; then
+            bash scripts/anti-diff/build-antidiff.sh
+            (cd scripts/anti-diff/antidiff && cargo test --release --locked)
+          else
+            echo "⚠️ 没有 cargo → 跳过（anti-diff-dex.py 回落 Java 桥，结果一致但慢）"
           fi
 
       - name: 文档路径有效性（改文档必跑）
@@ -1484,8 +1499,11 @@ jobs:
             scripts/uncheck/libaxmlcore.so.stamp
             scripts/lib/libzipformat.so
             scripts/lib/libzipformat.so.stamp
+            scripts/anti-diff/antidiff/target
+            scripts/anti-diff/rust-antidiff
+            scripts/anti-diff/rust-antidiff.stamp
             ~/.cargo/registry
-          key: cargo-target-${{ runner.os }}-${{ hashFiles('scripts/repack/injectneeded/Cargo.lock', 'scripts/uncheck/axmlcore/Cargo.lock', 'scripts/lib/zipformat/Cargo.lock', 'scripts/repack/injectneeded/src/lib.rs', 'scripts/uncheck/axmlcore/src/lib.rs', 'scripts/lib/zipformat/src/lib.rs', 'scripts/repack/injectneeded/Cargo.toml', 'scripts/uncheck/axmlcore/Cargo.toml', 'scripts/lib/zipformat/Cargo.toml', 'scripts/repack/build-injectneeded.sh', 'scripts/uncheck/build-axmlcore.sh', 'scripts/lib/build-zipformat.sh') }}
+          key: cargo-target-${{ runner.os }}-${{ hashFiles('scripts/repack/injectneeded/Cargo.lock', 'scripts/uncheck/axmlcore/Cargo.lock', 'scripts/lib/zipformat/Cargo.lock', 'scripts/repack/injectneeded/src/lib.rs', 'scripts/uncheck/axmlcore/src/lib.rs', 'scripts/lib/zipformat/src/lib.rs', 'scripts/repack/injectneeded/Cargo.toml', 'scripts/uncheck/axmlcore/Cargo.toml', 'scripts/lib/zipformat/Cargo.toml', 'scripts/repack/build-injectneeded.sh', 'scripts/uncheck/build-axmlcore.sh', 'scripts/lib/build-zipformat.sh', 'scripts/anti-diff/antidiff/Cargo.lock', 'scripts/anti-diff/antidiff/src/main.rs', 'scripts/anti-diff/antidiff/src/insn.rs', 'scripts/anti-diff/antidiff/src/opcode_table.rs', 'scripts/anti-diff/antidiff/Cargo.toml', 'scripts/anti-diff/build-antidiff.sh') }}
           restore-keys: |
             cargo-target-${{ runner.os }}-
 
@@ -1502,8 +1520,9 @@ jobs:
             bash scripts/repack/build-injectneeded.sh
             bash scripts/uncheck/build-axmlcore.sh
             bash scripts/lib/build-zipformat.sh
+            bash scripts/anti-diff/build-antidiff.sh
           else
-            echo "⚠️ 没有 cargo → 三个 Rust 核心都不编（出包走纯 Python，结果一致）"
+            echo "⚠️ 没有 cargo → 不编 Rust 核心（出包走纯 Python / Java anti-diff，结果一致）"
           fi
 
       # ── Amice bundle（obfuscate 或 vmp 任一勾选时）───────────────────

@@ -2,9 +2,11 @@
 # test-byte-smoke.sh — anti-diff 的 dex 字节层冒烟（用真实样本 classes.dex）
 #
 # 验证：
-#   ① anti-diff-dex.py 在真实 7.2MB classes.dex 上真的改了（C0/D/F/E/C+ 计数 > 0）
-#   ② 产物通过 DexVerify（结构合法）且类/方法数不变（没丢类）
-#   ③ 幂等：--no-d（D 为随机置换本身不幂等）第二次跑无改动、产物字节一致
+#   ① anti-diff-dex.py 在真实 9.38MB classes.dex 上真的改了（C0/D/F/E/C+ 计数 > 0）
+#   ② 有 rust-antidiff 时必须走 Rust 核心（默认优先）
+#   ③ 产物通过 DexVerify（结构合法）且类/方法数不变（没丢类）
+#   ④ 幂等：--no-d（D 为随机置换本身不幂等）第二次跑无改动、产物字节一致
+#   ⑤ Rust 失败时自动回落 Java 桥，且 fallback 产物也过 DexVerify
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../../.." && pwd)"
@@ -31,6 +33,9 @@ SIZE0=$(stat -c %s "$WORK/dec/classes.dex")
 echo "== 第 1 次运行 =="
 OUT1="$(python3 "$HERE/../anti-diff-dex.py" "$WORK/dec")"
 echo "$OUT1"
+if [ -x "$ROOT/scripts/anti-diff/rust-antidiff" ]; then
+    echo "$OUT1" | grep -q 'anti-diff(rust)' || { echo '❌ 有 rust-antidiff 但没走 Rust（应优先 Rust）'; exit 1; }
+fi
 echo "$OUT1" | grep -qE 'C0=[1-9]' || { echo '❌ 变换 C0 未生效'; exit 1; }
 echo "$OUT1" | grep -qE 'D=[1-9]'  || { echo '❌ 变换 D 未生效'; exit 1; }
 echo "$OUT1" | grep -qE 'F=[1-9]'  || { echo '❌ 变换 F 未生效'; exit 1; }
@@ -65,5 +70,15 @@ echo "$OUT2"
 echo "$OUT2" | grep -q 'C0=0 D=0 F=0 E=0 C+=0' || { echo '❌ 第二次运行仍有改动（不幂等）'; exit 1; }
 H2=$(sha256sum "$WORK/idem/classes.dex" | awk '{print $1}')
 [ "$H1" = "$H2" ] || { echo "❌ 第二次运行产物字节变了: $H1 != $H2"; exit 1; }
+
+echo "== Rust 失败时自动回落 Java 桥（兼容/兜底路径）=="
+mkdir -p "$WORK/fallback"
+unzip -o -q "$SAMPLE" classes.dex -d "$WORK/fallback"
+FALSE_BIN="/bin/false"
+OUTF="$(ANTIDIFF_RUST_BIN="$FALSE_BIN" python3 "$HERE/../anti-diff-dex.py" "$WORK/fallback" 2>&1)"
+echo "$OUTF"
+echo "$OUTF" | grep -q '回落 Java 桥' || { echo '❌ Rust 失败未回落 Java'; exit 1; }
+echo "$OUTF" | grep -q 'anti-diff(byte)' || { echo '❌ 回落路径没跑 Java 桥'; exit 1; }
+check_dex "$WORK/fallback/classes.dex" | grep -q '^VERIFY_OK ' || { echo '❌ Java fallback 产物 DexVerify 失败'; exit 1; }
 
 echo "✅ anti-diff 字节层冒烟通过"

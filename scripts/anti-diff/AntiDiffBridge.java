@@ -588,8 +588,13 @@ public final class AntiDiffBridge {
                     }
                 });
             }
-            // invoke 的 J/D 参数：35c/45c 列表里占连续两槽，也必须成对锁定
+            // invoke 的 J/D 参数：列表里占连续两槽，必须成对锁定
             // （opcode 名是 invoke-*，不含 LONG/WIDE，上面那步抓不到）
+            // ⚠️ 2026-12-27 修：非静态 invoke 的寄存器表第 0 位是 receiver，
+            //    参数从 pos=1 开始；之前 pos=0 会把 receiver 当第一个参数、漏锁
+            //    宽参数高半寄存器（实测 invoke-virtual {v0,v2,v3}, foo(J)V 只锁了
+            //    v0/v1/v2，v3 可能被 D 置换 → 宽参数被拆坏）。
+            //    45cc/35mi/35ms 布局特殊且没有稳定参数表 → 保守把实参寄存器全锁。
             if (f == Format.Format35c || f == Format.Format35mi || f == Format.Format35ms || f == Format.Format45cc) {
                 int cnt;
                 int c, d, e, f5, g;
@@ -612,19 +617,27 @@ public final class AntiDiffBridge {
                 }
                 int[] regs = {c, d, e, f5, g};
                 List<? extends CharSequence> params = null;
-                if (bi instanceof ReferenceInstruction
-                    && ((ReferenceInstruction) bi).getReference() instanceof MethodReference) {
+                boolean plain35cInvoke = f == Format.Format35c
+                    && bi.getOpcode().name().startsWith("INVOKE")
+                    && bi.getOpcode() != Opcode.INVOKE_CUSTOM
+                    && bi instanceof ReferenceInstruction
+                    && ((ReferenceInstruction) bi).getReference() instanceof MethodReference;
+                if (plain35cInvoke) {
                     params = ((MethodReference) ((ReferenceInstruction) bi).getReference()).getParameterTypes();
                 }
                 if (params != null) {
-                    int pos = 0;
+                    boolean isStatic = bi.getOpcode() == Opcode.INVOKE_STATIC;
+                    int pos = isStatic ? 0 : 1;   // 非静态：第 0 个寄存器是 receiver
                     for (CharSequence p : params) {
                         boolean wide = p.length() == 1 && (p.charAt(0) == 'J' || p.charAt(0) == 'D');
                         if (wide) {
                             if (pos < cnt && pos < 5) {
                                 int r0 = regs[pos];
                                 if (r0 >= 0 && r0 < 65535) { locked[r0] = true; locked[r0 + 1] = true; }
-                                if (pos + 1 < 5) { int r1 = regs[pos + 1]; if (r1 >= 0 && r1 < 65536) locked[r1] = true; }
+                                if (pos + 1 < cnt && pos + 1 < 5) {
+                                    int r1 = regs[pos + 1];
+                                    if (r1 >= 0 && r1 < 65535) { locked[r1] = true; locked[r1 + 1] = true; }
+                                }
                             }
                             pos += 2;
                         } else {
@@ -632,12 +645,10 @@ public final class AntiDiffBridge {
                         }
                     }
                 } else {
-                    // 拿不到参数列表（odex quickened 等）：保守把所有实参对锁掉
-                    for (int k = 0; k < cnt && k + 1 < 5; k += 2) {
-                        int r0 = regs[k];
-                        if (r0 >= 0 && r0 < 65536) locked[r0] = true;
-                        int r1 = regs[k + 1];
-                        if (r1 >= 0 && r1 < 65536) locked[r1] = true;
+                    // 拿不到参数列表 / quickened / invoke-custom / 45cc：保守全锁实参寄存器
+                    for (int k = 0; k < cnt && k < 5; k++) {
+                        int r = regs[k];
+                        if (r >= 0 && r < 65536) locked[r] = true;
                     }
                 }
             }

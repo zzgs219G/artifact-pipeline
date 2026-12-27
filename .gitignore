@@ -90,6 +90,12 @@ scripts/lib/zipformat/target/
 # 编译产物 .so（由 scripts/lib/build-zipformat.sh 生成，可再生产）
 scripts/lib/libzipformat.so
 
+# Rust 构建产物（antidiff：anti-diff 的字节层核心，2026-12-27）
+scripts/anti-diff/antidiff/target/
+# 编译产物可执行文件（由 scripts/anti-diff/build-antidiff.sh 生成，可再生产）
+scripts/anti-diff/rust-antidiff
+scripts/anti-diff/rust-antidiff.stamp
+
 # Rust 核心的源码哈希 stamp（2026-12-19；由 build-*.sh 生成，可再生产）
 # 内容 = src/lib.rs+Cargo.toml+Cargo.lock 的 sha256；与 .so 一起进 CI cache。
 # ⚠️ 与 .so 一样不进 git（改源码后必须重编才能更新它）。

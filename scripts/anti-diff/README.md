@@ -66,7 +66,9 @@ anti-diff.py <解包目录> [--seed-hex HEX] [--level 1] [--max-per-method N] [-
 anti-diff-dex.py <解包目录> [--seed N] [--max-cond-flip N] [--no-f]
 ```
 
-- 实现：`AntiDiffBridge.java`（dexlib2 的 `MutableMethodImplementation` +
+- 默认实现已升级为 **Rust 核心**（`antidiff/` → `rust-antidiff`，见下节；97MB 包 ~3s）；
+  下面是 2026-12-26 的 Java 桥（现为 fallback）。
+- Java 桥实现：`AntiDiffBridge.java`（dexlib2 的 `MutableMethodImplementation` +
   `DexPool`），做 C0（locals→4）、D（局部寄存器重编号）、F（shl→mul）、
   E（条件反折）、C+（return 前 `const/4`）；跳过 `<init>/<clinit>`、native、
   含 try 的方法、系统/依赖类白名单。D 里 wide/long/double、invoke 的 J/D 参数、
@@ -81,7 +83,32 @@ anti-diff-dex.py <解包目录> [--seed N] [--max-cond-flip N] [--no-f]
   v2 原为 +53.1KB（+1.12%），smali 版 +69.5KB（+1.47%）。
 - **幂等**：C0/F/C+ 幂等；D（随机置换）与 E（自然 if-else 同形）不幂等（流水线每次只跑一次；测试幂等用 `--no-d --no-e`）。
 - 未做：B（块重排）/ A（dex 无标签名，两者本就不落 dex 差异）。
-- 回归：`bash scripts/anti-diff/tests/test-byte-smoke.sh`（已挂 CI）。
+- 回归：`bash scripts/anti-diff/tests/test-byte-smoke.sh`（已挂 CI；含 Rust 优先、幂等、Rust 失败自动回落 Java 验证）。
+
+#### Rust 核心（2026-12-27，默认优先）
+
+- 源码：`antidiff/`（纯 std，零第三方 crate）；构建：
+  ```bash
+  bash scripts/anti-diff/build-antidiff.sh   # → scripts/anti-diff/rust-antidiff（Linux 可执行文件，有源码哈希 stamp）
+  ```
+- 它直接改 dex 二进制：**池子表原样保留**，只重建 `code_item` 与 `class_data`
+  偏移，同步更新 `map_list` / SHA-1 / Adler32；不建 DexPool。适合 dirty 的
+  老 dex：单次 97MB 包 22 dex **~3s**（Java 桥 ~75s），`protect.sh` 总耗时
+  129.6s → 61s。
+- `anti-diff-dex.py` 优先调 `rust-antidiff --dir ...`；以下情况自动回落 Java 桥：
+  - 可执行文件不存在（没装 cargo/没构建）；
+  - dex 版本不在 035/037/038/039；
+  - 未知 map 段 / class_data 段序异常 / 共享 switch payload 等不支持结构；
+  - 处理失败（Rust 先把全部 dex 写 `.tmp`，全成功才替换，失败会清 tmp，避免
+    半成品被 Java 二次变换）。
+- 强度（同一 9.38MB 样本，baksmali + `normdiff.py` 口径）：Rust **65.68%**
+  方法有差异，Java 桥 **65.67%**；C0/F 计数一致，D/E/C+ 因随机种子实现不同略有
+  差异（同一强度）。兼容性实测覆盖 6 个包 49 dex（035/037/038），`DexVerify` /
+  payload 对齐 / 分支目标 0 错；97MB 包真机启动无闪退。
+- 环境变量：`ANTIDIFF_RUST_BIN` 指定 Rust 可执行文件；`ANTIDIFF_DISABLE_RUST=1`
+  强制走 Java 桥（测试/兜底用）。
+- ⚠️ 与 Java 差异：Rust 全量剥 `debug_info`（与 smali `--no-debug-info` 对齐），
+  Java 桥保留白名单类 debug；Rust 的 D/E 随机序列和 Java `Random` 不逐字节一致。
 
 - 不给 `--seed-hex` 时,种子 = SHA-256(全部 smali 相对路径+内容),天然幂等;
 - 每个处理过的类写入 `# nc-antidiff-applied v1` 标记注释,重跑整类跳过。
