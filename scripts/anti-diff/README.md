@@ -66,7 +66,7 @@ anti-diff.py <解包目录> [--seed-hex HEX] [--level 1] [--max-per-method N] [-
 anti-diff-dex.py <解包目录> [--seed N] [--max-cond-flip N] [--no-f]
 ```
 
-- 默认实现已升级为 **Rust 核心**（`antidiff/` → `rust-antidiff`，见下节；97MB 包 ~3s）；
+- 默认实现已升级为 **Rust 核心**（`antidiff/` → `rust-antidiff`，见下节；97MB 包 ~2.7–3.4s；`--dir` 按 dex 2–4 线程并行）；
   下面是 2026-12-26 的 Java 桥（现为 fallback）。
 - Java 桥实现：`AntiDiffBridge.java`（dexlib2 的 `MutableMethodImplementation` +
   `DexPool`），做 C0（locals→4）、D（局部寄存器重编号）、F（shl→mul）、
