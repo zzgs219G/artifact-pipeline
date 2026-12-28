@@ -63,11 +63,25 @@ else
 fi
 
 echo "── ② nox 自测（0 失败判据）──"
-if bash test.sh 2>&1 | grep -qE "失败: [1-9]"; then
-    bad "test.sh 有失败——先修再发版"
+# ⚠️ 2026-12-28 修（待办 §7 A1）：原判据是
+#        if bash test.sh 2>&1 | grep -qE "失败: [1-9]"; then bad ...
+#    而 nox 的 test.sh 末行是 `=== 结果: P 通过, F 失败 ===`（「, F 失败」，
+#    不是「失败: F」）→ grep 恒不匹配 → 测试挂了也走 else 报「全绿」。
+#    现在判三件事，任一不过即拒：① 退出码非 0；② 拿不到「=== 结果: … 失败」
+#    结论行；③ 结论行里 F ≠ 0。②③ 是 fail-closed：解析不出结论 ≠ 通过。
+#    回归：scripts/tools/tests/test-release-nox-gate.sh
+_TEST_LOG="$(mktemp)"
+_TEST_RC=0
+bash test.sh >"$_TEST_LOG" 2>&1 || _TEST_RC=$?
+_RESULT_LINE="$(grep -E '=== *结果[:：]' "$_TEST_LOG" | tail -1 || true)"
+_FAIL_N="$(printf '%s' "$_RESULT_LINE" | grep -oE '[0-9]+ *失败' | grep -oE '^[0-9]+' | tail -1 || true)"
+if [ "$_TEST_RC" -ne 0 ] || [ -z "$_RESULT_LINE" ] || [ -z "$_FAIL_N" ] || [ "$_FAIL_N" -ne 0 ]; then
+    bad "test.sh 未通过（退出码 $_TEST_RC，结论行: ${_RESULT_LINE:-<无>}）——先修再发版"
+    tail -10 "$_TEST_LOG" | sed 's/^/     /' >&2
 else
-    ok "test.sh 全绿"
+    ok "test.sh 全绿（$_RESULT_LINE）"
 fi
+rm -f "$_TEST_LOG"
 fi   # ← ZIP_DIRECT 的 if/else 收尾
 
 echo "── ③ 分发产物 ──"

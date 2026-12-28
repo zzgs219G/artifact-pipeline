@@ -46,7 +46,7 @@ check(){ if [[ "$2" == "$3" ]]; then ok "$1"; else bad "$1" "期望[$3] 实际[$
 # ── 抽出函数定义（只取 _stage_* ，不取主流程）─────────────────────────
 FN="$WORK/functions.sh"
 for f in _stage_javacheck _stage_mark_dex2c _stage_lock_so _stage_assert_hide_load \
-         _core_needs_so _use_byte_layer _dex_has_room; do
+         _core_needs_so _use_byte_layer _dex_has_room _selected_modules; do
     awk -v fn="$f" '
         $0 ~ "^" fn "\\(\\) \\{" { on = 1 }
         on { print }
@@ -537,6 +537,71 @@ if [[ "$out" == *"RC=0 SPLIT=0 WARN=0"* && "$out" != *"未启用"* ]]; then
     ok "T15 池有余量且无 DexSplit → 正常放行不告警"
 else
     bad "T15 池有余量行为不对" "$(echo "$out" | tr '\n' ' ' | cut -c1-180)"
+fi
+
+# ══════════════════════════════════════════════════════════════════════
+echo
+echo "═══ T16：_selected_modules（勾选日志只列真正勾的模块，待办 B10）═══"
+# ══════════════════════════════════════════════════════════════════════
+# 原 bug：日志写死 5 个名字（sigcheck → dex2c → stringenc → anti-diff → packer），
+# 只勾 sigcheck+anti-diff 的构建（run 52121013729）也照打 dex2c/stringenc/packer。
+_sel() {   # $1..$7 = 各 WANT_* 值（0/1），按 protect.sh 的顺序
+    ( WANT_SIGCHECK="$1"; WANT_DEX2C="$2"; WANT_STRINGENC="$3"; WANT_ANTIDIFF="$4"
+      WANT_ENVCHECK="$5"; WANT_OBFUSCATE="$6"; WANT_PACKER="$7"
+      _selected_modules )
+}
+
+got="$(_sel 1 0 0 1 0 0 0)"
+check "T16 只勾 sigcheck+anti-diff → 只列出这两个" "$got" "sigcheck → anti-diff"
+if [[ "$got" != *dex2c* && "$got" != *stringenc* && "$got" != *packer* ]]; then
+    ok "T16b 不再出现未勾选的 dex2c/stringenc/packer"
+else
+    bad "T16b 出现了未勾选的模块名" "$got"
+fi
+
+got="$(_sel 0 0 0 0 1 0 0)"
+check "T16c 只勾 envcheck → 只列 envcheck" "$got" "envcheck"
+
+got="$(_sel 1 1 1 1 1 1 1)"
+check "T16d 7 项全勾 → 顺序与 protect.sh 一致（含 envcheck/obfuscate）" "$got" \
+      "sigcheck → dex2c → stringenc → anti-diff → envcheck → obfuscate → packer"
+
+# T16e：名字个数恒等于 $TOTAL（同一个 7 项集合）—— 防「数字与名字对不上」复发
+bad_cnt=0
+for mask in 1 2 4 8 16 32 64 3 5 17 21 63 127; do
+    v=(); for i in 0 1 2 3 4 5 6; do v+=($(( (mask >> i) & 1 ))); done
+    names="$(_sel "${v[@]}")"
+    n=$(( $(printf '%s' "$names" | grep -o ' → ' | wc -l) + 1 ))
+    t=0; for i in "${v[@]}"; do t=$((t+i)); done
+    [[ "$n" -eq "$t" ]] || { bad_cnt=$((bad_cnt+1)); echo "    mask=$mask 名字 $n 个 vs 总数 $t" >&2; }
+done
+if [[ $bad_cnt -eq 0 ]]; then
+    ok "T16e 13 组掩码下：名字个数 == 勾选总数"
+else
+    bad "T16e 名字个数与勾选总数不一致（$bad_cnt 组）"
+fi
+
+# T16f：调用点必须真的用 $(_selected_modules)，不是写死名单（反向验证的抓手）
+#      —— 上面 T16a-d 只测函数本体；把日志行改回写死的 5 个名字时它们照样绿。
+LOG_LINE="$(grep -n 'log "勾选 \$TOTAL 个模块' "$SRC" | head -1 | cut -d: -f2-)"
+if printf '%s' "$LOG_LINE" | grep -q '_selected_modules'; then
+    ok "T16f 日志行引用 _selected_modules（未写死模块名单）"
+else
+    bad "T16f 日志行没引用 _selected_modules" "$LOG_LINE"
+fi
+# 真把日志行跑一遍（log 换成 echo），确认输出里只有勾的模块
+run_log_line() {
+    ( WANT_SIGCHECK=1; WANT_DEX2C=0; WANT_STRINGENC=0; WANT_ANTIDIFF=1
+      WANT_ENVCHECK=0; WANT_OBFUSCATE=0; WANT_PACKER=0; TOTAL=2
+      log() { echo "$*"; }; _selected_modules() { :; }
+      source "$FN"; eval "$LOG_LINE" ) 2>/dev/null
+}
+gotlog="$(run_log_line)"
+if [[ "$gotlog" == *"勾选 2 个模块"* && "$gotlog" == *"sigcheck → anti-diff"* \
+      && "$gotlog" != *dex2c* && "$gotlog" != *stringenc* && "$gotlog" != *packer* ]]; then
+    ok "T16g 日志行实跑：只勾 2 个 → 打印「勾选 2 个模块 … sigcheck → anti-diff」"
+else
+    bad "T16g 日志行实跑输出不对" "$gotlog"
 fi
 
 echo
