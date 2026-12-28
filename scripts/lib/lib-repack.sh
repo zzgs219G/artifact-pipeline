@@ -280,8 +280,11 @@ repack_build() {
     java -jar "$APKTOOL_JAR" b -o "$out" "$decompiled"
   fi
   # 报错十八: 回编后按解包时记录的原始版本逐 dex 恢复(只升不降,
-  # max(原版本, minSdk 推导下限)),对任意 App/minSdk 组合通用
-  python3 "$ROOT/scripts/repack/patch-dex-version.py" restore "$out" "$decompiled"
+  # max(原版本, minSdk 推导下限)),对任意 App/minSdk 组合通用。
+  # fast-repack 路径已在压缩前把版本改好（省掉回编后的整包 raw-copy 重写）。
+  if [[ $fast_ok -ne 1 ]]; then
+    python3 "$ROOT/scripts/repack/patch-dex-version.py" restore "$out" "$decompiled"
+  fi
 }
 
 # repack_force_debuggable_off <解包目录> — 强制 debuggable=false

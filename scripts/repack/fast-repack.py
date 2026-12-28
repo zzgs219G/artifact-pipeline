@@ -20,7 +20,9 @@
   其他 / 异常：调用方同样回落 apktool b
 """
 import concurrent.futures
+import json
 import os
+import re
 import struct
 import sys
 import zlib
@@ -29,6 +31,7 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 from scripts.lib import zip_format as _ZF   # noqa: E402
+from scripts.lib import manifest as _manifest   # noqa: E402
 
 _CD_FMT = '<IHHHHHHIIIHHHHHII'
 _EOCD_FMT = '<IHHHHIIH'
@@ -216,19 +219,72 @@ def _crc_file(path):
     return crc & 0xFFFFFFFF, size
 
 
+_DEX_ORDER = {v: i for i, v in enumerate(['035', '036', '037', '038', '039', '040'])}
+
+
+def _minsdk_to_dex_version(min_sdk):
+    if min_sdk >= 30:
+        return '039'
+    if min_sdk >= 26:
+        return '038'
+    if min_sdk >= 24:
+        return '037'
+    return '035'
+
+
+def _manifest_min_sdk(dec_dir):
+    raw = _manifest.read_manifest_bytes(dec_dir)
+    if raw is None:
+        raise Unsupported('缺 AndroidManifest.xml（无法确定 minSdk）')
+    if _manifest.is_binary_axml(raw):
+        text = _manifest.axml_to_text(raw)
+    else:
+        text = raw.decode('utf-8', 'replace')
+    if text is None:
+        raise Unsupported('AndroidManifest.xml 解不出文本')
+    m = re.search(r'minSdkVersion="(\d+)"', text)
+    return int(m.group(1)) if m else 1
+
+
+def _dex_version_from_head(head):
+    if len(head) >= 8 and head[:3] == b'dex' and head[7:8] == b'\0':
+        v = head[4:7].decode('ascii', 'replace')
+        return v if v in _DEX_ORDER else None
+    return None
+
+
+def _dex_patch_head(path, mapped, saved, floor, minsdk):
+    """返回 (旧版本, 新版本, 新头 8 字节) 或 None（不需要改）。"""
+    with open(path, 'rb') as f:
+        head = f.read(8)
+    cur = _dex_version_from_head(head)
+    if not cur:
+        return None
+    orig = saved.get(mapped)
+    target = max(orig, floor, key=lambda v: _DEX_ORDER[v]) if orig else floor
+    if cur == target:
+        return None
+    return cur, target, head[:4] + target.encode() + b'\0', orig
+
+
 def _compress_task(task):
     """流式读取文件并压缩（zlib 释放 GIL）→ (comp, crc, fsize)。"""
     path = task['path']
     method = task['method']
+    override = task.get('override_head')      # 8 字节 dex 头替换（版本修复）
     crc = 0
     size = 0
     if method == 0:
         out = bytearray()
+        first = True
         with open(path, 'rb') as f:
             while True:
                 b = f.read(_CHUNK)
                 if not b:
                     break
+                if first and override is not None:
+                    b = override + b[8:]
+                first = False
                 crc = zlib.crc32(b, crc)
                 size += len(b)
                 out += b
@@ -237,11 +293,15 @@ def _compress_task(task):
         raise Unsupported('不支持的压缩方法 %d' % method)
     co = zlib.compressobj(6, zlib.DEFLATED, -15)
     out = bytearray()
+    first = True
     with open(path, 'rb') as f:
         while True:
             b = f.read(_CHUNK)
             if not b:
                 break
+            if first and override is not None:
+                b = override + b[8:]
+            first = False
             crc = zlib.crc32(b, crc)
             size += len(b)
             out += co.compress(b)
@@ -258,12 +318,34 @@ def run(base_path, dec_dir, out_path):
 
     dec_items = _list_dec(dec_dir)      # [(mapped_name, fullpath)]
     rules = _parse_do_not_compress(dec_dir)
+    saved_versions = {}
+    dv_path = os.path.join(dec_dir, 'dex-versions.json')
+    if os.path.isfile(dv_path):
+        with open(dv_path, encoding='utf-8') as f:
+            saved_versions = json.load(f)
+    minsdk = _manifest_min_sdk(dec_dir)
+    floor = _minsdk_to_dex_version(minsdk)
 
     assigned = {}       # base idx -> ('same'|'changed', fullpath)
     dec_used = set()    # mapped_name index used
     tasks = []          # dict: kind/base/path/name/method
     new_items = []      # (mapped, path)
     omitted_unmatched = []
+    dex_patched = dex_kept = 0
+
+    # dex 版本修复（与 patch-dex-version.py restore 同语义：只升不降）
+    patch_heads = {}
+    for di, (mapped, path) in enumerate(dec_items):
+        if not mapped.endswith('.dex'):
+            continue
+        res = _dex_patch_head(path, mapped, saved_versions, floor, minsdk)
+        if res is None:
+            dex_kept += 1
+        else:
+            cur, target, head_new, orig = res
+            patch_heads[di] = head_new
+            dex_patched += 1
+            print(f'  {mapped}: {cur} -> {target}  (原始={orig or "无记录"}, minSdk={minsdk})')
 
     # 第一轮：按名字直接命中底包条目
     for di, (mapped, path) in enumerate(dec_items):
@@ -274,11 +356,15 @@ def run(base_path, dec_dir, out_path):
             fsize = os.path.getsize(path)
         except OSError as ex:
             raise Unsupported('stat 失败: %s' % ex)
-        if fsize != r['fsize']:
+        ph = patch_heads.get(di)
+        if fsize != r['fsize'] or ph is not None:
             assigned[r['idx']] = ('changed', path, mapped)
             dec_used.add(di)
-            tasks.append({'kind': 'change', 'rec': r, 'path': path,
-                          'name': mapped, 'method': r['local_method']})
+            t = {'kind': 'change', 'rec': r, 'path': path,
+                 'name': mapped, 'method': r['local_method']}
+            if ph is not None:
+                t['override_head'] = ph
+            tasks.append(t)
             continue
         crc, _ = _crc_file(path)
         if crc == r['crc']:
@@ -315,8 +401,11 @@ def run(base_path, dec_dir, out_path):
         new_method = 0 if _should_store(mapped, rules) else 8
         new_items.append((mapped, path))
         dec_used.add(di)
-        tasks.append({'kind': 'new', 'path': path, 'name': mapped,
-                      'method': new_method})
+        t = {'kind': 'new', 'path': path, 'name': mapped,
+             'method': new_method}
+        if di in patch_heads:
+            t['override_head'] = patch_heads[di]
+        tasks.append(t)
 
     for r in base_records:
         if r['idx'] not in assigned:
@@ -422,6 +511,7 @@ def run(base_path, dec_dir, out_path):
             len(cd), cd_start, len(comment),
         ) + comment)
     os.replace(tmp, out_path)
+    print(f'patch-dex-version: 回填 {dex_patched} 个,保持 {dex_kept} 个 (minSdk={minsdk}, 下限={floor})')
     recomp = sum(t['fsize'] for t in tasks)
     print('fast-repack: 复用 %d 条 / 改动 %d 条 / 新增 %d 条 / 省略 %d 条；重压 %.1f MB'
           % (sum(1 for a in assigned.values() if a[0] == 'same'),

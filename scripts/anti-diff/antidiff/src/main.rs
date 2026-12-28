@@ -4,7 +4,12 @@
 use antidiff::{process_dex, Opts, Stats};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::Instant;
+
+type DirItem = (PathBuf, PathBuf, Stats, usize, usize);
+type DirResults = Mutex<Vec<Option<Result<DirItem, String>>>>;
 
 enum Action {
     Dir(PathBuf),
@@ -110,29 +115,67 @@ fn run_dir(dir: &Path, opts: &Opts) -> Result<(), String> {
     let t0 = Instant::now();
     if !dir.is_dir() { return Err(format!("不是目录: {}", dir.display())); }
     let files = list_root_dex(dir)?;
-    // 先把所有输出写 .tmp；任一失败清理全部 tmp → 原文件一字未动，供上层回落 Java。
-    let mut pending: Vec<(PathBuf, PathBuf, Stats, usize, usize)> = Vec::new();
-    for (_, p) in files {
-        let raw = fs::read(&p).map_err(|e| format!("读取 {} 失败: {e}", p.display()))?;
-        let res = process_dex(&raw, opts);
-        let (out, st) = match res {
-            Ok(v) => v,
-            Err(e) => {
-                for (_, tmp, _, _, _) in &pending { let _ = fs::remove_file(tmp); }
-                return Err(format!("{}: {e}", p.display()));
+    let n = files.len();
+    // 每个 dex 独立；用 2–4 个线程并行处理（每个线程最多读一份 dex 进内存）。
+    // 先全部写 .tmp；任一失败清理所有 tmp → 原文件一字未动，供上层回落 Java。
+    let jobs = std::thread::available_parallelism()
+        .map(|v| v.get())
+        .unwrap_or(1)
+        .clamp(1, 4)
+        .min(n.max(1));
+    let next = AtomicUsize::new(0);
+    let results: DirResults = Mutex::new((0..n).map(|_| None).collect());
+    if n > 0 {
+        std::thread::scope(|scope| {
+            for _ in 0..jobs {
+                let files = &files;
+                let next = &next;
+                let results = &results;
+                scope.spawn(move || loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= files.len() { break; }
+                    let p = &files[i].1;
+                    let r = (|| -> Result<DirItem, String> {
+                        let raw = fs::read(p)
+                            .map_err(|e| format!("读取 {} 失败: {e}", p.display()))?;
+                        let (out, st) = process_dex(&raw, opts)
+                            .map_err(|e| format!("{}: {e}", p.display()))?;
+                        let tmp = p.with_extension("dex.antidiff.tmp");
+                        if let Err(e) = fs::write(&tmp, &out) {
+                            let _ = fs::remove_file(&tmp);
+                            return Err(format!("写入 {} 失败: {e}", tmp.display()));
+                        }
+                        Ok((p.clone(), tmp, st, raw.len(), out.len()))
+                    })();
+                    results.lock().unwrap()[i] = Some(r);
+                });
             }
-        };
-        let tmp = p.with_extension("dex.antidiff.tmp");
-        if let Err(e) = fs::write(&tmp, &out) {
-            for (_, t, _, _, _) in &pending { let _ = fs::remove_file(t); }
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("写入 {} 失败: {e}", tmp.display()));
+        });
+    }
+    let mut pending: Vec<DirItem> = Vec::with_capacity(n);
+    let mut first_err: Option<String> = None;
+    for (i, item) in results.into_inner().unwrap().into_iter().enumerate() {
+        match item {
+            Some(Ok(v)) => pending.push(v),
+            Some(Err(e)) => {
+                if first_err.is_none() { first_err = Some(e); }
+            }
+            None => {
+                if first_err.is_none() {
+                    first_err = Some(format!("{}: 内部错误：任务未执行",
+                                             files[i].1.display()));
+                }
+            }
         }
-        pending.push((p, tmp, st, raw.len(), out.len()));
+    }
+    if let Some(e) = first_err {
+        for (_, tmp, _, _, _) in &pending { let _ = fs::remove_file(tmp); }
+        return Err(e);
     }
     let mut total = Stats::default();
     for (p, tmp, st, raw_len, out_len) in pending {
-        fs::rename(&tmp, &p).map_err(|e| format!("替换 {} 失败: {e}", p.display()))?;
+        fs::rename(&tmp, &p)
+            .map_err(|e| format!("替换 {} 失败: {e}", p.display()))?;
         total.classes += st.classes; total.methods += st.methods;
         total.c0 += st.c0; total.d += st.d; total.f += st.f;
         total.e += st.e; total.c += st.c; total.errors += st.errors;

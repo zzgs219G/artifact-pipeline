@@ -115,7 +115,10 @@ def cmd_save(apk_path: str, decompiled_dir: str) -> int:
     with zipfile.ZipFile(apk_path) as z:
         for name in z.namelist():
             if name.endswith(".dex"):
-                v = dex_version(z.read(name))
+                # 只解压 dex 头 8 字节（DEFLATE 只解开头一块），不解整份 dex
+                with z.open(name) as ef:
+                    head = ef.read(8)
+                v = dex_version(head)
                 if v:
                     versions[name] = v
     out = os.path.join(decompiled_dir, "dex-versions.json")

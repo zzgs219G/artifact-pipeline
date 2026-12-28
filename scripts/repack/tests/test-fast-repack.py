@@ -6,6 +6,7 @@
   T2 与 apktool b 一致的映射：unknown/ 前缀剥离、只跳过顶层 original/build/apktool.yml
   T3 apktool b 行为对齐：解包目录不存在的底包条目（旧 v1 签名）被省略
   T4 新增条目遵循 apktool.yml doNotCompress（png 存 0，其余 deflate 8）
+  T4b 回编时直接修 dex 版本（classes3.dex 035→037，免掉独立 restore 整包重写）
   T5 ZIP 结构完好（testzip=None / 每条 CRC 正确）
   T6 非 -s 解包（存在 smali 目录）返回 3，不产出文件（调用方回落 apktool b）
 
@@ -50,7 +51,8 @@ def main():
     tmp = tempfile.mkdtemp(prefix="fast-repack-")
     try:
         base = os.path.join(tmp, "base.apk")
-        old_manifest = b"MANIFEST-SAME" * 100
+        old_manifest = (b'<manifest xmlns:android="http://schemas.android.com/apk/res/android">'
+                        b'<uses-sdk android:minSdkVersion="24"/></manifest>')
         old_dex = b"dex\n035\x00" + b"D" * 5000
         old_keep = b"KEEP" * 2000
         old_so = b"SO-OLD" * 3000
@@ -72,7 +74,9 @@ def main():
         os.makedirs(dec)
         new_dex = b"dex\n037\x00" + b"X" * 7000
         new_so = b"SO-NEW" * 3500
-        new_dex2 = b"dex\n037\x00" + b"Y" * 3000
+        new_dex2_body = b"Y" * 3000
+        new_dex2_in = b"dex\n035\x00" + new_dex2_body   # 需被版本修复为 037
+        new_dex2 = b"dex\n037\x00" + new_dex2_body
         new_nc = b"NC-SO" * 4000
         new_png = b"\x89PNG" + b"PNG" * 100
         put(dec, "classes.dex", new_dex)
@@ -81,7 +85,7 @@ def main():
         put(dec, "assets/keep.bin", old_keep)
         put(dec, "lib/arm64-v8a/liba.so", new_so)
         put(dec, "lib/arm64-v8a/libnc.so", new_nc)
-        put(dec, "classes3.dex", new_dex2)
+        put(dec, "classes3.dex", new_dex2_in)
         put(dec, "res/drawable/x.png", new_png)
         # apktool -r 把未知文件放在 unknown/ 下；映射时剥掉 unknown/
         put(dec, "unknown/META-INF/foo.txt", old_foo)
