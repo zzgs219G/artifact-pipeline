@@ -518,6 +518,14 @@ jobs:
         if: steps.scope.outputs.code == 'true'
         run: bash scripts/pipelines/tests/test-stage-functions.sh
 
+      # release-nox.sh 第②步的判据（2026-12-28，待办 §7 A1）：
+      # 原判据 grep「失败: [1-9]」而 nox test.sh 输出是「, N 失败」→ 恒不匹配
+      # → 测试挂了也报「全绿」。现在判退出码 + 结论行 F≠0（解析不出=不通过）。
+      # 夹具是假 nox 仓库（不 clone 真仓库，秒级）。
+      - name: release-nox.sh 第②步判据（test.sh 失败必须红）
+        if: steps.scope.outputs.code == 'true'
+        run: bash scripts/tools/tests/test-release-nox-gate.sh
+
       # 分段耗时（2026-12-22）：protect.sh 的 8 个 log_step 自动打点 →
       # 表写进 $GITHUB_STEP_SUMMARY（run 页面顶部，不用翻日志）。
       # 纯 bash，15 断言，耗时 <1s（含真的 sleep 0.3 核对秒数量级）。

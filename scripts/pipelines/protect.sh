@@ -87,6 +87,37 @@ trap '_guard_err $LINENO' ERR
 #     L1865 只 SIGCHECK|TRANSPILE            （C 源拷贝：同理）
 #     L3441 只 SIGCHECK|ENVCHECK             （mark-native/loadlib 分支）
 #   ⚠️ 别为了“整齐”把它们也换掉 —— 那是行为变更，不是重构。
+# ── _selected_modules — 本次真正勾选的模块名（按固定顺序拼成 "a → b"）──
+#
+# ⚠️ 2026-12-28 修（待办 §7 B10）：原先那行日志写死了 5 个名字
+#    （`sigcheck → dex2c → stringenc → anti-diff → packer`），
+#    只勾 sigcheck+anti-diff 的构建也照打 dex2c/stringenc/packer
+#    （run 52121013729 实测），且 envcheck / obfuscate 从来不在名单里
+#    （TOTAL 却是按 7 项加的 → 数字与名字对不上）。
+#    现在按 $WANT_* 实际标志拼，名字个数恒 == $TOTAL（同一个 7 项集合）。
+#    回归：scripts/pipelines/tests/test-stage-functions.sh T16/T16b
+_selected_modules() {
+  local _s="" _n _names=()
+  # 顺序 = protect.sh 的执行顺序；集合 = TOTAL 求和的那 7 项（不能多也不能少，
+  # 否则「勾选 N 个模块」的数字与名单对不上 —— 那正是原 bug 的另一半）
+  local _flags=(
+    "$WANT_SIGCHECK:sigcheck"
+    "$WANT_DEX2C:dex2c"
+    "$WANT_STRINGENC:stringenc"
+    "$WANT_ANTIDIFF:anti-diff"
+    "$WANT_ENVCHECK:envcheck"
+    "$WANT_OBFUSCATE:obfuscate"
+    "$WANT_PACKER:packer"
+  )
+  for _n in "${_flags[@]}"; do
+    [[ "${_n%%:*}" -eq 1 ]] && _names+=("${_n#*:}")
+  done
+  for _n in ${_names[@]+"${_names[@]}"}; do
+    _s="${_s:+$_s → }$_n"
+  done
+  printf '%s' "$_s"
+}
+
 _core_needs_so() {
   [[ $WANT_SIGCHECK -eq 1 || $WANT_TRANSPILE -eq 1 \
      || $WANT_ENVCHECK -eq 1 || $WANT_NATIVE_STUB -eq 1 ]]
@@ -1753,7 +1784,7 @@ if [[ $WANT_STRINGENC -eq 1 ]]; then
   require_nonempty_file "$STRING_RULES" "stringenc 规则文件"
 fi
 
-log "勾选 $TOTAL 个模块，按固定顺序执行: sigcheck → dex2c → stringenc → anti-diff → packer"
+log "勾选 $TOTAL 个模块，按固定顺序执行: $(_selected_modules)"
 
 # ── BYTE_LAYER —— 本次 STEP5 走 dex 字节层（跳过 smali 往返）──────────
 #
