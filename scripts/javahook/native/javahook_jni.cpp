@@ -1,0 +1,149 @@
+// javahook_jni.cpp — JNI bridge for LSPlant (independent module, does NOT touch uncheck payload)
+//
+// 职责：
+//   1. JNI_OnLoad 中初始化 LSPlant：
+//        - inline hook 后端 = ShadowHook（inline hook）
+//        - libart.so 符号解析 = xDL（dynsym + symtab）
+//   2. 暴露少量 JNI 方法给 HookEngine.java：
+//        nativeIsReady()
+//        nativeHook(target_method, hooker_object, callback_method) → backup Method or null
+//
+// 编译/链接见 ../build-native.sh；liblsplant.so 独立动态库（LGPL-3.0），本库动态链接它。
+
+// 不引入 libc++ 的 __libcpp_verbose_abort（由 liblsplant.so 内部自带/本库 -nostdlib++ 不链接共享库）
+#define _LIBCPP_VERBOSE_ABORT(...) __builtin_abort()
+
+#include <jni.h>
+#include <android/log.h>
+#include <pthread.h>
+#include <string>
+#include <string_view>
+
+#include "lsplant.hpp"
+#include "shadowhook.h"
+#include "xdl.h"
+
+#define TAG "JavaHook"
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
+
+namespace {
+
+volatile bool g_lsplant_ready = false;
+void* g_art_handle = nullptr;
+
+struct HookPair {
+    void* target;
+    void* stub;
+};
+HookPair g_hooks[64] = {};
+int g_hook_count = 0;
+pthread_mutex_t g_hook_lock = PTHREAD_MUTEX_INITIALIZER;
+
+void* inline_hooker(void* target, void* hooker) {
+    if (target == nullptr || hooker == nullptr) return nullptr;
+    void* backup = nullptr;
+    void* stub = shadowhook_hook_func_addr(target, hooker, &backup);
+    if (stub == nullptr) {
+        LOGE("shadowhook_hook_func_addr failed errno=%d", shadowhook_get_errno());
+        return nullptr;
+    }
+    pthread_mutex_lock(&g_hook_lock);
+    if (g_hook_count < (int) (sizeof(g_hooks) / sizeof(g_hooks[0]))) {
+        g_hooks[g_hook_count].target = target;
+        g_hooks[g_hook_count].stub = stub;
+        g_hook_count++;
+    }
+    pthread_mutex_unlock(&g_hook_lock);
+    return backup;
+}
+
+bool inline_unhooker(void* target) {
+    if (target == nullptr) return false;
+    void* stub = nullptr;
+    pthread_mutex_lock(&g_hook_lock);
+    for (int i = 0; i < g_hook_count; i++) {
+        if (g_hooks[i].target == target) {
+            stub = g_hooks[i].stub;
+            g_hooks[i] = g_hooks[--g_hook_count];
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_hook_lock);
+    if (stub == nullptr) return false;
+    return shadowhook_unhook(stub) == 0;
+}
+
+void* resolve_art_symbol(std::string_view symbol) {
+    if (g_art_handle == nullptr || symbol.empty()) return nullptr;
+    std::string name(symbol);
+    void* p = xdl_sym(g_art_handle, name.c_str(), nullptr);
+    if (p != nullptr) return p;
+    return xdl_dsym(g_art_handle, name.c_str(), nullptr);
+}
+
+void* resolve_art_symbol_prefix(std::string_view symbol) {
+    if (g_art_handle == nullptr || symbol.empty()) return nullptr;
+    std::string name(symbol);
+    // xdl_dsym 支持 canonical name + ".llvm.<hash>" / "$..." 后缀匹配
+    void* p = xdl_dsym(g_art_handle, name.c_str(), nullptr);
+    if (p != nullptr) return p;
+    return xdl_sym(g_art_handle, name.c_str(), nullptr);
+}
+
+}  // namespace
+
+extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* /*reserved*/) {
+    JNIEnv* env = nullptr;
+    if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK || env == nullptr) {
+        LOGE("GetEnv failed");
+        return JNI_ERR;
+    }
+
+    int sh = shadowhook_init(SHADOWHOOK_MODE_UNIQUE, false);
+    if (sh != 0) {
+        LOGE("shadowhook_init failed: %d (%s)", sh, shadowhook_to_errmsg(sh));
+        return JNI_VERSION_1_6;  // 仍然返回版本号，避免拖垮目标 App 启动
+    }
+
+    g_art_handle = xdl_open("libart.so", XDL_DEFAULT);
+    if (g_art_handle == nullptr) {
+        LOGE("xdl_open(libart.so) failed");
+        return JNI_VERSION_1_6;
+    }
+
+    lsplant::InitInfo info{};
+    info.inline_hooker = [](void* target, void* hooker) -> void* {
+        return inline_hooker(target, hooker);
+    };
+    info.inline_unhooker = [](void* target) -> bool {
+        return inline_unhooker(target);
+    };
+    info.art_symbol_resolver = [](std::string_view symbol) -> void* {
+        return resolve_art_symbol(symbol);
+    };
+    info.art_symbol_prefix_resolver = [](std::string_view symbol) -> void* {
+        return resolve_art_symbol_prefix(symbol);
+    };
+
+    bool ok = lsplant::Init(env, info);
+    g_lsplant_ready = ok;
+    LOGI("LSPlant init %s", ok ? "OK" : "FAILED");
+    return JNI_VERSION_1_6;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_nc_javahook_HookEngine_nativeIsReady(JNIEnv* /*env*/, jclass /*clazz*/) {
+    return g_lsplant_ready ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jobject JNICALL
+Java_com_nc_javahook_HookEngine_nativeHook(JNIEnv* env, jclass /*clazz*/,
+                                           jobject targetMethod, jobject hookerObject,
+                                           jobject callbackMethod) {
+    if (!g_lsplant_ready) return nullptr;
+    if (targetMethod == nullptr || hookerObject == nullptr || callbackMethod == nullptr) {
+        return nullptr;
+    }
+    return lsplant::Hook(env, targetMethod, hookerObject, callbackMethod);
+}

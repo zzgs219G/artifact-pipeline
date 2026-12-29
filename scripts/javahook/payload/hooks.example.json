@@ -1,0 +1,15 @@
+{
+  "hooks": [
+    {
+      "class": "android.app.Dialog",
+      "method": "show",
+      "params": []
+    },
+    {
+      "class": "com.example.app.Foo",
+      "method": "isVip",
+      "params": [],
+      "return": false
+    }
+  ]
+}

@@ -29,6 +29,7 @@
 | **锁箱（.ncx）怎么被解开的 / 逆向记录** | `技术专题/锁箱逆向定位实战.md` | 实战记录 |
 | **dpt 壳与 nc 的联动** | `技术专题/壳防御改造方案.md` | 联动链设计 + 实施状态 |
 | **去签名校验（`scripts/uncheck/`）模块** | `操作手册/签名校验接手文档.md` → `../scripts/uncheck/README.md` | 不是加固，是去校验 |
+| **独立 Java Hook 载荷（`scripts/javahook/`，LSPlant）** | `../scripts/javahook/README.md` | 独立模块，不碰 uncheck；给云注入等用 |
 | **Rust 核心（zipformat / axmlcore / injectneeded）** | `技术专题/Rust核心重构记录.md`、`待办.md` §2 | 已完成决策 + 未完成项 |
 | **字节层（DexPatcher，跳过 smali 往返）** | `技术专题/字节层接入记录.md`、`待办.md` §1 | 实测数字 + 坑 + 未完成项 |
 | **smali 层 / dex 字节层的东西在哪**（两张实现分布图） | **`流程文档.md` §0.1c** | 两条层线：哪步走哪条、文件在哪、哪些共享 |
