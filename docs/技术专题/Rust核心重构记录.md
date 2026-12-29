@@ -56,7 +56,7 @@
 
 ### 现状与判据
 
-- 已有安全网：`scripts/repack/tests/test_inject_needed.py`（**634 行**）。
+- 已有安全网：`scripts/repack/tests/test_inject_needed.py`（**89 断言**）。
 - 做法照 noxlock：**Rust 核心 + Python 薄壳 + 缺 `.so` 自动回落纯 Python**；
   新增断言「Rust↔Python 逐字节对拍 + 缺 .so 时 skip 并明示原因」。
 - **不动**：注入策略（S1 复用已有字符串 / S2 原地空隙 / S3 追加文件尾 /
@@ -298,7 +298,7 @@ so-lock 52 项 11 s · 编译 injectneeded 9 s（**cache 未命中那次；命�
 ### 后续 Rust 化判断：没有"必须做"的项
 
 - **已覆盖**：ZIP（zipformat）、AXML（axmlcore）、ELF（injectneeded）底层解析与有界读写。
-- **明确不做**：`dexcore`（`lib-dex.py`，新增第二份实现且毫秒级无速度收益）、ELF 注入策略搬 Rust（已有 74 断言，写坏产物风险）、`apk-signing.py`（冻结跨语言契约，每包只解析 2~3 次）、Java dexlib2 热路径重写（大工程高风险，除非 anti-diff 成瓶颈）。
+- **明确不做**：`dexcore`（`lib-dex.py`，新增第二份实现且毫秒级无速度收益）、ELF 注入策略搬 Rust（已有 89 断言，写坏产物风险）、`apk-signing.py`（冻结跨语言契约，每包只解析 2~3 次）、Java dexlib2 热路径重写（大工程高风险，除非 anti-diff 成瓶颈）。
 - 剩余唯一可选清理：`axmlcore.py` 的 `_buf(data)` 每元素重复整块拷贝（R2，见 `docs/待办.md` §2），只影响 ms 级解析、属代码卫生。
 - 原则：**不为重构而重构；同一份逻辑不重复写两套**（继续保留 Rust 核心 + 缺 `.so` 时 Python 回落是刻意的健壮性设计，不新增第 4 套样板，除非有明确收益）。
 

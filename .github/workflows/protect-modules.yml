@@ -349,7 +349,7 @@ jobs:
       # （pack_into('<QQ', ..., 0x1000, 0x1000)）把下一个程序头槽的 p_type
       # 覆盖成 0x1000，毁掉 EH_FRAME —— 影响 87/237 个真实 so，而单包真机
       # 跑通完全看不出来（只有 libjnidispatch 那个槽序恰好撞上才崩）。
-      - name: inject-needed DT_NEEDED 注入（64 断言，纯 stdlib + Rust 对拍）
+      - name: inject-needed DT_NEEDED 注入（89 断言，纯 stdlib + Rust 对拍）
         if: steps.scope.outputs.code == 'true'
         run: python3 scripts/repack/tests/test_inject_needed.py
 

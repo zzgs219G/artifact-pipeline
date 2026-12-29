@@ -22,7 +22,9 @@
 """
 import importlib.util
 import os
+import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 
@@ -702,6 +704,111 @@ for _is64 in (True, False):
 # 反向：S0 那个函数还在（保留作史料），但 inject() 不该再调它
 check('T17c inject() 不再走 S0（策略描述里没有 "S0"）',
       'S0' not in _how, _how)
+
+print('\n═══ 18. 并行批量注入（D8-3；顺序/确定性/原子写/权限）═══')
+# D8-3：protect.sh 一次传 41 个 so（~90MB）。原实现串行读/改/写；
+# 现改 multiprocessing（Pool.map 保序），子进程只回传文本行、原地写文件。
+_old_j = os.environ.pop('INJECT_NEEDED_JOBS', None)
+try:
+    _cpu = os.cpu_count() or 1
+    check('T18a _job_workers 默认 min(n, cpu, 4)',
+          M._job_workers(10) == min(10, _cpu, 4), str(M._job_workers(10)))
+    os.environ['INJECT_NEEDED_JOBS'] = '2'
+    check('T18b INJECT_NEEDED_JOBS 可覆盖', M._job_workers(10) == 2,
+          str(M._job_workers(10)))
+    os.environ['INJECT_NEEDED_JOBS'] = '999'
+    check('T18c 并行度上限 8', M._job_workers(10) == 8, str(M._job_workers(10)))
+    os.environ['INJECT_NEEDED_JOBS'] = '0'
+    check('T18d n=1 时并行度 1', M._job_workers(1) == 1, str(M._job_workers(1)))
+finally:
+    if _old_j is not None:
+        os.environ['INJECT_NEEDED_JOBS'] = _old_j
+    else:
+        os.environ.pop('INJECT_NEEDED_JOBS', None)
+
+
+def _run_cli(d, workers, targets):
+    env = dict(os.environ)
+    env['INJECT_NEEDED_JOBS'] = str(workers)
+    return subprocess.run([sys.executable, TARGET, 'libnc.so', *targets],
+                          capture_output=True, text=True, env=env)
+
+
+def _build_batch(d):
+    src = build_elf(True, needed=('libc.so',))
+    paths = []
+    for i in range(6):
+        p = os.path.join(d, f'lib{i}.so')
+        open(p, 'wb').write(src)
+        os.chmod(p, 0o640)
+        paths.append(p)
+    bad = os.path.join(d, 'bad.so')
+    open(bad, 'wb').write(b'not an elf at all')
+    selfdep = os.path.join(d, 'selfdep.so')
+    open(selfdep, 'wb').write(build_elf(True, needed=('libc.so',), soname='libnc.so'))
+    # 乱序传参：并行完成顺序不可预测，输出必须按入参顺序回放
+    order = [paths[2], bad, paths[0], selfdep, paths[1], paths[3], paths[4], paths[5]]
+    return order, paths, bad, selfdep
+
+
+with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as d2:
+    o1, good1, bad1, self1 = _build_batch(d1)
+    o2, good2, bad2, self2 = _build_batch(d2)
+    r1 = _run_cli(d1, 1, o1)
+    r2 = _run_cli(d2, 4, o2)
+    check('T18e 单线程/并行退出码一致（含坏 so + 自依赖 → rc=1）',
+          r1.returncode == r2.returncode == 1,
+          f'{r1.returncode} vs {r2.returncode}')
+
+    def _norm(s, d):
+        return s.replace(d, '<D>')
+
+    check('T18f stdout 逐行一致且按入参顺序（并行不乱序）',
+          _norm(r1.stdout, d1) == _norm(r2.stdout, d2),
+          f'seq={_norm(r1.stdout, d1)[:120]!r} par={_norm(r2.stdout, d2)[:120]!r}')
+    _out_paths = [ln.split(': ', 1)[0].split()[-1] for ln in r2.stdout.splitlines()]
+    _exp = [p for p in o2 if p not in (bad2, self2)]
+    check('T18g 并行 stdout 顺序 == 入参顺序（跳过 stderr 的坏 so）',
+          _out_paths == _exp, f'got={_out_paths} exp={_exp}')
+    check('T18h 坏 so + 自依赖走 stderr/rc=1，其余 good 全部注入成功',
+          '❌' in r2.stderr and 'selfdep.so' in r2.stderr
+          and all('libnc.so' in M.Elf(open(p, 'rb').read()).needed() for p in _exp),
+          r2.stderr.strip()[:160])
+
+    # 拒绝注入（adrp→BSS 那条）必须是 ⏭️ 且不计 rc（「拒绝注入」是预期行为）
+    _p_skip = os.path.join(d2, 'skip.so')
+    open(_p_skip, 'wb').write(b'x')
+    _orig_inject = M.inject
+    try:
+        M.inject = lambda raw, name: (_ for _ in ()).throw(M.ElfError('拒绝注入：测试'))
+        _r_skip = M._process_one((_p_skip, 'libnc.so', None))
+    finally:
+        M.inject = _orig_inject
+    check('T18i 拒绝注入 → ⏭️ 且 rc 增量 0',
+          _r_skip == (f'  ⏭️  {_p_skip}: 拒绝注入：测试', None, 0), str(_r_skip))
+
+    _bytes_same = all(
+        open(os.path.join(d1, os.path.basename(p)), 'rb').read() ==
+        open(os.path.join(d2, os.path.basename(p)), 'rb').read()
+        for p in o1)
+    check('T18j 并行与串行产物逐字节一致', _bytes_same)
+    _modes = [os.stat(p).st_mode & 0o777 for p in good2]
+    check('T18k 原子写保留原文件权限位（0640）', all(m == 0o640 for m in _modes), str(_modes))
+    _left = [n for n in os.listdir(d2) if n.startswith('.inject-needed.')]
+    check('T18l 不残留临时文件', not _left, str(_left))
+    check('T18m 坏文件/自依赖文件未被改写',
+          open(bad2, 'rb').read() == b'not an elf at all'
+          and open(self2, 'rb').read() == open(self1, 'rb').read())
+
+    # 幂等：并行再跑一次（不含坏文件）→ 全 ⏭️ 且 rc=0、字节不变
+    _ok_targets = [p for p in o2 if p not in (bad2, self2)]
+    _snap = {p: open(p, 'rb').read() for p in _ok_targets}
+    r3 = _run_cli(d2, 4, _ok_targets)
+    check('T18n 并行幂等：第二次全部 ⏭️ 且 rc=0',
+          r3.returncode == 0 and '✅' not in r3.stdout,
+          f'rc={r3.returncode} out={r3.stdout[:120]!r}')
+    check('T18o 并行幂等：产物字节不变',
+          all(open(p, 'rb').read() == _snap[p] for p in _ok_targets))
 
 print(f'\n{"─" * 50}\n通过 {_pass}，失败 {_fail}')
 sys.exit(0 if _fail == 0 else 1)

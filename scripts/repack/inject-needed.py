@@ -50,8 +50,11 @@ extractNativeLibs=false 时的 4 KB 页映射前提。
 
 退出码：0 = 全部成功或已是目标状态；1 = 有 so 失败
 """
+import multiprocessing
+import os
 import struct
 import sys
+import tempfile
 
 # DT_*
 DT_NULL, DT_NEEDED, DT_STRTAB, DT_STRSZ = 0, 1, 5, 10
@@ -1401,6 +1404,86 @@ def inject(data: bytes, name: str):
     return bytes(d), f'S3 追加（+{end - len(data)}B）'
 
 
+def _job_workers(n: int) -> int:
+    """并行度：默认 min(n, CPU, 4)。INJECT_NEEDED_JOBS 可显式覆盖（1..8，测试/限流用）。"""
+    env = os.environ.get('INJECT_NEEDED_JOBS', '').strip()
+    if env.isdigit():
+        return max(1, min(n, max(1, min(8, int(env)))))
+    return max(1, min(n, os.cpu_count() or 1, 4))
+
+
+def _atomic_write(path: str, data: bytes) -> None:
+    """同目录临时文件 + os.replace，避免中途中断留下截断的 so。
+
+    保留原文件权限位：mkstemp 默认 0600，直接 replace 会把业务 so 改成 0600。
+    """
+    d = os.path.dirname(os.path.abspath(path))
+    try:
+        mode = os.stat(path).st_mode & 0o7777
+    except OSError:
+        mode = 0o644
+    fd, tmp = tempfile.mkstemp(prefix='.inject-needed.', dir=d)
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(data)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _process_one(job):
+    """处理单个 so（可在子进程跑）。返回 (stdout 行, stderr 行, rc 增量)。
+
+    ⚠️ 只回传文本行，不回传文件内容 —— 41 个 so 共 ~90MB，pickle 回父进程
+    比在子进程里原地写慢得多。父进程按输入顺序打印，输出顺序与串行一致。
+    """
+    p, name, mode = job
+    try:
+        raw = open(p, 'rb').read()
+        if mode == '--check':
+            return (f'  {p}: {Elf(raw).needed()}', None, 0)
+        if mode == '--dry-run':
+            e = Elf(raw)
+            if name in e.needed():
+                return (f'  {p}: S1 已有', None, 0)
+            _ds_off = e.offset_of(next(v for _, t, v in e.dyn_entries()
+                                       if t == DT_STRTAB))
+            tail = _ds_off + len(e.dynstr())
+            nxt = e.next_data_start(tail)
+            gaps = e.gaps()
+            return (f'  {p}: dynstr 尾隙={nxt-tail}B  '
+                    f'可用空隙={sum(g[1] for g in gaps)}B/{len(gaps)}处  '
+                    f'→ {"S2 原地" if nxt-tail >= len(name)+1 else "S3 追加"}',
+                    None, 0)
+        out, how = inject(raw, name)
+        if out is raw:
+            return (f'  ⏭️  {p}: {how}', None, 0)
+        _atomic_write(p, out)
+        return (f'  ✅ {p}: {len(raw)} → {len(out)} B  {how}', None, 0)
+    except ElfError as exc:
+        # ⚠️ 「拒绝注入」是**预期行为**，不是失败（2026-12-10）。
+        #    有些 so 注入必然产出运行期崩溃的包（BSS 位移跨页 → adrp 失效），
+        #    这时主动拒绝才是对的。所以用 ⏭️ 而不是 ❌，且不计入退出码 ——
+        #    否则 protect.sh 的 `set -e` 会把整条流水线杀掉（CI 实测踩过）。
+        if '拒绝注入' in str(exc):
+            return (f'  ⏭️  {p}: {exc}', None, 0)
+        if mode == '--check':
+            return (f'  ❌ {p}: {exc}', None, 0)
+        return (None, f'  ❌ {p}: {exc}', 1)
+    except OSError as exc:
+        if mode == '--check':
+            return (f'  ❌ {p}: {exc}', None, 0)
+        return (None, f'  ❌ {p}: {exc}', 1)
+    except struct.error as exc:
+        # 走到这里说明有未预料的布局（不该发生，但别让脚本崩掉整批）
+        return (None, f'  ❌ {p}: ELF 布局超出预期（{exc}）', 1)
+
+
 def main() -> int:
     argv = sys.argv[1:]
     if not argv:
@@ -1414,63 +1497,37 @@ def main() -> int:
             print(f'用法: inject-needed.py {mode} <so>...', file=sys.stderr)
             return 1
         if mode == '--check':
-            for p in argv:
-                try:
-                    print(f'  {p}: {Elf(open(p, "rb").read()).needed()}')
-                except (ElfError, OSError) as exc:
-                    print(f'  ❌ {p}: {exc}')
-            return 0
-        name, targets = argv[0], argv[1:]
-        if not targets:
-            print('用法: inject-needed.py --dry-run <name> <so>...', file=sys.stderr)
-            return 1
+            name, targets = None, argv
+        else:
+            name, targets = argv[0], argv[1:]
+            if not targets:
+                print('用法: inject-needed.py --dry-run <name> <so>...', file=sys.stderr)
+                return 1
     else:
         name, targets = argv[0], argv[1:]
         if not targets:
             print('用法: inject-needed.py <needed-name> <so>...', file=sys.stderr)
             return 1
 
+    jobs = [(p, name, mode) for p in targets]
+    # D8-3：只对真正改文件的路径并行（--check/--dry-run 保持串行，诊断输出更简单）
+    workers = _job_workers(len(jobs)) if mode is None else 1
+    if workers > 1:
+        methods = multiprocessing.get_all_start_methods()
+        ctx = (multiprocessing.get_context('fork')
+               if 'fork' in methods else multiprocessing)
+        with ctx.Pool(workers) as pool:
+            results = pool.map(_process_one, jobs, chunksize=1)
+    else:
+        results = [_process_one(j) for j in jobs]
+
     rc = 0
-    for p in targets:
-        try:
-            raw = open(p, 'rb').read()
-            if mode == '--dry-run':
-                e = Elf(raw)
-                if name in e.needed():
-                    print(f'  {p}: S1 已有')
-                    continue
-                _ds_off = e.offset_of(next(v for _, t, v in e.dyn_entries()
-                                           if t == DT_STRTAB))
-                tail = _ds_off + len(e.dynstr())
-                nxt = e.next_data_start(tail)
-                gaps = e.gaps()
-                print(f'  {p}: dynstr 尾隙={nxt-tail}B  '
-                      f'可用空隙={sum(g[1] for g in gaps)}B/{len(gaps)}处  '
-                      f'→ {"S2 原地" if nxt-tail >= len(name)+1 else "S3 追加"}')
-                continue
-            out, how = inject(raw, name)
-            if out is raw:
-                print(f'  ⏭️  {p}: {how}')
-                continue
-            open(p, 'wb').write(out)
-            print(f'  ✅ {p}: {len(raw)} → {len(out)} B  {how}')
-        except ElfError as exc:
-            # ⚠️ 「拒绝注入」是**预期行为**，不是失败（2026-12-10）。
-            #    有些 so 注入必然产出运行期崩溃的包（BSS 位移跨页 → adrp 失效），
-            #    这时主动拒绝才是对的。所以用 ⏭️ 而不是 ❌，且不计入退出码 ——
-            #    否则 protect.sh 的 `set -e` 会把整条流水线杀掉（CI 实测踩过）。
-            if '拒绝注入' in str(exc):
-                print(f'  ⏭️  {p}: {exc}')
-            else:
-                print(f'  ❌ {p}: {exc}', file=sys.stderr)
-                rc = 1
-        except OSError as exc:
-            print(f'  ❌ {p}: {exc}', file=sys.stderr)
-            rc = 1
-        except struct.error as exc:
-            # 走到这里说明有未预料的布局（不该发生，但别让脚本崩掉整批）
-            print(f'  ❌ {p}: ELF 布局超出预期（{exc}）', file=sys.stderr)
-            rc = 1
+    for out_line, err_line, drc in results:   # 按入参顺序输出，与串行一致
+        if out_line:
+            print(out_line)
+        if err_line:
+            print(err_line, file=sys.stderr)
+        rc |= drc
     return rc
 
 
