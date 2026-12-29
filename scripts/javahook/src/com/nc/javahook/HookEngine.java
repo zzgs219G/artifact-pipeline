@@ -9,6 +9,9 @@ import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * 独立的 Java 方法 Hook 引擎（基于 LSPlant，不依赖 Xposed / root / Frida）。
@@ -48,6 +51,10 @@ public final class HookEngine {
 
     private static native Method nativeHook(Method target, Object hooker, Method callback);
 
+    /** dex2c / 原生方法路径：替换 JNI 函数指针，不调用原实现。
+     *  kind: 0=void, 1=boolean, 2=int/byte/char/short, 3=long, 4=float, 5=double, 6=object。 */
+    private static native boolean nativeHookNative(Method target, int kind, boolean boolValue);
+
     private HookEngine() {
     }
 
@@ -60,7 +67,8 @@ public final class HookEngine {
         }
     }
 
-    /** 拦截/替换一个方法：returnValue 为 null 时按返回类型取默认值（void→null / boolean→false / 数字→0）。 */
+    /** 拦截/替换一个方法：returnValue 为 null 时按返回类型取默认值（void→null / boolean→false / 数字→0）。
+     *  paramTypes 为 null 时自动按方法名匹配（同名重载会全部 hook）；dex2c 后的 native 方法自动走 JNI 指针替换。 */
     public static boolean hook(ClassLoader loader, String className, String methodName,
                                Class<?>[] paramTypes, Object returnValue) {
         if (!isReady()) {
@@ -69,25 +77,84 @@ public final class HookEngine {
         }
         try {
             Class<?> cls = Class.forName(className, false, loader);
-            Method target = resolveMethod(cls, methodName, paramTypes);
-            if (target == null) {
+            List<Method> targets = resolveMethods(cls, methodName, paramTypes);
+            if (targets.isEmpty()) {
                 Log.e(TAG, "找不到方法: " + className + "." + methodName);
                 return false;
             }
-            target.setAccessible(true);
-            Object ret = returnValue != null ? coerceValue(target.getReturnType(), returnValue)
-                    : defaultValue(target.getReturnType());
-            MethodHooker hooker = new MethodHooker(className + "." + methodName, ret);
-            Method callback = MethodHooker.class.getDeclaredMethod("callback_method", Object[].class);
-            Method backup = nativeHook(target, hooker, callback);
-            if (backup != null) {
-                Log.i(TAG, "已 hook " + className + "." + methodName + " → " + (ret == null ? "skip" : ret));
-                return true;
+            boolean any = false;
+            for (Method target : targets) {
+                if (hookOne(target, returnValue)) any = true;
             }
-            Log.e(TAG, "LSPlant Hook 失败: " + className + "." + methodName);
-            return false;
+            return any;
         } catch (Throwable t) {
             Log.e(TAG, "hook 异常: " + className + "." + methodName, t);
+            return false;
+        }
+    }
+
+    private static boolean hookOne(Method target, Object returnValue) throws Throwable {
+        target.setAccessible(true);
+        Object ret = returnValue != null ? coerceValue(target.getReturnType(), returnValue)
+                : defaultValue(target.getReturnType());
+        if (Modifier.isNative(target.getModifiers())) {
+            // dex2c/native 方法可能在类 <clinit>/JNI_OnLoad 里才 RegisterNatives，先触发初始化
+            try {
+                Class.forName(target.getDeclaringClass().getName(), true,
+                        target.getDeclaringClass().getClassLoader());
+            } catch (Throwable ignored) {
+            }
+            return hookNative(target, ret);
+        }
+        MethodHooker hooker = new MethodHooker(target.getDeclaringClass().getName() + "." + target.getName(), ret);
+        Method callback = MethodHooker.class.getDeclaredMethod("callback_method", Object[].class);
+        Method backup = nativeHook(target, hooker, callback);
+        if (backup != null) {
+            Log.i(TAG, "已 hook(Java) " + target.getDeclaringClass().getName() + "." + target.getName()
+                    + " → " + (ret == null ? "skip" : ret));
+            return true;
+        }
+        Log.e(TAG, "LSPlant Hook 失败: " + target.getDeclaringClass().getName() + "." + target.getName());
+        return false;
+    }
+
+    private static boolean hookNative(Method target, Object ret) {
+        Class<?> rt = target.getReturnType();
+        int kind;
+        boolean boolValue = false;
+        if (rt == void.class) {
+            kind = 0;
+        } else if (rt == boolean.class || rt == Boolean.class) {
+            kind = 1;
+            boolValue = Boolean.TRUE.equals(ret);
+        } else if (rt == long.class || rt == Long.class) {
+            kind = 3;
+        } else if (rt == float.class || rt == Float.class) {
+            kind = 4;
+        } else if (rt == double.class || rt == Double.class) {
+            kind = 5;
+        } else if (rt.isPrimitive()) {
+            kind = 2;
+        } else {
+            kind = 6;
+        }
+        if (kind != 1 && ret != null
+                && !(ret instanceof Number && ((Number) ret).doubleValue() == 0d)
+                && !(ret instanceof Boolean && !((Boolean) ret))) {
+            Log.w(TAG, "native 方法目前只支持 boolean 指定 true/false；其它返回类型固定 0/null: "
+                    + target.getDeclaringClass().getName() + "." + target.getName());
+        }
+        try {
+            boolean ok = nativeHookNative(target, kind, boolValue);
+            if (ok) {
+                Log.i(TAG, "已 hook(native/dex2c) " + target.getDeclaringClass().getName() + "."
+                        + target.getName() + " → " + (kind == 1 ? boolValue : (kind == 0 ? "skip" : "default")));
+            } else {
+                Log.e(TAG, "native Hook 失败: " + target.getDeclaringClass().getName() + "." + target.getName());
+            }
+            return ok;
+        } catch (Throwable t) {
+            Log.e(TAG, "native hook 异常: " + target.getDeclaringClass().getName() + "." + target.getName(), t);
             return false;
         }
     }
@@ -140,27 +207,26 @@ public final class HookEngine {
 
     // ── 内部工具 ─────────────────────────────────────────────
 
-    private static Method resolveMethod(Class<?> cls, String name, Class<?>[] params) throws NoSuchMethodException {
+    private static List<Method> resolveMethods(Class<?> cls, String name, Class<?>[] params) throws NoSuchMethodException {
+        List<Method> out = new ArrayList<>();
         if (params != null) {
             for (Class<?> c = cls; c != null; c = c.getSuperclass()) {
                 try {
-                    return c.getDeclaredMethod(name, params);
+                    out.add(c.getDeclaredMethod(name, params));
+                    return out;
                 } catch (NoSuchMethodException ignored) {
                 }
             }
-            throw new NoSuchMethodException(cls.getName() + "." + name + "(" + params.length + " params)");
+            return out;
         }
-        // 未给参数类型：优先无参，其次唯一同名方法
-        Method only = null;
+        // 未给参数类型：按方法名自动匹配（同名重载全部收集，优先声明类）
         for (Class<?> c = cls; c != null; c = c.getSuperclass()) {
             for (Method m : c.getDeclaredMethods()) {
-                if (!m.getName().equals(name)) continue;
-                if (m.getParameterTypes().length == 0) return m;
-                if (only == null) only = m;
+                if (m.getName().equals(name)) out.add(m);
             }
-            if (only != null) return only;
+            if (!out.isEmpty()) break;
         }
-        return null;
+        return out;
     }
 
     private static Class<?>[] parseParams(ClassLoader loader, JSONArray arr) throws ClassNotFoundException {

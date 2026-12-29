@@ -24,8 +24,9 @@ for abi in ("arm64-v8a", "armeabi-v7a"):
     if not os.path.isfile(jh) or not os.path.isfile(ls):
         continue
     nm = subprocess.run(["nm", "-D", jh], capture_output=True, text=True).stdout
-    chk(f"{abi} 导出 nativeHook/nativeIsReady",
+    chk(f"{abi} 导出 nativeHook/nativeHookNative/nativeIsReady",
         "Java_com_nc_javahook_HookEngine_nativeHook" in nm
+        and "Java_com_nc_javahook_HookEngine_nativeHookNative" in nm
         and "Java_com_nc_javahook_HookEngine_nativeIsReady" in nm)
     rd = subprocess.run(["readelf", "-d", jh], capture_output=True, text=True).stdout
     chk(f"{abi} 动态链接 liblsplant.so", "liblsplant.so" in rd)

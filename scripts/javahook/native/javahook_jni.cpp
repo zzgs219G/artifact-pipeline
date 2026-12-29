@@ -147,3 +147,49 @@ Java_com_nc_javahook_HookEngine_nativeHook(JNIEnv* env, jclass /*clazz*/,
     }
     return lsplant::Hook(env, targetMethod, hookerObject, callbackMethod);
 }
+
+// ── dex2c / native 方法（JNI 函数指针）替换 ─────────────────────────────
+// 这些桩函数返回类型不同；参数只声明 JNIEnv* + jobject/jclass，
+// 目标方法其余参数按 JNI ABI 传入但我们可以不读（只做固定返回值/拦截）。
+namespace {
+jboolean fake_bool_true(JNIEnv*, jobject) { return JNI_TRUE; }
+jboolean fake_bool_false(JNIEnv*, jobject) { return JNI_FALSE; }
+void fake_void(JNIEnv*, jobject) {}
+jint fake_int(JNIEnv*, jobject) { return 0; }
+jlong fake_long(JNIEnv*, jobject) { return 0; }
+jfloat fake_float(JNIEnv*, jobject) { return 0.0f; }
+jdouble fake_double(JNIEnv*, jobject) { return 0.0; }
+jobject fake_obj(JNIEnv*, jobject) { return nullptr; }
+}  // namespace
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_nc_javahook_HookEngine_nativeHookNative(JNIEnv* env, jclass /*clazz*/,
+                                                  jobject targetMethod, jint kind,
+                                                  jboolean boolValue) {
+    if (!g_lsplant_ready || targetMethod == nullptr) return JNI_FALSE;
+    void* orig = lsplant::GetNativeFunction(env, targetMethod);
+    if (orig == nullptr) {
+        LOGE("GetNativeFunction returned null (method not native or not registered yet)");
+        return JNI_FALSE;
+    }
+    void* replacement = nullptr;
+    switch (kind) {
+        case 0: replacement = reinterpret_cast<void*>(&fake_void); break;
+        case 1: replacement = reinterpret_cast<void*>(boolValue ? &fake_bool_true : &fake_bool_false); break;
+        case 2: replacement = reinterpret_cast<void*>(&fake_int); break;
+        case 3: replacement = reinterpret_cast<void*>(&fake_long); break;
+        case 4: replacement = reinterpret_cast<void*>(&fake_float); break;
+        case 5: replacement = reinterpret_cast<void*>(&fake_double); break;
+        case 6: replacement = reinterpret_cast<void*>(&fake_obj); break;
+        default: replacement = nullptr; break;
+    }
+    if (replacement == nullptr) return JNI_FALSE;
+    void* backup = nullptr;
+    void* stub = shadowhook_hook_func_addr(orig, replacement, &backup);
+    if (stub == nullptr) {
+        LOGE("shadowhook_hook_func_addr(native method) failed errno=%d", shadowhook_get_errno());
+        return JNI_FALSE;
+    }
+    LOGI("native method pointer hooked: %p -> %p", orig, replacement);
+    return JNI_TRUE;
+}

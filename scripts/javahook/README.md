@@ -59,9 +59,11 @@ scripts/javahook/
      ]
    }
    ```
-   - `params` 可省略（优先无参同名方法）；
+   - `params` **可省略**：自动按方法名匹配（同名重载会全部 hook；填了 `params` 则只匹配该签名）；
    - 省略 `return` = 跳过原方法并按返回类型给默认值（void→null，boolean→false，数字→0）；
-   - 支持基本类型、`java.lang.String`、数组类型等。
+   - 支持基本类型、`java.lang.String`、数组类型等；
+   - **dex2c / native 方法自动识别**（`Modifier.isNative`）：自动走 `GetNativeFunction` + ShadowHook 替换 JNI 函数指针，
+     不改 `native`、不改 smali；`boolean` 支持指定 `return: true/false`，其它返回类型目前固定 0/null（后续可扩展）。
 5. **许可证**：目标 APK 的 `assets/licenses/` 放入 `payload/LICENSES/` 的文件；若你修改了 LSPlant 源码，
    修改部分也须按 LGPL-3.0 提供。`liblsplant.so` 保持独立 `.so` 以符合 LGPL 的可替换要求。
 
@@ -78,7 +80,8 @@ python3 scripts/javahook/tests/test-artifacts.py
 
 ## 限制（如实）
 
-- 只 hook Java/Kotlin 方法（ART 层）；native 函数 hook 用 ShadowHook（本模块未暴露 API，仅内部用于初始化 LSPlant）。
+- 普通 Java/Kotlin 方法走 LSPlant ART Hook；dex2c 后的 `native` 方法自动检测并走 `GetNativeFunction` + ShadowHook 替换 JNI 函数指针（不改 smali）。
+- native 方法当前布尔返回支持指定 `return: true/false`；其他返回类型固定 0/null，需要自定义返回值/参数逻辑时要扩展 C 桩。
 - 被 ART 内联/编译期常量化（`const val`）的调用可能 hook 不到，必要时需 Deoptimize 或换 hook 点。
 - 目标方法被调用时的 classloader 必须能看见 `HookEngine/MethodHooker` 与目标类（所以把 `javahook.dex` 放进目标 App 的 classloader 最稳）。
 - 若目标 App 有签名校验，注入会改签名，需要另行处理（不在本模块范围）。
