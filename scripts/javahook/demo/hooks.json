@@ -1,0 +1,10 @@
+{
+  "hooks": [
+    {
+      "class": "android.os.Environment",
+      "method": "isExternalStorageManager",
+      "params": [],
+      "return": true
+    }
+  ]
+}

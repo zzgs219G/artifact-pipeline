@@ -34,9 +34,14 @@ scripts/javahook/
 ├── third_party/
 │   ├── lsplant/             # LSPlant 源码（commit 40cb194）+ 依赖 DexBuilder/phmap
 │   └── shadowhook/          # inline hook 后端（ShadowHook，内含 third_party/xdl 符号解析）
+├── demo/                    # 样本 APK 去授权弹窗最小示例（build-demo.sh/repack.py/DemoProvider/hooks.json）
 ├── licenses/                # LGPL-3.0 / GPL-3.0 / 第三方声明
 └── tests/test-artifacts.py  # 产物与规则静态自检
 ```
+
+最小示例见 [`demo/README.md`](demo/README.md)：对 `scripts/样本.apk` 注入
+`DemoProvider`（启动早期调 `HookEngine.installAsset`），规则让
+`android.os.Environment.isExternalStorageManager()` 恒 true，样本启动授权弹窗不再出现。
 
 ## 对接方式（cloudinject 等注入器）
 
