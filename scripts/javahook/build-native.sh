@@ -48,7 +48,7 @@ build_abi() {
     local objs=()
     for f in "${files[@]}"; do
       local o="$work/HOOK_$(echo "$f" | tr '/' '_').o"
-      "$TC/clang" --target="${target}21" -O2 -fPIC -c "$f" -o "$o" \
+      "$TC/clang" --target="${target}21" -Os -fPIC -ffunction-sections -fdata-sections -c "$f" -o "$o" \
         -I. -Iinclude -I"arch/$arch" -Icommon -Ithird_party/xdl -Ithird_party/bsd -Ithird_party/lss \
         || { echo "❌ 编译 shadowhook 失败: $f" >&2; exit 1; }
       objs+=("$o")
@@ -56,13 +56,18 @@ build_abi() {
     "$TC/llvm-ar" rcs "$work/libshadowhook.a" "${objs[@]}"
   )
 
-  "$TC/clang++" --target="${target}21" -O2 -std=c++23 -fno-rtti -fno-exceptions \
+  # 只导出 JNI 入口，其余符号（ShadowHook、自带的 new/delete 等）全部本地化
+  printf '{\n  global:\n    Java_com_nc_javahook_*;\n  local:\n    *;\n};\n' > "$work/exports.map"
+  "$TC/clang++" --target="${target}21" -Os -std=c++23 -fno-rtti -fno-exceptions \
+    -ffunction-sections -fdata-sections -fvisibility=hidden \
     -shared -fPIC -nostdlib++ \
     -o "$outdir/libjavahook.so" \
     "$_HERE/native/javahook_jni.cpp" "$work/libshadowhook.a" \
     -L"$outdir" -llsplant \
     -I"$LS_HEADER" -I"$SH/include" -I"$SH/third_party/xdl" \
-    -llog -Wl,--exclude-libs,ALL -Wl,-z,max-page-size=16384 -Wl,-soname,libjavahook.so
+    -llog -Wl,--exclude-libs,ALL -Wl,--gc-sections -Wl,--icf=all -Wl,-s \
+    -Wl,--version-script="$work/exports.map" \
+    -Wl,-z,max-page-size=16384 -Wl,-soname,libjavahook.so
   rm -rf "$work"
   echo "✅ $outdir/libjavahook.so ($(stat -c%s "$outdir/libjavahook.so") B)"
 }

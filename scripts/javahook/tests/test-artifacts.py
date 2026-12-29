@@ -41,9 +41,15 @@ for abi in ("arm64-v8a", "armeabi-v7a"):
             for fn in ("HookE", "InitE", "UnHookE", "DeoptimizeE")))
     # libjavahook.so 的未定义 libc++ 符号必须能从 liblsplant.so 找到（否则运行时 dlopen 报 undefined symbol）
     u = set(subprocess.run(["nm", "-D", "--undefined-only", jh], capture_output=True, text=True).stdout.split())
-    d = set(subprocess.run(["nm", "-D", "--defined-only", ls], capture_output=True, text=True).stdout.split())
-    missing = [x for x in u if x.startswith("_ZNSt6__ndk1") and x not in d]
-    chk(f"{abi} JNI bridge 无悬空 libc++ 符号", not missing)
+    bad_cxx = [x for x in u if x.startswith(("_ZNSt", "__ndk1", "_Zn", "_Zd"))]
+    chk(f"{abi} JNI bridge 无未定义 C++/libc++ 符号", not bad_cxx)
+    defs = [l.split()[-1] for l in subprocess.run(["nm", "-D", "--defined-only", jh], capture_output=True, text=True).stdout.splitlines() if l.strip()]
+    chk(f"{abi} JNI bridge 只导出 JNI 入口",
+        defs and all(x.startswith("Java_com_nc_javahook_HookEngine_") for x in defs))
+    chk(f"{abi} liblsplant.so 体积受控 (<500KB)", os.path.getsize(ls) < 500 * 1024)
+    chk(f"{abi} libjavahook.so 体积受控 (<150KB)", os.path.getsize(jh) < 150 * 1024)
+    ls_defs = [l for l in nm_ls.splitlines() if " T " in l]
+    chk(f"{abi} liblsplant.so 导出符号收敛 (<=64)", len(ls_defs) <= 64)
 
 example = os.path.join(PAYLOAD, "hooks.example.json")
 try:

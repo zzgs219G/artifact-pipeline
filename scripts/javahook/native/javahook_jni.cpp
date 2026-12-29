@@ -16,7 +16,8 @@
 #include <jni.h>
 #include <android/log.h>
 #include <pthread.h>
-#include <string>
+#include <stdlib.h>
+#include <string.h>
 #include <string_view>
 
 #include "lsplant.hpp"
@@ -26,6 +27,19 @@
 #define TAG "JavaHook"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
+
+// liblsplant.so 已隐藏内部 C++ 符号（只导出 LSPlant 公共 API），这里自带最小 new/delete，
+// 避免 libjavahook.so 运行时出现未定义的 operator new/delete。
+void* operator new(size_t size) {
+    void* p = malloc(size ? size : 1);
+    if (p == nullptr) abort();
+    return p;
+}
+void operator delete(void* p) noexcept { free(p); }
+void operator delete(void* p, size_t) noexcept { free(p); }
+void* operator new[](size_t size) { return operator new(size); }
+void operator delete[](void* p) noexcept { free(p); }
+void operator delete[](void* p, size_t) noexcept { free(p); }
 
 namespace {
 
@@ -83,21 +97,32 @@ bool inline_unhooker(void* target) {
     return shadowhook_unhook(stub) == 0;
 }
 
+bool copy_symbol_name(std::string_view symbol, char* out, size_t out_size) {
+    if (symbol.empty() || out_size == 0) return false;
+    size_t len = symbol.size();
+    if (len >= out_size) return false;
+    memcpy(out, symbol.data(), len);
+    out[len] = '\0';
+    return true;
+}
+
 void* resolve_art_symbol(std::string_view symbol) {
-    if (g_art_handle == nullptr || symbol.empty()) return nullptr;
-    std::string name(symbol);
-    void* p = xdl_sym(g_art_handle, name.c_str(), nullptr);
+    if (g_art_handle == nullptr) return nullptr;
+    char name[256];
+    if (!copy_symbol_name(symbol, name, sizeof(name))) return nullptr;
+    void* p = xdl_sym(g_art_handle, name, nullptr);
     if (p != nullptr) return p;
-    return xdl_dsym(g_art_handle, name.c_str(), nullptr);
+    return xdl_dsym(g_art_handle, name, nullptr);
 }
 
 void* resolve_art_symbol_prefix(std::string_view symbol) {
-    if (g_art_handle == nullptr || symbol.empty()) return nullptr;
-    std::string name(symbol);
+    if (g_art_handle == nullptr) return nullptr;
+    char name[256];
+    if (!copy_symbol_name(symbol, name, sizeof(name))) return nullptr;
     // xdl_dsym 支持 canonical name + ".llvm.<hash>" / "$..." 后缀匹配
-    void* p = xdl_dsym(g_art_handle, name.c_str(), nullptr);
+    void* p = xdl_dsym(g_art_handle, name, nullptr);
     if (p != nullptr) return p;
-    return xdl_sym(g_art_handle, name.c_str(), nullptr);
+    return xdl_sym(g_art_handle, name, nullptr);
 }
 
 }  // namespace
