@@ -27,6 +27,19 @@ _expect = int(_dir[1:])
 assert d["schema_version"] == _expect, (
     f"schema_version 应为 {_expect}（目录 {_dir}），实际 {d['schema_version']}")
 
+# 执行方式声明（可选，缺省 cloud）：本地执行的卡片必须声明合法 engine。
+# App 端据此把任务路由到本地流水线，并拒绝把 local 卡片上传到云端。
+if "execution" in d:
+    exec_mode = d["execution"]
+    assert exec_mode in ("cloud", "local"), (
+        f"execution 只能是 cloud/local，实际 {exec_mode!r}")
+    if exec_mode == "local":
+        engine = d.get("engine")
+        assert isinstance(engine, str) and re.fullmatch(r"[a-z][a-z0-9_-]*", engine), (
+            f"execution=local 时必须提供合法 engine（小写标识符），实际 {engine!r}")
+else:
+    assert "engine" not in d, "声明 engine 时必须同时声明 execution"
+
 keys = []
 for m in d["modules"]:
     k = m["key"]

@@ -1,5 +1,7 @@
 {
   "schema_version": 2,
+  "execution": "local",
+  "engine": "uncheck",
   "modules_expected": [
     "uncheck"
   ],
