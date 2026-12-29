@@ -30,10 +30,14 @@ trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/classes" "$WORK/dex" "$OUT_DIR"
 
 echo "==> javac (android.jar = $ANDROID_JAR)"
-javac -source 8 -target 8 -encoding UTF-8 \
+if ! javac -source 8 -target 8 -encoding UTF-8 \
   -bootclasspath "$ANDROID_JAR" -classpath "$ANDROID_JAR" \
-  -d "$WORK/classes" "$_HERE"/src/com/nc/javahook/*.java 2>&1 \
-  | grep -vE "^注|^Note|bootstrap class path|obsolete|Xlint" || true
+  -d "$WORK/classes" "$_HERE"/src/com/nc/javahook/*.java > "$WORK/javac.log" 2>&1; then
+  cat "$WORK/javac.log" >&2
+  echo "❌ javac 失败" >&2
+  exit 1
+fi
+grep -vE "^注|^Note|bootstrap class path|obsolete|Xlint" "$WORK/javac.log" || true
 
 for c in HookEngine MethodHooker; do
   [ -f "$WORK/classes/com/nc/javahook/$c.class" ] \

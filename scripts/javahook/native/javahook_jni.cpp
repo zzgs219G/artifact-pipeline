@@ -38,6 +38,15 @@ struct HookPair {
 };
 HookPair g_hooks[64] = {};
 int g_hook_count = 0;
+
+// native/dex2c 方法 JNI 函数指针替换记录（用于去重 / unhook）
+struct NativeHook {
+    void* orig;
+    void* stub;
+    void* replacement;
+};
+NativeHook g_native_hooks[64] = {};
+int g_native_count = 0;
 pthread_mutex_t g_hook_lock = PTHREAD_MUTEX_INITIALIZER;
 
 void* inline_hooker(void* target, void* hooker) {
@@ -148,6 +157,24 @@ Java_com_nc_javahook_HookEngine_nativeHook(JNIEnv* env, jclass /*clazz*/,
     return lsplant::Hook(env, targetMethod, hookerObject, callbackMethod);
 }
 
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_nc_javahook_HookEngine_nativeUnHook(JNIEnv* env, jclass /*clazz*/, jobject targetMethod) {
+    if (!g_lsplant_ready || targetMethod == nullptr) return JNI_FALSE;
+    return lsplant::UnHook(env, targetMethod) ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_nc_javahook_HookEngine_nativeIsHooked(JNIEnv* env, jclass /*clazz*/, jobject targetMethod) {
+    if (!g_lsplant_ready || targetMethod == nullptr) return JNI_FALSE;
+    return lsplant::IsHooked(env, targetMethod) ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_nc_javahook_HookEngine_nativeDeoptimize(JNIEnv* env, jclass /*clazz*/, jobject targetMethod) {
+    if (!g_lsplant_ready || targetMethod == nullptr) return JNI_FALSE;
+    return lsplant::Deoptimize(env, targetMethod) ? JNI_TRUE : JNI_FALSE;
+}
+
 // ── dex2c / native 方法（JNI 函数指针）替换 ─────────────────────────────
 // 这些桩函数返回类型不同；参数只声明 JNIEnv* + jobject/jclass，
 // 目标方法其余参数按 JNI ABI 传入但我们可以不读（只做固定返回值/拦截）。
@@ -184,12 +211,55 @@ Java_com_nc_javahook_HookEngine_nativeHookNative(JNIEnv* env, jclass /*clazz*/,
         default: replacement = nullptr; break;
     }
     if (replacement == nullptr) return JNI_FALSE;
+
+    pthread_mutex_lock(&g_hook_lock);
+    for (int i = 0; i < g_native_count; i++) {
+        if (g_native_hooks[i].orig == orig) {
+            bool same = g_native_hooks[i].replacement == replacement;
+            pthread_mutex_unlock(&g_hook_lock);
+            if (same) return JNI_TRUE;
+            LOGE("native method already hooked with a different return spec");
+            return JNI_FALSE;
+        }
+    }
+    pthread_mutex_unlock(&g_hook_lock);
+
     void* backup = nullptr;
     void* stub = shadowhook_hook_func_addr(orig, replacement, &backup);
     if (stub == nullptr) {
         LOGE("shadowhook_hook_func_addr(native method) failed errno=%d", shadowhook_get_errno());
         return JNI_FALSE;
     }
+    pthread_mutex_lock(&g_hook_lock);
+    if (g_native_count < (int) (sizeof(g_native_hooks) / sizeof(g_native_hooks[0]))) {
+        g_native_hooks[g_native_count] = {orig, stub, replacement};
+        g_native_count++;
+    } else {
+        pthread_mutex_unlock(&g_hook_lock);
+        shadowhook_unhook(stub);
+        LOGE("native hook table full");
+        return JNI_FALSE;
+    }
+    pthread_mutex_unlock(&g_hook_lock);
     LOGI("native method pointer hooked: %p -> %p", orig, replacement);
     return JNI_TRUE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_nc_javahook_HookEngine_nativeUnhookNative(JNIEnv* env, jclass /*clazz*/, jobject targetMethod) {
+    if (!g_lsplant_ready || targetMethod == nullptr) return JNI_FALSE;
+    void* orig = lsplant::GetNativeFunction(env, targetMethod);
+    if (orig == nullptr) return JNI_FALSE;
+    void* stub = nullptr;
+    pthread_mutex_lock(&g_hook_lock);
+    for (int i = 0; i < g_native_count; i++) {
+        if (g_native_hooks[i].orig == orig) {
+            stub = g_native_hooks[i].stub;
+            g_native_hooks[i] = g_native_hooks[--g_native_count];
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_hook_lock);
+    if (stub == nullptr) return JNI_FALSE;
+    return shadowhook_unhook(stub) == 0 ? JNI_TRUE : JNI_FALSE;
 }
