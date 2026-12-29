@@ -39,7 +39,9 @@ def main():
             zout.writestr(zi, data)
         for name, path in adds.items():
             zi = zipfile.ZipInfo(name, date_time=(2026, 1, 1, 0, 0, 0))
-            zi.compress_type = zipfile.ZIP_STORED if name.endswith(".so") else zipfile.ZIP_DEFLATED
+            # 样本 manifest 是 extractNativeLibs=true，安装时系统会解压到 nativeLibraryDir，
+            # 所以 so 也可以 DEFLATE（不压缩会让 APK 多 ~4MB）
+            zi.compress_type = zipfile.ZIP_DEFLATED
             zout.writestr(zi, open(path, "rb").read())
     print(f"✅ repack: {dst} (+{len(adds)} 项, 原 {len(existing)} 项)")
 
