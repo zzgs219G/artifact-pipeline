@@ -551,6 +551,60 @@ def _super_desc_of(path):
     return None
 
 
+
+ARCHIVE_CALL_RE = re.compile(
+    r'^(\s*)invoke-virtual(/range)?(\s+)(\{[^}]*\}),\s*'
+    r'Landroid/content/pm/PackageManager;->getPackageArchiveInfo'
+    r'\(Ljava/lang/String;I\)Landroid/content/pm/PackageInfo;\s*$')
+ARCHIVE_HELPER_TARGET = (
+    'Lcom/nc/uncheck/SigFix;->getPackageArchiveInfo'
+    '(Landroid/content/pm/PackageManager;Ljava/lang/String;I)'
+    'Landroid/content/pm/PackageInfo;')
+
+
+def patch_archive_info_calls(decompiled_dir):
+    """把目标 App 里的 PackageManager.getPackageArchiveInfo(String,int) 调用点
+    改写成 SigFix.getPackageArchiveInfo(pm,path,flags)。
+
+    为什么：去签包的 origin.apk 签名与内容不自洽，Android 17 上
+    getPackageArchiveInfo 返回 null；Java 代理覆盖不到这个进程内解析 API。
+    改写后由 SigFix 里做「真实 APK 副本兜底解析 + 签名替换」。
+    只改 invoke-virtual（含 /range）；跳过我们自己写的载荷类。
+    """
+    patched = []
+    for entry in sorted(os.listdir(decompiled_dir)):
+        if not SMALI_DIR_RE.match(entry):
+            continue
+        base = os.path.join(decompiled_dir, entry)
+        for root, _dirs, files in os.walk(base):
+            if os.sep + 'com' + os.sep + 'nc' + os.sep + 'uncheck' in root:
+                continue
+            for fn in files:
+                if not fn.endswith('.smali'):
+                    continue
+                path = os.path.join(root, fn)
+                try:
+                    lines = open(path, encoding='utf-8').read().splitlines(True)
+                except UnicodeDecodeError:
+                    continue
+                changed = False
+                out = []
+                for ln in lines:
+                    m = ARCHIVE_CALL_RE.match(ln.rstrip('\r\n'))
+                    if m and CALL_MARKER not in ln:
+                        indent, rng, sep, regs = m.group(1), m.group(2) or '', m.group(3), m.group(4)
+                        out.append(indent + CALL_MARKER + ' archive-info\n')
+                        out.append(f'{indent}invoke-static{rng}{sep}{regs}, '
+                                   + ARCHIVE_HELPER_TARGET + '\n')
+                        changed = True
+                    else:
+                        out.append(ln)
+                if changed:
+                    with open(path, 'w', encoding='utf-8') as f:
+                        f.write(''.join(out))
+                    patched.append(os.path.relpath(path, decompiled_dir))
+    return patched
+
 def do_inject(decompiled_dir, apk_path, dry_run=False):
     dex_capacity = loader.import_by_relpath('dex_capacity',
                                          ('scripts', 'repack', 'dex-capacity.py'),
@@ -674,6 +728,15 @@ def do_inject(decompiled_dir, apk_path, dry_run=False):
             f.write(text)
         written.append(out)
     print(f'✅ 写入载荷 {len(written)} 个文件')
+
+    # 5c) 改写 getPackageArchiveInfo 调用点（修 #19 返回 null 的缺陷）
+    arch_patched = patch_archive_info_calls(decompiled_dir)
+    if arch_patched:
+        print(f'✅ getPackageArchiveInfo 调用点改写 {len(arch_patched)} 处:')
+        for _p in arch_patched[:10]:
+            print(f'   · {_p}')
+        if len(arch_patched) > 10:
+            print(f'   · … 共 {len(arch_patched)} 处')
 
     # 6) 注入调用点
     injected = []

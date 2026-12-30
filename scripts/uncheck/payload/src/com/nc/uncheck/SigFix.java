@@ -67,6 +67,11 @@ public final class SigFix {
 
     private static volatile boolean sDone;
 
+    /** 保存宿主 Context，供 getPackageArchiveInfo fallback 用 */
+    private static Context sAppCtx;
+    /** 原版证书的 Signature[] 缓存（伪造用） */
+    private static android.content.pm.Signature[] sFakeSig;
+
     /** hook 分层（2026-11-27）：1=核心 2=+at/readlink 3=同2 4=+openat2 5=+statx 6=+opendir(缺省)。
      *  为什么可降档：18 个 hook 全挂会波及与校验无关的代码 —— 实测
      *  JMComic(Capacitor WebView) 在两层模式下图片/网络加载失败，
@@ -86,6 +91,7 @@ public final class SigFix {
         if (ctx == null) {
             return;
         }
+        sAppCtx = ctx;
         if (sDone) {
             Log.i(TAG, "已安装过，跳过");
             return;
@@ -241,6 +247,111 @@ public final class SigFix {
                 }
             }
         }
+    }
+
+
+    // ─────────────────── getPackageArchiveInfo 修正 ───────────────────
+
+    /**
+     * 注入器把目标 App 里所有 `PackageManager.getPackageArchiveInfo(String,int)`
+     * 调用点改写成调用本方法。
+     *
+     * 为什么需要：去签包的 origin.apk 是"改过内容的中间包 + 旧签名块"，
+     * 签名与内容不自洽，Android 17 上 getPackageArchiveInfo 解析它返回 null；
+     * 而 Java 层的 CREATOR / PMS 代理都覆盖不到这个进程内解析 API。
+     *
+     * 处理：
+     *   ① 先正常调一次；若返回非 null 直接修签名；
+     *   ② 返回 null 时用子进程 cp 把真实已安装 APK 拷到私有目录（子进程不受
+     *      native IO 重定向影响），再解析；解析出的新签名再替换成原证书。
+     */
+    public static android.content.pm.PackageInfo getPackageArchiveInfo(
+            android.content.pm.PackageManager pm, String path, int flags) {
+        if (pm == null) {
+            return null;
+        }
+        android.content.pm.PackageInfo pi = null;
+        try {
+            pi = pm.getPackageArchiveInfo(path, flags);
+        } catch (Throwable t) {
+            Log.w(TAG, "getPackageArchiveInfo 原始调用失败", t);
+        }
+        if (pi == null) {
+            java.io.File dst = null;
+            try {
+                Context c = sAppCtx;
+                if (c != null && path != null && path.length() > 0) {
+                    dst = new java.io.File(c.getCodeCacheDir(), "nc_archive_tmp.apk");
+                    if (dst.exists()) {
+                        dst.delete();
+                    }
+                    Process pr = new ProcessBuilder("cp", path, dst.getAbsolutePath())
+                            .redirectErrorStream(true).start();
+                    int rc = pr.waitFor();
+                    pr.destroy();
+                    if (rc == 0 && dst.isFile() && dst.length() > 0) {
+                        pi = pm.getPackageArchiveInfo(dst.getAbsolutePath(), flags);
+                    }
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "getPackageArchiveInfo fallback 失败", t);
+            } finally {
+                if (dst != null) {
+                    try {
+                        dst.delete();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        }
+        if (pi != null) {
+            try {
+                String pkg = sAppCtx == null ? null : sAppCtx.getPackageName();
+                if (pkg != null && (pi.packageName == null || pkg.equals(pi.packageName))) {
+                    android.content.pm.Signature[] fake = fakeSignatures();
+                    if (fake != null) {
+                        pi.signatures = fake;
+                        if (android.os.Build.VERSION.SDK_INT >= 28 && pi.signingInfo != null) {
+                            try {
+                                android.content.pm.Signature[] arr =
+                                        pi.signingInfo.getApkContentsSigners();
+                                if (arr != null && arr.length > 0) arr[0] = fake[0];
+                            } catch (Throwable ignored) {
+                            }
+                            try {
+                                android.content.pm.Signature[] hist =
+                                        pi.signingInfo.getSigningCertificateHistory();
+                                if (hist != null && hist.length > 0) hist[0] = fake[0];
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "getPackageArchiveInfo 签名替换失败", t);
+            }
+        }
+        return pi;
+    }
+
+    private static synchronized android.content.pm.Signature[] fakeSignatures() {
+        if (sFakeSig != null) {
+            return sFakeSig;
+        }
+        try {
+            if ((CERT_B64 == null || CERT_B64.isEmpty()) && sAppCtx != null) {
+                CERT_B64 = readCertFromConfig(sAppCtx);
+            }
+            if (CERT_B64 == null || CERT_B64.isEmpty()) {
+                return null;
+            }
+            byte[] der = android.util.Base64.decode(CERT_B64, android.util.Base64.DEFAULT);
+            sFakeSig = new android.content.pm.Signature[]{
+                    new android.content.pm.Signature(der)};
+        } catch (Throwable t) {
+            Log.w(TAG, "构造伪造证书失败", t);
+        }
+        return sFakeSig;
     }
 
     // ─────────────────── native 层 APK 路径重定向 ───────────────────
