@@ -18,9 +18,10 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APK="$1"
 OUT="$2"
 OUT2="${3:-}"   # 可选:第二份独立答案(sig_guard2.h)
+OUT_ATTEST="${4:-}"  # 可选:key attestation 期望签名证书 SHA-256 头文件
 
 if [[ $# -lt 2 ]]; then
-  echo "用法: $0 <apk> <输出sig_hash.h> [输出sig_guard2.h]" >&2
+  echo "用法: $0 <apk> <输出sig_hash.h> [输出sig_guard2.h] [输出attest_expected.h]" >&2
   exit 1
 fi
 if [[ ! -f "$APK" ]]; then
@@ -247,4 +248,27 @@ PYEOF
     echo "#endif"
   } > "$OUT2"
   echo "✅ sig_guard2.h 已生成(独立派生): salt2=$SALT2_HEX"
+fi
+
+# ── Key Attestation 期望签名证书 SHA-256（attestationApplicationId 比对用）──
+# 注意：这是证书 DER 的 SHA-256（公开信息），不是私钥；生成到独立头文件，
+# 不参与 sig_hash.h 的双轮派生（attestation appId 里就是原始 SHA-256，
+# 无法从派生值反推）。
+if [[ -n "$OUT_ATTEST" ]]; then
+  {
+    echo "/* 自动生成：APK 签名证书 DER 的 SHA-256（用于 Key Attestation appId 比对） */"
+    echo "#ifndef _ATTEST_EXPECTED_H_"
+    echo "#define _ATTEST_EXPECTED_H_"
+    echo "static const unsigned char ATTEST_EXPECTED_CERT_SHA256[32] = {"
+    for ((i = 0; i < 64; i += 16)); do
+      row=""
+      for ((j = 0; j < 16; j += 2)); do
+        row+="0x${HASH_HEX:i+j:2}, "
+      done
+      echo "    ${row%, },"
+    done
+    echo "};"
+    echo "#endif"
+  } > "$OUT_ATTEST"
+  echo "✅ attest_expected.h 已生成: cert_sha256=$HASH_HEX"
 fi

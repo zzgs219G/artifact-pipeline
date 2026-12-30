@@ -1840,7 +1840,7 @@ fi
 if [[ $WANT_SIGCHECK -eq 1 ]]; then
   log_step 1 6 "提取证书指纹"
   "$ROOT/scripts/guard/hash/make-sig-hash.sh" "$IN_APK" \
-      "$WORK/sig_hash.h" "$WORK/sig_guard2.h"
+      "$WORK/sig_hash.h" "$WORK/sig_guard2.h" "$WORK/attest_expected.h"
 fi
 
 # ── STEP 2: dex2c 转译（--dex2c 勾选时；--no-build 只产出工程包） ─────────
@@ -2282,6 +2282,32 @@ if [[ $WANT_SIGCHECK -eq 1 ]]; then
   cp "$WORK/sig_hash.h"                          "$SIG_DST/"
   cp "$WORK/sig_guard2.h"                        "$SIG_DST/"
   cp "$WORK/sig_log_data.h"                      "$SIG_DST/"
+
+  # ── Key Attestation 新模块（scripts/guard/attest，不改冻结 guard/src）──
+  # C/C++ 直连 keystore2 + mbedTLS 验链；源文件拷到 SIG_DST 由两级 wildcard
+  # 自动收进 libnc.so。
+  if [[ -d "$ROOT/scripts/guard/attest/src" ]]; then
+    cp "$ROOT/scripts/guard/attest/src/"*.c "$ROOT/scripts/guard/attest/src/"*.cpp \
+       "$ROOT/scripts/guard/attest/src/"*.h "$SIG_DST/" 2>/dev/null || true
+    if [[ -f "$WORK/attest_expected.h" ]]; then
+      cp "$WORK/attest_expected.h" "$SIG_DST/attest_expected.h"
+    fi
+    if [[ -d "$ROOT/scripts/guard/attest/aidl_gen" ]]; then
+      mkdir -p "$WORK/project/jni/attest_aidl"
+      # 生成头在 include/{aidl,android}/...，加 -I attest_aidl 后 <aidl/...> 可解析
+      if [[ -d "$ROOT/scripts/guard/attest/aidl_gen/include" ]]; then
+        cp -r "$ROOT/scripts/guard/attest/aidl_gen/include/." "$WORK/project/jni/attest_aidl/"
+      fi
+      # 生成 .cpp 拍平放进 attest_aidl/（Android.mk wildcard 只收一级）
+      if compgen -G "$ROOT/scripts/guard/attest/aidl_gen/src/*.cpp" >/dev/null; then
+        cp "$ROOT/scripts/guard/attest/aidl_gen/src/"*.cpp "$WORK/project/jni/attest_aidl/"
+      fi
+    fi
+    if [[ -d "$ROOT/scripts/guard/attest/third_party/mbedtls" ]]; then
+      rm -rf "$WORK/project/jni/mbedtls"
+      cp -r "$ROOT/scripts/guard/attest/third_party/mbedtls" "$WORK/project/jni/mbedtls"
+    fi
+  fi
 fi
 
 # ── NcLink 动态注册的 JNI_OnLoad 归属（2026-11-04）─────────────────────

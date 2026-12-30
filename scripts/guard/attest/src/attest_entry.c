@@ -1,0 +1,163 @@
+#include "attest_entry.h"
+#include "attest_keystore2.h"
+#include "attest_verify.h"
+
+#include <fcntl.h>
+#include <signal.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+#include "attest_expected.h"
+#include "nc_guard_layout.h"
+
+#if defined(__aarch64__) || defined(__arm__)
+static long nc_raw_syscall6(long n, long a0, long a1, long a2,
+                           long a3, long a4, long a5) {
+#if defined(__aarch64__)
+    register long x8 __asm__("x8") = n;
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x2 __asm__("x2") = a2;
+    register long x3 __asm__("x3") = a3;
+    register long x4 __asm__("x4") = a4;
+    register long x5 __asm__("x5") = a5;
+    __asm__ volatile("svc #0"
+                     : "+r"(x0)
+                     : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
+                     : "memory", "cc");
+    return x0;
+#else
+    long r0 = a0, r1 = a1, r2 = a2, r3 = a3, r4 = a4, r5 = a5, r7 = n;
+    __asm__ volatile("push {r7}\n\t"
+                     "mov r7, %[nr]\n\t"
+                     "svc #0\n\t"
+                     "pop {r7}"
+                     : "+r"(r0), "+r"(r1), "+r"(r2), "+r"(r3), "+r"(r4), "+r"(r5)
+                     : [nr] "r"(r7)
+                     : "memory", "cc");
+    return r0;
+#endif
+}
+
+static int nc_fill_random(uint8_t *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        long r = nc_raw_syscall6(__NR_getrandom, (long)(buf + off),
+                                 (long)(len - off), 0, 0, 0, 0);
+        if (r <= 0) return -1;
+        off += (size_t)r;
+    }
+    return 0;
+}
+
+static void nc_attest_kill(void) {
+    long pid = nc_raw_syscall6(__NR_getpid, 0, 0, 0, 0, 0, 0);
+    long tid = nc_raw_syscall6(__NR_gettid, 0, 0, 0, 0, 0, 0);
+    (void)nc_raw_syscall6(__NR_tgkill, pid, tid, SIGABRT, 0, 0, 0);
+    (void)nc_raw_syscall6(__NR_exit_group, 139, 0, 0, 0, 0, 0);
+    for (;;) {}
+}
+#else
+static int nc_fill_random(uint8_t *buf, size_t len) {
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd < 0) return -1;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t r = read(fd, buf + off, len - off);
+        if (r <= 0) break;
+        off += (size_t)r;
+    }
+    close(fd);
+    return off == len ? 0 : -1;
+}
+static void nc_attest_kill(void) { _exit(139); }
+#endif
+
+static int nc_expected_is_set(void) {
+    int any = 0;
+    for (int i = 0; i < 32; i++) any |= ATTEST_EXPECTED_CERT_SHA256[i];
+    return any != 0;
+}
+
+static int nc_read_package_name(char *out, size_t out_len) {
+    int fd = open("/proc/self/cmdline", O_RDONLY);
+    if (fd < 0) return -1;
+    char buf[256];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    buf[n] = '\0';
+    size_t i = 0;
+    while (i < (size_t)n && buf[i] && buf[i] != ':' && i + 1 < out_len) {
+        out[i] = buf[i];
+        i++;
+    }
+    out[i] = '\0';
+    return i > 0 ? 0 : -1;
+}
+
+#if defined(NC_GUARD_SECTIONED) && !defined(NC_ATTEST_HOST_TEST)
+#  if defined(NC_AMICE_VMP)
+#    define ATTEST_SEC_MARK \
+       __attribute__((section(NC_SEC_CODE), used, retain, noinline, \
+                      annotate("+vm_virtualize")))
+#  else
+#    define ATTEST_SEC_MARK \
+       __attribute__((section(NC_SEC_CODE), used, retain, noinline))
+#  endif
+#else
+#  define ATTEST_SEC_MARK
+#endif
+
+ATTEST_SEC_MARK
+int nc_attest_run_once(void) {
+    if (!nc_expected_is_set()) return NC_ATTEST_NA;
+
+    uint32_t uid = (uint32_t)getuid();
+    uint32_t app_uid = uid % 100000u;
+    if (app_uid >= 99000u) return NC_ATTEST_NA; /* isolated process */
+
+    char pkg[256];
+    if (nc_read_package_name(pkg, sizeof(pkg)) != 0) return NC_ATTEST_NA;
+
+    uint8_t challenge[32];
+    if (nc_fill_random(challenge, sizeof(challenge)) != 0) return NC_ATTEST_NA;
+
+    nc_attest_chain_t chain;
+    memset(&chain, 0, sizeof(chain));
+    char reason[256] = {0};
+    int gr = nc_attest_keystore2_generate(pkg, uid, challenge, sizeof(challenge),
+                                          &chain, reason, sizeof(reason));
+    if (gr != 0) {
+        if (gr > 0) return NC_ATTEST_NA;
+        return NC_ATTEST_NA; /* keystore2 不可用/生成失败：降级，不误杀 */
+    }
+
+    nc_attest_input in;
+    memset(&in, 0, sizeof(in));
+    in.certs = (const uint8_t *const *) chain.certs;
+    in.cert_lens = chain.cert_lens;
+    in.cert_count = chain.cert_count;
+    in.challenge = challenge;
+    in.challenge_len = sizeof(challenge);
+    in.package_name = pkg;
+    in.package_name_len = strlen(pkg);
+    memcpy(in.expected_cert_sha256, ATTEST_EXPECTED_CERT_SHA256, 32);
+
+    int vr = nc_attest_verify_chain(&in, reason, sizeof(reason));
+    nc_attest_chain_free(&chain);
+    if (vr == NC_ATTEST_TAMPER) {
+        nc_attest_kill();
+        return vr;
+    }
+    return vr;
+}
+
+#if !defined(NC_ATTEST_HOST_TEST)
+__attribute__((constructor))
+static void nc_attest_entry(void) {
+    (void)nc_attest_run_once();
+}
+#endif

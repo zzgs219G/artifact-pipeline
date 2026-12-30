@@ -1,0 +1,76 @@
+/*
+ * This file is auto-generated.  DO NOT MODIFY.
+ * Using: /data/data/com.termux/files/home/android-sdk/build-tools/35.0.0/aidl --lang=ndk --structured --stability=vintf -I aidl -o out_min/src -h out_min/include aidl/android/hardware/security/keymint/Algorithm.aidl aidl/android/hardware/security/keymint/BlockMode.aidl aidl/android/hardware/security/keymint/Digest.aidl aidl/android/hardware/security/keymint/EcCurve.aidl aidl/android/hardware/security/keymint/HardwareAuthenticatorType.aidl aidl/android/hardware/security/keymint/KeyOrigin.aidl aidl/android/hardware/security/keymint/KeyParameter.aidl aidl/android/hardware/security/keymint/KeyParameterValue.aidl aidl/android/hardware/security/keymint/KeyPurpose.aidl aidl/android/hardware/security/keymint/PaddingMode.aidl aidl/android/hardware/security/keymint/SecurityLevel.aidl aidl/android/hardware/security/keymint/Tag.aidl aidl/android/hardware/security/keymint/TagType.aidl aidl/android/system/keystore2/AuthenticatorSpec.aidl aidl/android/system/keystore2/Authorization.aidl aidl/android/system/keystore2/CreateOperationResponse.aidl aidl/android/system/keystore2/Domain.aidl aidl/android/system/keystore2/EphemeralStorageKeyResponse.aidl aidl/android/system/keystore2/IKeystoreOperation.aidl aidl/android/system/keystore2/IKeystoreSecurityLevel.aidl aidl/android/system/keystore2/IKeystoreService.aidl aidl/android/system/keystore2/KeyDescriptor.aidl aidl/android/system/keystore2/KeyEntryResponse.aidl aidl/android/system/keystore2/KeyMetadata.aidl aidl/android/system/keystore2/KeyParameters.aidl aidl/android/system/keystore2/OperationChallenge.aidl aidl/android/system/keystore2/ResponseCode.aidl
+ */
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+#include <android/binder_enums.h>
+#ifdef BINDER_STABILITY_SUPPORT
+#include <android/binder_stability.h>
+#endif  // BINDER_STABILITY_SUPPORT
+
+namespace aidl {
+namespace android {
+namespace hardware {
+namespace security {
+namespace keymint {
+enum class EcCurve : int32_t {
+  P_224 = 0,
+  P_256 = 1,
+  P_384 = 2,
+  P_521 = 3,
+  CURVE_25519 = 4,
+};
+
+}  // namespace keymint
+}  // namespace security
+}  // namespace hardware
+}  // namespace android
+}  // namespace aidl
+namespace aidl {
+namespace android {
+namespace hardware {
+namespace security {
+namespace keymint {
+[[nodiscard]] static inline std::string toString(EcCurve val) {
+  switch(val) {
+  case EcCurve::P_224:
+    return "P_224";
+  case EcCurve::P_256:
+    return "P_256";
+  case EcCurve::P_384:
+    return "P_384";
+  case EcCurve::P_521:
+    return "P_521";
+  case EcCurve::CURVE_25519:
+    return "CURVE_25519";
+  default:
+    return std::to_string(static_cast<int32_t>(val));
+  }
+}
+}  // namespace keymint
+}  // namespace security
+}  // namespace hardware
+}  // namespace android
+}  // namespace aidl
+namespace ndk {
+namespace internal {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wc++17-extensions"
+template <>
+constexpr inline std::array<aidl::android::hardware::security::keymint::EcCurve, 5> enum_values<aidl::android::hardware::security::keymint::EcCurve> = {
+  aidl::android::hardware::security::keymint::EcCurve::P_224,
+  aidl::android::hardware::security::keymint::EcCurve::P_256,
+  aidl::android::hardware::security::keymint::EcCurve::P_384,
+  aidl::android::hardware::security::keymint::EcCurve::P_521,
+  aidl::android::hardware::security::keymint::EcCurve::CURVE_25519,
+};
+#pragma clang diagnostic pop
+}  // namespace internal
+}  // namespace ndk

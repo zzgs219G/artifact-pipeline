@@ -1,0 +1,235 @@
+#include "attest_keystore2.h"
+
+#include <aidl/android/hardware/security/keymint/Algorithm.h>
+#include <aidl/android/hardware/security/keymint/Digest.h>
+#include <aidl/android/hardware/security/keymint/EcCurve.h>
+#include <aidl/android/hardware/security/keymint/KeyParameter.h>
+#include <aidl/android/hardware/security/keymint/KeyParameterValue.h>
+#include <aidl/android/hardware/security/keymint/KeyPurpose.h>
+#include <aidl/android/hardware/security/keymint/SecurityLevel.h>
+#include <aidl/android/hardware/security/keymint/Tag.h>
+#include <aidl/android/system/keystore2/Domain.h>
+#include <aidl/android/system/keystore2/IKeystoreSecurityLevel.h>
+#include <aidl/android/system/keystore2/IKeystoreService.h>
+#include <aidl/android/system/keystore2/KeyDescriptor.h>
+#include <aidl/android/system/keystore2/KeyEntryResponse.h>
+#include <aidl/android/system/keystore2/KeyMetadata.h>
+#include <android/binder_manager.h>
+#include <dlfcn.h>
+#include <unistd.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace km = aidl::android::hardware::security::keymint;
+namespace ks2 = aidl::android::system::keystore2;
+
+static km::KeyParameter make_param(km::Tag tag, km::KeyParameterValue value) {
+    km::KeyParameter p;
+    p.tag = tag;
+    p.value = std::move(value);
+    return p;
+}
+
+static void fmt_status(const ndk::ScopedAStatus& st, const char* what,
+                       char* reason, size_t rlen) {
+    if (rlen == 0) return;
+    if (st.getExceptionCode() == EX_SERVICE_SPECIFIC) {
+        snprintf(reason, rlen, "%s: service error %d", what, st.getServiceSpecificError());
+    } else {
+        snprintf(reason, rlen, "%s: binder error %d", what,
+                 static_cast<int>(st.getExceptionCode()));
+    }
+}
+
+static int der_cert_total(const uint8_t* p, size_t remain, size_t* total) {
+    if (remain < 2 || p[0] != 0x30) return -1;
+    size_t len = 0;
+    size_t pos = 2;
+    uint8_t b = p[1];
+    if (b & 0x80) {
+        size_t n = b & 0x7f;
+        if (n == 0 || n > 4 || remain < 2 + n) return -1;
+        for (size_t i = 0; i < n; i++) len = (len << 8) | p[2 + i];
+        pos = 2 + n;
+    } else {
+        len = b;
+    }
+    if (len > remain - pos) return -1;
+    *total = pos + len;
+    return 0;
+}
+
+static int append_cert(const uint8_t* der, size_t len, nc_attest_chain_t* out) {
+    uint8_t* copy = (uint8_t*) malloc(len);
+    if (!copy) return -1;
+    memcpy(copy, der, len);
+    uint8_t** nc = (uint8_t**) realloc(out->certs, (out->cert_count + 1) * sizeof(uint8_t*));
+    if (!nc) { free(copy); return -1; }
+    out->certs = nc;
+    size_t* nl = (size_t*) realloc(out->cert_lens,
+                                   (out->cert_count + 1) * sizeof(size_t));
+    if (!nl) { free(copy); return -1; }
+    out->cert_lens = nl;
+    out->certs[out->cert_count] = copy;
+    out->cert_lens[out->cert_count] = len;
+    out->cert_count++;
+    return 0;
+}
+
+static int append_cert_concat(const std::vector<uint8_t>& buf, nc_attest_chain_t* out) {
+    size_t off = 0;
+    while (off < buf.size()) {
+        size_t total = 0;
+        if (der_cert_total(buf.data() + off, buf.size() - off, &total) != 0) return -1;
+        if (append_cert(buf.data() + off, total, out) != 0) return -1;
+        off += total;
+    }
+    return 0;
+}
+
+void nc_attest_chain_free(nc_attest_chain_t* c) {
+    if (!c) return;
+    for (size_t i = 0; i < c->cert_count; i++) free(c->certs[i]);
+    free(c->certs);
+    free(c->cert_lens);
+    c->certs = nullptr;
+    c->cert_lens = nullptr;
+    c->cert_count = 0;
+}
+
+using WaitForServiceFn = AIBinder* (*)(const char*);
+
+static WaitForServiceFn get_wait_for_service() {
+    static WaitForServiceFn fn = []() -> WaitForServiceFn {
+        void* lib = dlopen("libbinder_ndk.so", RTLD_NOW | RTLD_LOCAL);
+        if (!lib) return nullptr;
+        return reinterpret_cast<WaitForServiceFn>(
+                dlsym(lib, "AServiceManager_waitForService"));
+    }();
+    return fn;
+}
+
+int nc_attest_keystore2_generate(const char* package_name,
+                                 uint32_t uid,
+                                 const uint8_t* challenge,
+                                 size_t challenge_len,
+                                 nc_attest_chain_t* out,
+                                 char* reason, size_t reason_len) {
+    (void) package_name;
+    if (reason && reason_len) reason[0] = '\0';
+    if (!out) return -1;
+    memset(out, 0, sizeof(*out));
+    if (!challenge || challenge_len == 0 || challenge_len > 128) {
+        snprintf(reason, reason_len, "invalid challenge");
+        return -1;
+    }
+
+    WaitForServiceFn waitForService = get_wait_for_service();
+    if (!waitForService) {
+        snprintf(reason, reason_len, "libbinder_ndk unavailable");
+        return 1; /* 平台不支持 → NA */
+    }
+    ndk::SpAIBinder binder(
+            waitForService("android.system.keystore2.IKeystoreService/default"));
+    if (binder.get() == nullptr) {
+        snprintf(reason, reason_len, "keystore2 service unavailable");
+        return 1;
+    }
+    std::shared_ptr<ks2::IKeystoreService> ks =
+            ks2::IKeystoreService::fromBinder(binder);
+    if (!ks) {
+        snprintf(reason, reason_len, "keystore2 fromBinder failed");
+        return 1;
+    }
+
+    std::shared_ptr<ks2::IKeystoreSecurityLevel> sec;
+    ndk::ScopedAStatus st =
+            ks->getSecurityLevel(km::SecurityLevel::TRUSTED_ENVIRONMENT, &sec);
+    if (!st.isOk() || !sec) {
+        fmt_status(st, "getSecurityLevel", reason, reason_len);
+        return 1;
+    }
+
+    char alias[80];
+    snprintf(alias, sizeof(alias), "nc_att_%02x%02x%02x%02x%02x%02x",
+             challenge[0], challenge[1], challenge[2],
+             challenge[3], challenge[4], challenge[5]);
+
+    ks2::KeyDescriptor key;
+    key.domain = ks2::Domain::APP;
+    key.nspace = static_cast<int64_t>(uid);
+    key.alias = std::string(alias);
+    key.blob = std::nullopt;
+
+    std::vector<uint8_t> chal(challenge, challenge + challenge_len);
+    std::vector<km::KeyParameter> params;
+    params.push_back(make_param(km::Tag::ALGORITHM,
+            km::KeyParameterValue::make<km::KeyParameterValue::algorithm>(km::Algorithm::EC)));
+    params.push_back(make_param(km::Tag::KEY_SIZE,
+            km::KeyParameterValue::make<km::KeyParameterValue::integer>(256)));
+    params.push_back(make_param(km::Tag::PURPOSE,
+            km::KeyParameterValue::make<km::KeyParameterValue::keyPurpose>(km::KeyPurpose::SIGN)));
+    params.push_back(make_param(km::Tag::PURPOSE,
+            km::KeyParameterValue::make<km::KeyParameterValue::keyPurpose>(km::KeyPurpose::VERIFY)));
+    params.push_back(make_param(km::Tag::DIGEST,
+            km::KeyParameterValue::make<km::KeyParameterValue::digest>(km::Digest::SHA_2_256)));
+    params.push_back(make_param(km::Tag::EC_CURVE,
+            km::KeyParameterValue::make<km::KeyParameterValue::ecCurve>(km::EcCurve::P_256)));
+    params.push_back(make_param(km::Tag::NO_AUTH_REQUIRED,
+            km::KeyParameterValue::make<km::KeyParameterValue::boolValue>(true)));
+    params.push_back(make_param(km::Tag::ATTESTATION_CHALLENGE,
+            km::KeyParameterValue::make<km::KeyParameterValue::blob>(chal)));
+
+    ks2::KeyMetadata md;
+    st = sec->generateKey(key, std::nullopt, params, 0, {}, &md);
+    bool generated = st.isOk();
+    if (!generated) {
+        fmt_status(st, "generateKey", reason, reason_len);
+        /* 可能残留半成品 alias，尽力删一次 */
+        (void) ks->deleteKey(key);
+        return 1;
+    }
+
+    std::optional<std::vector<uint8_t>> leaf = md.certificate;
+    std::optional<std::vector<uint8_t>> rest = md.certificateChain;
+    if (!leaf || leaf->empty()) {
+        ks2::KeyEntryResponse entry;
+        ndk::ScopedAStatus est = ks->getKeyEntry(key, &entry);
+        if (!est.isOk()) fmt_status(est, "getKeyEntry", reason, reason_len);
+        if (est.isOk()) {
+            leaf = entry.metadata.certificate;
+            rest = entry.metadata.certificateChain;
+        }
+    }
+
+    int rc = 0;
+    if (!leaf || leaf->empty()) {
+        snprintf(reason, reason_len, "keystore2 returned no certificate");
+        rc = -1;
+    } else {
+        if (append_cert(leaf->data(), leaf->size(), out) != 0) {
+            snprintf(reason, reason_len, "oom cert leaf");
+            rc = -1;
+        } else if (rest && !rest->empty()) {
+            if (append_cert_concat(*rest, out) != 0) {
+                snprintf(reason, reason_len, "invalid certificateChain DER");
+                rc = -1;
+            }
+        }
+    }
+
+    /* 用完即删临时 key alias */
+    (void) ks->deleteKey(key);
+
+    if (rc != 0) {
+        nc_attest_chain_free(out);
+    }
+    return rc;
+}

@@ -81,7 +81,8 @@ APP_CPPFLAGS += -fvisibility=hidden -fno-ident -Oz -ffunction-sections -fdata-se
 #     实测编入 54 条 paciasp/bti 指令，解锁链全通过。
 APP_CFLAGS   := -fvisibility=hidden -fno-ident -Oz -ffunction-sections -fdata-sections \
                 -fstack-protector-strong \
-                -DNC_GUARD_SECTIONED -DNCG_PATH_STRICT
+                -DNC_GUARD_SECTIONED -DNCG_PATH_STRICT \
+                -DMBEDTLS_CONFIG_FILE=\"nc_mbedtls_config.h\"
 APP_CFLAGS.arm64 += -mbranch-protection=standard
 APP_PLATFORM := android-21
 APP_ABI := __NC_APP_ABI__
@@ -177,15 +178,19 @@ LOCAL_PATH := \$(call my-dir)
 
 include \$(CLEAR_VARS)
 LOCAL_MODULE    := $mod
-LOCAL_LDLIBS    := -llog
+LOCAL_LDLIBS    := -llog -ldl
 
 # 必须同时收根目录与 nc/ 子目录(报错十三):联合方案里 dcc 产出的
 # Dex2C.cpp / well_known_classes.cpp / 各方法 .cpp 与 sig_check.c 全在
 # jni/nc/ 下,sigcheck-only 的源文件在 jni/ 根下 —— 两级都要 wildcard,
 # 只写一级必然产出"空壳 so" → 运行时 UnsatisfiedLinkError
 SOURCES := \$(wildcard \$(LOCAL_PATH)/*.cpp) \$(wildcard \$(LOCAL_PATH)/*.c) \
-           \$(wildcard \$(LOCAL_PATH)/nc/*.cpp) \$(wildcard \$(LOCAL_PATH)/nc/*.c)
-LOCAL_C_INCLUDES := \$(LOCAL_PATH) \$(LOCAL_PATH)/nc
+           \$(wildcard \$(LOCAL_PATH)/nc/*.cpp) \$(wildcard \$(LOCAL_PATH)/nc/*.c) \
+           \$(wildcard \$(LOCAL_PATH)/mbedtls/library/*.c) \
+           \$(wildcard \$(LOCAL_PATH)/attest_aidl/*.cpp)
+LOCAL_C_INCLUDES := \$(LOCAL_PATH) \$(LOCAL_PATH)/nc \
+                    \$(LOCAL_PATH)/mbedtls/include \$(LOCAL_PATH)/mbedtls/config \
+                    \$(LOCAL_PATH)/attest_aidl
 
 LOCAL_SRC_FILES := \$(SOURCES:\$(LOCAL_PATH)/%=%)
 EOF
