@@ -150,17 +150,12 @@ public final class SigFixImpl {
                 return;
             }
 
-            Object proxy = wrapIpm(clsIpm, real);
-            if (proxy == null) {
-                return;
-            }
-            field.set(holder, proxy);
-            Object after = field.get(holder);
-            Log.i(TAG, "✓ ActivityThread." + field.getName()
-                    + "（" + (isStatic ? "STATIC" : "实例") + "）替换"
-                    + (after == proxy ? "成功（回读一致）"
-                        : "后回读不一致！实际仍是 "
-                          + (after == null ? "null" : after.getClass().getName())));
+            // 参考 SRPatch：不替换 IPackageManager 本身（避免 #22 detect Proxy），
+            // 只把它内部的 mRemote IBinder 换成 BinderRelay。
+            boolean ok = wrapIpmBinder(clsIpm, real);
+            Log.i(TAG, "ActivityThread." + field.getName()
+                    + "（" + (isStatic ? "STATIC" : "实例") + "）底层 IBinder 包装"
+                    + (ok ? "成功" : "失败（保留原对象）"));
         } catch (Throwable t) {
             Log.e(TAG, "hook ActivityThread 失败", t);
         }
@@ -204,51 +199,75 @@ public final class SigFixImpl {
                         + " 为 null（static=" + isStatic + "），跳过");
                 return;
             }
-            Object proxy = wrapIpm(clsIpm, real);
-            if (proxy == null) {
-                return;
-            }
-            field.set(holder, proxy);
-            // 改完立刻回读：`ApplicationPackageManager.mPM` 是 PRIVATE FINAL，
-            // 反射 set 在部分 ART 上会静默失败（不抛异常但值没变）。
-            // 不回读就等于「报告成功、实际没改」—— 本模块栽过这个跟头。
-            Object after = field.get(holder);
-            boolean ok = (after == proxy);
-            Log.i(TAG, "✓ " + pm.getClass().getSimpleName() + "." + field.getName()
-                    + "（" + (isStatic ? "STATIC" : "实例") + "）替换"
-                    + (ok ? "成功（回读一致）" : "后回读不一致！实际仍是 "
-                        + (after == null ? "null" : after.getClass().getName())));
+            boolean ok = wrapIpmBinder(clsIpm, real);
+            Log.i(TAG, pm.getClass().getSimpleName() + "." + field.getName()
+                    + " 底层 IBinder 包装" + (ok ? "成功" : "失败（保留原对象）"));
         } catch (Throwable t) {
             Log.e(TAG, "hook 已存在的 PackageManager 失败", t);
         }
     }
 
-    private static Object wrapIpm(Class<?> iface, Object real) {
+    /**
+     * 把真实 IPackageManager 对象内部的 IBinder 字段（通常是 mRemote）换成
+     * BinderRelay。外层 IPackageManager 仍是系统原生 Stub$Proxy，类/加载器
+     * 不变（探针 #22 只看外层对象，参考 SRPatch 的 FakeIBinder 做法）。
+     */
+    private static boolean wrapIpmBinder(Class<?> iface, Object ipm) {
         try {
-            if (Proxy.isProxyClass(real.getClass())) {
-                Log.i(TAG, "已是代理，跳过（幂等）");
-                return null;
+            if (ipm == null) return false;
+            Field bf = findFieldByType(ipm.getClass(), IBinder.class);
+            if (bf == null) {
+                Log.w(TAG, "IPackageManager 实现里找不到 IBinder 字段: "
+                        + ipm.getClass().getName());
+                return false;
+            }
+            bf.setAccessible(true);
+            Object cur = bf.get(ipm);
+            if (!(cur instanceof IBinder)) {
+                Log.w(TAG, "mRemote 不是 IBinder（" + (cur == null ? "null" : cur.getClass().getName()) + "）");
+                return false;
+            }
+            if (cur.getClass().getName().endsWith("$BinderRelay")) {
+                Log.i(TAG, "底层 IBinder 已是 BinderRelay（幂等）");
+                return true;
             }
             ClassLoader cl = handlerLoader(iface);
             if (cl == null) {
                 Log.e(TAG, "handlerLoader 为 null");
-                return null;
+                return false;
             }
-            // 用 cl 重新加载 handler 类，确保它对该 loader 可见
-            Class<?> clsHandler = Class.forName(
-                    "com.nc.uncheck.SigFixImpl$IpmHandler", true, cl);
-            java.lang.reflect.Constructor<?> ctor = clsHandler.getDeclaredConstructor(
-                    Object.class, Signature[].class, String.class, String.class);
+            int codePkg = staticInt("android.content.pm.IPackageManager$Stub",
+                    "TRANSACTION_getPackageInfo", 3);
+            int codeApp = staticInt("android.content.pm.IPackageManager$Stub",
+                    "TRANSACTION_getApplicationInfo", -1);
+            Class<?> clsRelay = Class.forName(
+                    "com.nc.uncheck.SigFixImpl$BinderRelay", true, cl);
+            java.lang.reflect.Constructor<?> ctor = clsRelay.getDeclaredConstructor(
+                    IBinder.class, Signature[].class, String.class, String.class,
+                    int.class, int.class);
             ctor.setAccessible(true);
-            Object handler = ctor.newInstance(real, sFake, sTargetPkg, sOriginalAppForHandler);
-
-            // Proxy 用 iface 的 loader 解析接口、用传入的 loader 解析 handler。
-            // 传 cl（parent=boot）两边都能看到。
-            return Proxy.newProxyInstance(cl, new Class[]{iface},
-                    (InvocationHandler) handler);
+            Object relay = ctor.newInstance(cur, sFake, sTargetPkg,
+                    sOriginalAppForHandler, codePkg, codeApp);
+            bf.set(ipm, relay);
+            Object after = bf.get(ipm);
+            boolean ok = after == relay;
+            Log.i(TAG, "✓ " + ipm.getClass().getName() + "." + bf.getName()
+                    + " -> BinderRelay" + (ok ? "（回读一致）" : "（回读不一致）"));
+            return ok;
         } catch (Throwable t) {
-            Log.e(TAG, "wrapIpm 失败", t);
-            return null;
+            Log.e(TAG, "wrapIpmBinder 失败", t);
+            return false;
+        }
+    }
+
+    private static int staticInt(String clsName, String fieldName, int defVal) {
+        try {
+            Class<?> c = Class.forName(clsName);
+            Field f = c.getDeclaredField(fieldName);
+            f.setAccessible(true);
+            return f.getInt(null);
+        } catch (Throwable ignored) {
+            return defVal;
         }
     }
 
@@ -323,17 +342,6 @@ public final class SigFixImpl {
             } catch (Throwable t) {
                 Log.e(TAG, "[patchResult] 抛异常", t);
             }
-            // 探针 #2/#14 会通过 IPackageManager.asBinder() 拿原始 Binder 直接 transact(3)。
-            // 这里返回包了一层 transact 的 IBinder：普通业务不受影响，只有直接走
-            // binder.transact 的调用也会被改写返回值。类名用 Unsafe 伪装成 BinderProxy。
-            if (ret instanceof IBinder && "asBinder".equals(method.getName())
-                    && method.getParameterTypes().length == 0) {
-                try {
-                    return new BinderRelay((IBinder) ret, mFake, mTargetPkg);
-                } catch (Throwable t) {
-                    Log.w(TAG, "创建 BinderRelay 失败，退回原 binder", t);
-                }
-            }
             return ret;
         }
     }
@@ -347,17 +355,27 @@ public final class SigFixImpl {
         private final IBinder mReal;
         private final Signature[] mFake;
         private final String mPkg;
+        private final String mOriginalApp;
+        private final int mCodePkg;
+        private final int mCodeApp;
 
-        BinderRelay(IBinder real, Signature[] fake, String pkg) {
+        BinderRelay(IBinder real, Signature[] fake, String pkg, String originalApp,
+                    int codePkg, int codeApp) {
             mReal = real;
             mFake = fake;
             mPkg = pkg;
+            mOriginalApp = originalApp;
+            mCodePkg = codePkg;
+            mCodeApp = codeApp;
         }
 
         @Override
         public boolean transact(int code, Parcel data, Parcel reply, int flags)
                 throws RemoteException {
-            if (code != 3 || reply == null || mFake == null || mPkg == null) {
+            boolean handlePkg = (code == mCodePkg || (mCodePkg <= 0 && code == 3));
+            boolean handleApp = (mCodeApp >= 0 && code == mCodeApp);
+            if ((!handlePkg && !handleApp) || reply == null
+                    || mFake == null || mPkg == null) {
                 return mReal.transact(code, data, reply, flags);
             }
             Parcel tmp = Parcel.obtain();
@@ -383,11 +401,25 @@ public final class SigFixImpl {
                     copyParcel(tmp, reply);
                     return ok;
                 }
-                PackageInfo pi = PackageInfo.CREATOR.createFromParcel(tmp);
-                patchOne(pi, mFake, mPkg);
-                out.writeNoException();
-                out.writeInt(1);
-                pi.writeToParcel(out, 0);
+                if (handlePkg) {
+                    PackageInfo pi = PackageInfo.CREATOR.createFromParcel(tmp);
+                    patchOne(pi, mFake, mPkg);
+                    out.writeNoException();
+                    out.writeInt(1);
+                    pi.writeToParcel(out, 0);
+                } else {
+                    android.content.pm.ApplicationInfo ai =
+                            android.content.pm.ApplicationInfo.CREATOR.createFromParcel(tmp);
+                    if (ai != null && mPkg.equals(ai.packageName)) {
+                        String want = (mOriginalApp == null || mOriginalApp.isEmpty())
+                                ? "android.app.Application" : mOriginalApp;
+                        ai.className = want;
+                        ai.name = want;
+                    }
+                    out.writeNoException();
+                    out.writeInt(1);
+                    ai.writeToParcel(out, 0);
+                }
                 copyParcel(out, reply);
                 return ok;
             } catch (Throwable t) {
