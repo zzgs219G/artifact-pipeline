@@ -162,15 +162,28 @@ public class SigFixApp extends Application {
      * 否则它内部的 getResources()/getPackageName() 等全是 null。
      */
     private void createOriginalApplication(Context base) throws Throwable {
-        if (sOriginalApp == null || sOriginalApp.isEmpty()
-                || sOriginalApp.equals(SigFixApp.class.getName())) {
-            Log.i(TAG, "无原 Application 需要接管（原包没有 android:name）");
+        String targetName = sOriginalApp;
+        if (targetName == null || targetName.isEmpty()) {
+            // 原包没有自定义 Application：也创建一个标准 android.app.Application 作为
+            // 代理实例，并把 ApplicationInfo.className / LoadedApk.mApplication 改回
+            // 声明值，避免 "com.nc.uncheck.SigFixApp 不在本应用包内" 的明显破绽。
+            targetName = "android.app.Application";
+        }
+        if (targetName.equals(SigFixApp.class.getName())) {
             return;
         }
+        sOriginalApp = targetName;
+        try {
+            android.content.pm.ApplicationInfo _ai = base.getApplicationInfo();
+            if (_ai != null) {
+                _ai.className = targetName;
+            }
+        } catch (Throwable ignored) {
+        }
 
-        Class<?> cls = Class.forName(sOriginalApp, false, base.getClassLoader());
+        Class<?> cls = Class.forName(targetName, false, base.getClassLoader());
         if (!Application.class.isAssignableFrom(cls)) {
-            Log.w(TAG, sOriginalApp + " 不是 Application 子类，跳过");
+            Log.w(TAG, targetName + " 不是 Application 子类，跳过");
             return;
         }
 
@@ -333,6 +346,24 @@ public class SigFixApp extends Application {
             Object after = f.get(at);
             Log.i(TAG, "mInitialApplication 替换"
                     + (after == original ? "成功（回读一致）" : "失败（回读不一致）"));
+            // 同时改 LoadedApk.mApplication：有些校验会读
+            // ActivityThread.mBoundApplication.info.mApplication
+            try {
+                Field boundF = clsAt.getDeclaredField("mBoundApplication");
+                boundF.setAccessible(true);
+                Object bound = boundF.get(at);
+                if (bound != null) {
+                    Field infoF = bound.getClass().getDeclaredField("info");
+                    infoF.setAccessible(true);
+                    Object info = infoF.get(bound);
+                    if (info != null) {
+                        Field appF = info.getClass().getDeclaredField("mApplication");
+                        appF.setAccessible(true);
+                        appF.set(info, original);
+                    }
+                }
+            } catch (Throwable ignored2) {
+            }
         } catch (Throwable t) {
             Log.e(TAG, "替换 mInitialApplication 失败", t);
         }

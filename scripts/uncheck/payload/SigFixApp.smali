@@ -174,7 +174,7 @@
 .end method
 
 .method private createOriginalApplication(Landroid/content/Context;)V
-    .locals 4
+    .locals 5
     .annotation system Ldalvik/annotation/Throws;
         value = {
             Ljava/lang/Throwable;
@@ -183,58 +183,76 @@
 
     sget-object v0, Lcom/nc/uncheck/SigFixApp;->sOriginalApp:Ljava/lang/String;
 
-    const-string v1, "SigFixApp"
-
-    if-eqz v0, :cond_2
+    if-eqz v0, :cond_0
 
     invoke-virtual {v0}, Ljava/lang/String;->isEmpty()Z
 
-    move-result v0
+    move-result v1
 
-    if-nez v0, :cond_2
-
-    sget-object v0, Lcom/nc/uncheck/SigFixApp;->sOriginalApp:Ljava/lang/String;
-
-    const-class v2, Lcom/nc/uncheck/SigFixApp;
-
-    invoke-virtual {v2}, Ljava/lang/Class;->getName()Ljava/lang/String;
-
-    move-result-object v2
-
-    invoke-virtual {v0, v2}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
-
-    move-result v0
-
-    if-eqz v0, :cond_0
-
-    goto :goto_1
+    if-eqz v1, :cond_1
 
     :cond_0
-    sget-object v0, Lcom/nc/uncheck/SigFixApp;->sOriginalApp:Ljava/lang/String;
+    const-string v0, "android.app.Application"
 
+    :cond_1
+    const-class v1, Lcom/nc/uncheck/SigFixApp;
+
+    invoke-virtual {v1}, Ljava/lang/Class;->getName()Ljava/lang/String;
+
+    move-result-object v1
+
+    invoke-virtual {v0, v1}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+
+    move-result v1
+
+    if-eqz v1, :cond_2
+
+    return-void
+
+    :cond_2
+    sput-object v0, Lcom/nc/uncheck/SigFixApp;->sOriginalApp:Ljava/lang/String;
+
+    :try_start_0
+    invoke-virtual {p1}, Landroid/content/Context;->getApplicationInfo()Landroid/content/pm/ApplicationInfo;
+
+    move-result-object v1
+
+    if-eqz v1, :cond_3
+
+    iput-object v0, v1, Landroid/content/pm/ApplicationInfo;->className:Ljava/lang/String;
+    :try_end_0
+    .catchall {:try_start_0 .. :try_end_0} :catchall_0
+
+    goto :goto_0
+
+    :catchall_0
+    nop
+
+    :cond_3
+    :goto_0
     invoke-virtual {p1}, Landroid/content/Context;->getClassLoader()Ljava/lang/ClassLoader;
 
-    move-result-object v2
+    move-result-object v1
 
-    const/4 v3, 0x0
+    const/4 v2, 0x0
 
-    invoke-static {v0, v3, v2}, Ljava/lang/Class;->forName(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;
+    invoke-static {v0, v2, v1}, Ljava/lang/Class;->forName(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;
 
-    move-result-object v0
+    move-result-object v1
 
-    const-class v2, Landroid/app/Application;
+    const-class v3, Landroid/app/Application;
 
-    invoke-virtual {v2, v0}, Ljava/lang/Class;->isAssignableFrom(Ljava/lang/Class;)Z
+    invoke-virtual {v3, v1}, Ljava/lang/Class;->isAssignableFrom(Ljava/lang/Class;)Z
 
-    move-result v2
+    move-result v3
 
-    if-nez v2, :cond_1
+    const-string v4, "SigFixApp"
+
+    if-nez v3, :cond_4
 
     new-instance p1, Ljava/lang/StringBuilder;
 
     invoke-direct {p1}, Ljava/lang/StringBuilder;-><init>()V
-
-    sget-object v0, Lcom/nc/uncheck/SigFixApp;->sOriginalApp:Ljava/lang/String;
 
     invoke-virtual {p1, v0}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
 
@@ -250,20 +268,20 @@
 
     move-result-object p1
 
-    invoke-static {v1, p1}, Landroid/util/Log;->w(Ljava/lang/String;Ljava/lang/String;)I
+    invoke-static {v4, p1}, Landroid/util/Log;->w(Ljava/lang/String;Ljava/lang/String;)I
 
     return-void
 
-    :cond_1
-    new-array v2, v3, [Ljava/lang/Class;
+    :cond_4
+    new-array v0, v2, [Ljava/lang/Class;
 
-    invoke-virtual {v0, v2}, Ljava/lang/Class;->getDeclaredConstructor([Ljava/lang/Class;)Ljava/lang/reflect/Constructor;
+    invoke-virtual {v1, v0}, Ljava/lang/Class;->getDeclaredConstructor([Ljava/lang/Class;)Ljava/lang/reflect/Constructor;
 
     move-result-object v0
 
-    new-array v2, v3, [Ljava/lang/Object;
+    new-array v1, v2, [Ljava/lang/Object;
 
-    invoke-virtual {v0, v2}, Ljava/lang/reflect/Constructor;->newInstance([Ljava/lang/Object;)Ljava/lang/Object;
+    invoke-virtual {v0, v1}, Ljava/lang/reflect/Constructor;->newInstance([Ljava/lang/Object;)Ljava/lang/Object;
 
     move-result-object v0
 
@@ -275,25 +293,25 @@
 
     invoke-direct {p0, v0}, Lcom/nc/uncheck/SigFixApp;->clearBaseContext(Landroid/app/Application;)V
 
-    :try_start_0
+    :try_start_1
     invoke-direct {p0, v0, p1}, Lcom/nc/uncheck/SigFixApp;->invokeAttachBaseContext(Landroid/app/Application;Landroid/content/Context;)V
 
     const-string p1, "\u5df2\u8c03\u7528\u539f Application.attachBaseContext"
 
-    invoke-static {v1, p1}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
-    :try_end_0
-    .catchall {:try_start_0 .. :try_end_0} :catchall_0
+    invoke-static {v4, p1}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
+    :try_end_1
+    .catchall {:try_start_1 .. :try_end_1} :catchall_1
 
-    goto :goto_0
+    goto :goto_1
 
-    :catchall_0
+    :catchall_1
     move-exception p1
 
-    const-string v2, "\u8c03\u7528\u539f Application.attachBaseContext \u5931\u8d25\uff08\u5176\u5185\u90e8\u521d\u59cb\u5316\u53ef\u80fd\u7f3a\u5931\uff09"
+    const-string v1, "\u8c03\u7528\u539f Application.attachBaseContext \u5931\u8d25\uff08\u5176\u5185\u90e8\u521d\u59cb\u5316\u53ef\u80fd\u7f3a\u5931\uff09"
 
-    invoke-static {v1, v2, p1}, Landroid/util/Log;->w(Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)I
+    invoke-static {v4, v1, p1}, Landroid/util/Log;->w(Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)I
 
-    :goto_0
+    :goto_1
     invoke-direct {p0, v0}, Lcom/nc/uncheck/SigFixApp;->replaceInitialApplication(Landroid/app/Application;)V
 
     new-instance p1, Ljava/lang/StringBuilder;
@@ -318,15 +336,7 @@
 
     move-result-object p1
 
-    invoke-static {v1, p1}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
-
-    return-void
-
-    :cond_2
-    :goto_1
-    const-string p1, "\u65e0\u539f Application \u9700\u8981\u63a5\u7ba1\uff08\u539f\u5305\u6ca1\u6709 android:name\uff09"
-
-    invoke-static {v1, p1}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
+    invoke-static {v4, p1}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
 
     return-void
 .end method
@@ -896,16 +906,16 @@
 
     if-nez v3, :cond_0
 
-    return-void
+    goto :goto_1
 
     :cond_0
     const-class v4, Landroid/app/Application;
 
     invoke-static {v4, v2}, Lcom/nc/uncheck/SigFixApp;->findFieldOfType(Ljava/lang/Class;Ljava/lang/Class;)Ljava/lang/reflect/Field;
 
-    move-result-object v2
+    move-result-object v4
 
-    if-nez v2, :cond_1
+    if-nez v4, :cond_1
 
     const-string p1, "ActivityThread \u91cc\u627e\u4e0d\u5230 Application \u7c7b\u578b\u5b57\u6bb5"
 
@@ -914,33 +924,82 @@
     return-void
 
     :cond_1
-    invoke-virtual {v2, v5}, Ljava/lang/reflect/Field;->setAccessible(Z)V
+    invoke-virtual {v4, v5}, Ljava/lang/reflect/Field;->setAccessible(Z)V
 
-    invoke-virtual {v2, v3, p1}, Ljava/lang/reflect/Field;->set(Ljava/lang/Object;Ljava/lang/Object;)V
+    invoke-virtual {v4, v3, p1}, Ljava/lang/reflect/Field;->set(Ljava/lang/Object;Ljava/lang/Object;)V
 
-    invoke-virtual {v2, v3}, Ljava/lang/reflect/Field;->get(Ljava/lang/Object;)Ljava/lang/Object;
+    invoke-virtual {v4, v3}, Ljava/lang/reflect/Field;->get(Ljava/lang/Object;)Ljava/lang/Object;
 
-    move-result-object v2
+    move-result-object v4
 
-    if-ne v2, p1, :cond_2
+    if-ne v4, p1, :cond_2
 
-    const-string p1, "\u6210\u529f\uff08\u56de\u8bfb\u4e00\u81f4\uff09"
+    const-string v4, "\u6210\u529f\uff08\u56de\u8bfb\u4e00\u81f4\uff09"
 
     goto :goto_0
 
     :cond_2
-    const-string p1, "\u5931\u8d25\uff08\u56de\u8bfb\u4e0d\u4e00\u81f4\uff09"
+    const-string v4, "\u5931\u8d25\uff08\u56de\u8bfb\u4e0d\u4e00\u81f4\uff09"
 
     :goto_0
-    invoke-virtual {v1, p1}, Ljava/lang/String;->concat(Ljava/lang/String;)Ljava/lang/String;
+    invoke-virtual {v1, v4}, Ljava/lang/String;->concat(Ljava/lang/String;)Ljava/lang/String;
 
-    move-result-object p1
+    move-result-object v1
 
-    invoke-static {v0, p1}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
+    invoke-static {v0, v1}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
     :try_end_0
     .catchall {:try_start_0 .. :try_end_0} :catchall_0
 
-    return-void
+    :try_start_1
+    const-string v0, "mBoundApplication"
+
+    invoke-virtual {v2, v0}, Ljava/lang/Class;->getDeclaredField(Ljava/lang/String;)Ljava/lang/reflect/Field;
+
+    move-result-object v0
+
+    invoke-virtual {v0, v5}, Ljava/lang/reflect/Field;->setAccessible(Z)V
+
+    invoke-virtual {v0, v3}, Ljava/lang/reflect/Field;->get(Ljava/lang/Object;)Ljava/lang/Object;
+
+    move-result-object v0
+
+    if-eqz v0, :cond_3
+
+    invoke-virtual {v0}, Ljava/lang/Object;->getClass()Ljava/lang/Class;
+
+    move-result-object v1
+
+    const-string v2, "info"
+
+    invoke-virtual {v1, v2}, Ljava/lang/Class;->getDeclaredField(Ljava/lang/String;)Ljava/lang/reflect/Field;
+
+    move-result-object v1
+
+    invoke-virtual {v1, v5}, Ljava/lang/reflect/Field;->setAccessible(Z)V
+
+    invoke-virtual {v1, v0}, Ljava/lang/reflect/Field;->get(Ljava/lang/Object;)Ljava/lang/Object;
+
+    move-result-object v0
+
+    if-eqz v0, :cond_3
+
+    invoke-virtual {v0}, Ljava/lang/Object;->getClass()Ljava/lang/Class;
+
+    move-result-object v1
+
+    const-string v2, "mApplication"
+
+    invoke-virtual {v1, v2}, Ljava/lang/Class;->getDeclaredField(Ljava/lang/String;)Ljava/lang/reflect/Field;
+
+    move-result-object v1
+
+    invoke-virtual {v1, v5}, Ljava/lang/reflect/Field;->setAccessible(Z)V
+
+    invoke-virtual {v1, v0, p1}, Ljava/lang/reflect/Field;->set(Ljava/lang/Object;Ljava/lang/Object;)V
+    :try_end_1
+    .catchall {:try_start_1 .. :try_end_1} :catchall_1
+
+    goto :goto_1
 
     :catchall_0
     move-exception p1
@@ -949,6 +1008,9 @@
 
     invoke-static {v0, v1, p1}, Landroid/util/Log;->e(Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)I
 
+    :catchall_1
+    :cond_3
+    :goto_1
     return-void
 .end method
 
