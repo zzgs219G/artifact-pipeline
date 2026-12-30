@@ -208,7 +208,9 @@ def rebuild_apk(src_apk, dst_apk, replace_entries):
                 if info.filename in replace_entries:
                     data = replace_entries[info.filename]
                 zi = zipfile.ZipInfo(info.filename, date_time=info.date_time)
-                zi.compress_type = info.compress_type
+                # dex 一律 DEFLATED；其他条目保留原压缩方式（resources.arsc 等仍 STORED）
+                zi.compress_type = (zipfile.ZIP_DEFLATED if info.filename.endswith('.dex')
+                                    else info.compress_type)
                 zi.external_attr = info.external_attr
                 zi.internal_attr = info.internal_attr
                 zi.create_system = info.create_system
