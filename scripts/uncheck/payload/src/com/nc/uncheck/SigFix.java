@@ -306,17 +306,36 @@ public final class SigFix {
             java.io.File dst = null;
             try {
                 Context c = sAppCtx;
-                boolean isSelf = false;
+                String srcDir = null;
+                boolean shouldFallback = false;
+                String copyFrom = path;
                 if (c != null && path != null && path.length() > 0) {
-                    String srcDir = null;
                     try {
                         srcDir = c.getApplicationInfo() == null ? null
                                 : c.getApplicationInfo().sourceDir;
                     } catch (Throwable ignored) {
                     }
-                    isSelf = path.equals(srcDir);
+                    if (srcDir != null && path.equals(srcDir)) {
+                        shouldFallback = true;
+                        copyFrom = srcDir;
+                    } else if (srcDir != null) {
+                        // 探针 #20 / 部分 App 会把自身 APK 复制到私有目录再解析；
+                        // 这些副本若被 native 重定向成 origin.apk 会解析失败。
+                        // 仅在「位于本应用 dataDir 下 + 与自身 APK 等长」时用真实 base 兜底。
+                        try {
+                            String dataDir = c.getApplicationInfo().dataDir;
+                            java.io.File f = new java.io.File(path);
+                            java.io.File sf = new java.io.File(srcDir);
+                            if (dataDir != null && path.startsWith(dataDir + "/")
+                                    && f.length() > 0 && f.length() == sf.length()) {
+                                shouldFallback = true;
+                                copyFrom = srcDir;
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
                 }
-                if (isSelf) {
+                if (shouldFallback) {
                     dst = java.io.File.createTempFile("nc_arch_", ".apk", c.getCodeCacheDir());
                     dst.delete();
                     // ⚠️ 不能直接 `cp <base.apk> <dst>`：native exec hook（#20）会把
@@ -326,7 +345,7 @@ public final class SigFix {
                             "sh", "-c", "cp \"$NC_ARCHIVE_SRC\" \"$1\"",
                             "sh", dst.getAbsolutePath())
                             .redirectErrorStream(true);
-                    pb.environment().put("NC_ARCHIVE_SRC", path);
+                    pb.environment().put("NC_ARCHIVE_SRC", copyFrom);
                     Process pr = pb.start();
                     try {
                         java.io.InputStream pin = pr.getInputStream();
