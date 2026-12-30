@@ -100,6 +100,16 @@ python3 scripts/javahook/tests/test-artifacts.py
 `payload/lib/*/liblsplant.so` 是预编译的 LSPlant（NDK r29，standalone，无 libc++_shared 依赖）。
 重新编译 LSPlant 见 `third_party/lsplant/BUILDING.md`（源版本 `40cb194`）。
 
+产物大小（2026-12-30 优化后）：
+
+| 文件 | arm64-v8a | armeabi-v7a |
+|---|---:|---:|
+| `liblsplant.so` | 201,672 B（zip 85KB） | 141,080 B（zip 76KB） |
+| `libjavahook.so` | 68,832 B（zip 33KB） | 67,128 B（zip 35KB） |
+
+`liblsplant.so` 只导出 28 个符号（8 个 LSPlant 公共 API + C++ 模块全局符号），
+`libjavahook.so` 用 version script 只导出 7 个 JNI 入口；`test-artifacts.py` 对体积/导出符号/未定义 C++ 符号有断言。
+
 ## 限制（如实）
 
 - 普通 Java/Kotlin 方法走 LSPlant ART Hook；dex2c 后的 `native` 方法自动检测并走 `GetNativeFunction` + ShadowHook 替换 JNI 函数指针（不改 smali）。
