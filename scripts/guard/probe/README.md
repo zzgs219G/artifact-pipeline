@@ -3,6 +3,18 @@
 一套**自己写的干净 Java 源码**实现的签名/完整性探针，覆盖原版
 `签名探针_2.0.apk` 报告里的全部 23 项检查。不依赖反编译产物，不手写 smali。
 
+> **给 AI / 新接手者（先看这里）**：
+> - 本目录是**通用 23 项探针模块**（不是 `scripts/guard/src` 的加固 C 探针）；
+> - 每项「探针在干嘛 × 去签名校验怎么绕 × 还剩什么缺口」见
+>   `docs/技术专题/23项探针与去签名校验对照.md`（最新基线 21 通过 / 2 异常）；
+> - 真机测试壳（UI + 23 项列表 + 弹窗详情 + 复制报告）：`tests/harness/`，
+>   构建：`bash scripts/guard/probe/build-probe-apk.sh`（或看 `Download/probe-harness_ui_v3.apk`）；
+> - 最近加强的检测（2026-12-31）：
+>   - #3 子进程读真实 base.apk 与进程内读取字节对比（抓 IO 重定向/origin 替换）；
+>   - #4 隔离进程 `ParcelFileDescriptor` + `readlink(/proc/self/fd/N)` 检查 fd 是否真指向 `sourceDir`（抓 memfd/origin）；
+>   - #19 增加反射调用 `getPackageArchiveInfo` 路径（抓只改直接 invoke-virtual 的方案）；
+>   - #22 检查 `IPackageManager$Stub$Proxy` 内部 IBinder 字段是否被替换（抓 SRPatch FakeIBinder/mRemote 包装）。
+
 ## 23 项检查
 
 | # | 探针 | 实现类 | # | 探针 | 实现类 |
@@ -50,6 +62,7 @@ ProbeEngine.Statistical s = ProbeEngine.summarize(r);  // ok/mismatch/na/err
 ```bash
 bash scripts/guard/probe/build-probe.sh          # → scripts/guard/probe/out/probe.dex
 bash scripts/guard/probe/tests/test-probe-build.sh
+bash scripts/guard/probe/build-probe-apk.sh      # → out/probe-harness.apk（真机测试壳，已签名 debug key）
 ```
 
 说明：

@@ -6,6 +6,7 @@ import android.content.pm.PackageManager;
 import android.content.pm.Signature;
 import android.os.Build;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.InputStream;
 import java.util.ArrayList;
@@ -88,6 +89,20 @@ public final class SignChecks {
             String path = ctx.getApplicationInfo().sourceDir;
             ProbeUtil.ApkCerts c = ProbeUtil.parseApk(path);
 
+            // 强检测：用子进程 sh 环境变量传路径读真实安装包（cmdline 不含路径，
+            // 绕过 native exec argv 重写 / IO 重定向），与当前进程读到的字节比对。
+            byte[] viaProc = readBytesViaSubprocess(path);
+            byte[] viaSelf = readBytesSelf(path);
+            if (viaProc != null && viaSelf != null
+                    && !java.util.Arrays.equals(ProbeUtil.sha256(viaProc), ProbeUtil.sha256(viaSelf))) {
+                r.status(ProbeUtil.MISMATCH)
+                        .value("v1: " + fpOrDash(c.v1) + "\nv2: " + fpOrDash(c.v2)
+                                + "\nv3: " + fpOrDash(c.v3))
+                        .detail("IO 重定向/替换检测：进程内读取与真实 base.apk 字节不一致 ✗\n"
+                                + "self=" + viaSelf.length + " B subprocess=" + viaProc.length + " B\n路径：" + path);
+                return r;
+            }
+
             r.value("v1: " + fpOrDash(c.v1) + "\n"
                     + "v2: " + fpOrDash(c.v2) + "\n"
                     + "v3: " + fpOrDash(c.v3));
@@ -152,6 +167,45 @@ public final class SignChecks {
         } catch (Throwable t) {
             return r.status(ProbeUtil.ERR)
                     .detail(t.getClass().getSimpleName() + ": " + t.getMessage());
+        }
+    }
+
+    private static byte[] readBytesSelf(String path) {
+        java.io.FileInputStream in = null;
+        try {
+            in = new java.io.FileInputStream(path);
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] b = new byte[8192];
+            int n;
+            while ((n = in.read(b)) > 0) bos.write(b, 0, n);
+            return bos.toByteArray();
+        } catch (Throwable t) {
+            return null;
+        } finally {
+            if (in != null) try { in.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private static byte[] readBytesViaSubprocess(String path) {
+        Process p = null;
+        try {
+            ProcessBuilder pb = new ProcessBuilder("sh", "-c", "cat \"$NC_SRC\"", "sh")
+                    .redirectErrorStream(false);
+            pb.environment().put("NC_SRC", path);
+            p = pb.start();
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            java.io.InputStream in = p.getInputStream();
+            byte[] b = new byte[8192];
+            int n;
+            while ((n = in.read(b)) > 0) bos.write(b, 0, n);
+            in.close();
+            int rc = p.waitFor();
+            p.destroy();
+            if (rc != 0) return null;
+            return bos.toByteArray();
+        } catch (Throwable t) {
+            if (p != null) try { p.destroy(); } catch (Throwable ignored) {}
+            return null;
         }
     }
 
@@ -302,6 +356,27 @@ public final class SignChecks {
             r.value("Original: " + fpOrDash(ProbeUtil.norm(expectedFp))
                     + "\nActual: " + joinFp(actual));
 
+            // 强检测：反射调用 getPackageArchiveInfo 不会被构建期 smali 调用点改写覆盖
+            String refNote = "";
+            try {
+                java.lang.reflect.Method m = PackageManager.class.getMethod(
+                        "getPackageArchiveInfo", String.class, int.class);
+                Object rpi = m.invoke(ctx.getPackageManager(), path, signFlags());
+                if (rpi == null) {
+                    return r.status(ProbeUtil.MISMATCH)
+                            .detail("反射调用 getPackageArchiveInfo 返回 null（调用点改写未覆盖反射路径）");
+                }
+                List<String> ractual = ProbeUtil.fingerprints((PackageInfo) rpi);
+                refNote = "\n反射路径：" + joinFp(ractual);
+                String rex = ProbeUtil.norm(expectedFp);
+                if (rex != null && !rex.isEmpty() && !matchesExpected(ractual, rex)) {
+                    return r.status(ProbeUtil.MISMATCH)
+                            .detail("反射调用 getPackageArchiveInfo 签名不一致：" + joinFp(ractual));
+                }
+            } catch (Throwable t) {
+                refNote = "\n反射路径异常：" + t.getClass().getSimpleName() + ": " + t.getMessage();
+            }
+
             String ex = ProbeUtil.norm(expectedFp);
             if (ex == null || ex.isEmpty()) {
                 return r.status(ProbeUtil.NA).detail("未提供期望指纹（" + path + "）");
@@ -313,7 +388,7 @@ public final class SignChecks {
             boolean ok = matchesExpected(actual, ex);
             return r.status(ok ? ProbeUtil.OK : ProbeUtil.MISMATCH)
                     .detail("路径：" + path + "\n签名比对："
-                            + (ok ? "一致 ✓" : "不一致 ✗"));
+                            + (ok ? "一致 ✓" : "不一致 ✗") + refNote);
         } catch (Throwable t) {
             return r.status(ProbeUtil.ERR)
                     .detail(t.getClass().getSimpleName() + ": " + t.getMessage());

@@ -804,6 +804,25 @@ public final class EnvChecks {
                     + "，加载器=" + loaderDesc(cl);
             return 0;
         }
+        // 强检测：外层类正常也可能是被换了内部 IBinder（SRPatch FakeIBinder / mRemote 包装）
+        for (Class<?> k = c; k != null && k != Object.class; k = k.getSuperclass()) {
+            try {
+                for (Field f : k.getDeclaredFields()) {
+                    if (f.getType() != android.os.IBinder.class) continue;
+                    f.setAccessible(true);
+                    Object v = f.get(pm);
+                    if (v == null) continue;
+                    String vn = v.getClass().getName();
+                    if (!"android.os.BinderProxy".equals(vn)
+                            && !"android.os.Binder".equals(vn)) {
+                        reason[0] = "内部 IBinder 字段 " + f.getName() + " 被替换为 "
+                                + vn + "（非 BinderProxy）";
+                        return 0;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
         reason[0] = "非代理 " + c.getName() + "，加载器=" + loaderDesc(cl);
         return 1;
     }

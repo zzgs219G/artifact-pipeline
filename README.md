@@ -24,6 +24,7 @@ GitHub Actions 脚本集合，按配置顺序执行构建步骤。
 | **查某个决定当时为什么这么做** | [docs/变更历史/](docs/变更历史/README.md)（4 份分卷，**按关键词 grep**） |
 | **配置项怎么填** | [docs/操作手册/配置schema.md](docs/操作手册/配置schema.md) |
 | **模块之间怎么联动** | [docs/技术专题/模块联动关系.md](docs/技术专题/模块联动关系.md) |
+| **23 项签名/完整性探针（`scripts/guard/probe/`，Java 探针 + 真机测试壳 UI）** | [scripts/guard/probe/README.md](scripts/guard/probe/README.md) → [docs/技术专题/23项探针与去签名校验对照.md](docs/技术专题/23项探针与去签名校验对照.md) | 每个探针查什么 + 去校验怎么绕/哪里不够 |
 | **去签名校验模块**（`scripts/uncheck/`，**不是加固**） | [scripts/uncheck/README.md](scripts/uncheck/README.md) |
 | **独立 Java Hook 载荷（`scripts/javahook/`，LSPlant，给云注入用）** | [scripts/javahook/README.md](scripts/javahook/README.md) |
 | **签名校验接手的缺口与补法**（native 层 / IO 重定向 / 未验证项） | [docs/操作手册/签名校验接手文档.md](docs/操作手册/签名校验接手文档.md) |

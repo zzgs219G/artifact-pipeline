@@ -200,6 +200,16 @@ public final class ProcessChecks {
                                 + "（期望 " + safe(sourceDir) + "）");
                 return r;
             }
+            String fdlink = kv.get("fdlink");
+            if (fdlink != null && !fdlink.isEmpty()
+                    && !eq(fdlink, sourceDir)
+                    && !fdlink.startsWith("readlink-failed:")) {
+                r.status(ProbeUtil.MISMATCH)
+                        .value("fdlink=" + safe(fdlink))
+                        .detail("隔离进程打开 sourceDir 的 fd 实际指向 " + safe(fdlink)
+                                + "（期望 " + safe(sourceDir) + "）— 疑似 IO 重定向");
+                return r;
+            }
             List<String> actual = new ArrayList<>();
             addIfNonEmpty(actual, kv.get("v1"));
             addIfNonEmpty(actual, kv.get("v2"));

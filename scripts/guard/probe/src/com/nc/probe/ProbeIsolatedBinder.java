@@ -93,9 +93,22 @@ public final class ProbeIsolatedBinder extends Binder {
         String v1 = "";
         String v2 = "";
         String v3 = "";
+        String fdlink = "";
         String err = "";
         try {
             path = ctx.getApplicationInfo().sourceDir;
+            android.os.ParcelFileDescriptor pfd = null;
+            try {
+                pfd = android.os.ParcelFileDescriptor.open(
+                        new File(path), android.os.ParcelFileDescriptor.MODE_READ_ONLY);
+                int fd = pfd.getFd();
+                fdlink = android.system.Os.readlink("/proc/self/fd/" + fd);
+                if (fdlink == null) fdlink = "";
+            } catch (Throwable t) {
+                fdlink = "readlink-failed:" + t.getClass().getSimpleName();
+            } finally {
+                if (pfd != null) try { pfd.close(); } catch (Throwable ignored) {}
+            }
             ProbeUtil.ApkCerts c = ProbeUtil.parseApk(path);
             if (c.v1 != null) v1 = c.v1;
             if (c.v2 != null) v2 = c.v2;
@@ -113,6 +126,7 @@ public final class ProbeIsolatedBinder extends Binder {
                     + (t.getMessage() == null ? "" : ": " + t.getMessage());
         }
         sb.append(";path=").append(sanitize(path));
+        sb.append(";fdlink=").append(sanitize(fdlink));
         sb.append(";v1=").append(v1);
         sb.append(";v2=").append(v2);
         sb.append(";v3=").append(v3);
