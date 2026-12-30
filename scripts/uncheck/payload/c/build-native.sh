@@ -48,11 +48,25 @@ if [ -z "$NDK_ROOT" ]; then
   # Termux 本地：自动探测 ~/android-ndk-*
   for cand in "$HOME"/android-ndk-*/android-ndk-* "$HOME"/android-ndk-*/android-ndk "$HOME"/android-ndk-*; do
     [ -x "$cand/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" ] && { NDK_ROOT="$cand"; break; }
+    [ -x "$cand/toolchains/llvm/prebuilt/linux-aarch64/bin/clang" ] && { NDK_ROOT="$cand"; break; }
   done
 fi
 [ -n "$NDK_ROOT" ] || { log_err "找不到 NDK，设 USIGN_NDK=<ndk 根目录>"; exit 1; }
-TC="$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
-log_info "NDK: $NDK_ROOT"
+if [ -x "$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" ]; then
+  TC="$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
+else
+  TC="$NDK_ROOT/toolchains/llvm/prebuilt/linux-aarch64/bin"
+fi
+# Termux 上没有 /usr/bin/env：NDK 的 clang 包装脚本用 #!/usr/bin/env bash，需用 bash 显式跑
+run_cc() {
+  local exe="$1"; shift
+  if head -c 2 "$exe" 2>/dev/null | grep -q '#!'; then
+    bash "$exe" "$@"
+  else
+    "$exe" "$@"
+  fi
+}
+log_info "NDK: $NDK_ROOT ($TC)"
 
 [ -f "$SRC" ] || { log_err "缺源文件: $SRC"; exit 1; }
 [ -d "$SH" ]  || { log_err "缺 shadowhook 源码: $SH"; exit 1; }
@@ -83,7 +97,7 @@ build_abi() {
     local objs=()
     for f in "${files[@]}"; do
       local o="$work/sh_$(echo "$f" | tr '/' '_').o"
-      "$TC/${cc}${api}-clang" -O2 -fPIC -c "$f" -o "$o" \
+      run_cc "$TC/${cc}${api}-clang" -O2 -fPIC -c "$f" -o "$o" \
         -I. -Iinclude -I"arch/$arch" -Icommon \
         -Ithird_party/xdl -Ithird_party/bsd -Ithird_party/lss \
         || { log_err "编译失败: $f"; exit 1; }
@@ -93,7 +107,7 @@ build_abi() {
   ) || { rm -rf "$work"; return 1; }
 
   log_info "链接 libusign ($abi) ..."
-  "$TC/${cc}${api}-clang" -O2 -shared -fPIC \
+  run_cc "$TC/${cc}${api}-clang" -O2 -shared -fPIC \
       -o "$OUT/libusign_${abi}.so" \
       "$SRC" "$work/libshadowhook.a" \
       -I"$SH/include" -llog \

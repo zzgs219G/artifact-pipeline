@@ -84,6 +84,8 @@ typedef ssize_t (*readlink_t)(const char *, char *, size_t);
 typedef ssize_t (*readlinkat_t)(int, const char *, char *, size_t);
 typedef DIR  *(*opendir_t)(const char *);
 typedef int   (*statx_t)(int, const char *, int, unsigned int, struct statx *);
+typedef int (*execve_t)(const char *, char *const [], char *const []);
+typedef int (*execv_t)(const char *, char *const []);
 
 static open_t      orig_open      = NULL;
 static open_t      orig_open64    = NULL;
@@ -103,6 +105,9 @@ static readlink_t  orig_readlink  = NULL;
 static readlinkat_t orig_readlinkat = NULL;
 static opendir_t   orig_opendir   = NULL;
 static statx_t     orig_statx     = NULL;
+static execve_t    orig_execve    = NULL;
+static execv_t     orig_execv     = NULL;
+static execv_t     orig_execvp    = NULL;
 
 // ─────────────────────────── 代理实现 ───────────────────────────
 
@@ -341,6 +346,41 @@ static DIR *proxy_opendir(const char *path) {
 #define US_SH_ERRNO_DUP  16
 #define US_SH_ERRNO_ELF  18
 
+
+/* ── exec 参数重写：子进程（如 cp base.apk）读真实包时改读 origin ── */
+static char *const *rewrite_argv(char *const argv[]) {
+    if (argv == NULL || s_apk_len == 0) return NULL;
+    static _Thread_local char *buf[64];
+    int n = 0, changed = 0;
+    while (argv[n] != NULL && n < 62) {
+        if (strcmp(argv[n], s_apk_path) == 0) {
+            buf[n] = s_rep_path;
+            changed = 1;
+        } else {
+            buf[n] = argv[n];
+        }
+        n++;
+    }
+    buf[n] = NULL;
+    return changed ? buf : NULL;
+}
+
+static int proxy_execve(const char *path, char *const argv[], char *const envp[]) {
+    if (orig_execve == NULL) { errno = ENOSYS; return -1; }
+    char *const *na = rewrite_argv(argv);
+    return orig_execve(path, na ? (char *const *)na : argv, envp);
+}
+static int proxy_execv(const char *path, char *const argv[]) {
+    if (orig_execv == NULL) { errno = ENOSYS; return -1; }
+    char *const *na = rewrite_argv(argv);
+    return orig_execv(path, na ? (char *const *)na : argv);
+}
+static int proxy_execvp(const char *file, char *const argv[]) {
+    if (orig_execvp == NULL) { errno = ENOSYS; return -1; }
+    char *const *na = rewrite_argv(argv);
+    return orig_execvp(file, na ? (char *const *)na : argv);
+}
+
 static void hook_one_opt(const char *name, void *proxy, void **orig,
                          const char *why) {
     void *stub = shadowhook_hook_sym_name("libc.so", name, proxy, orig);
@@ -429,6 +469,9 @@ static void patch_all(void) {
             // opendir 目前是纯透传（proxy_opendir 直接 return orig_opendir），
             // 挂上去只是占位，留位置给将来"拦扫 code_cache 找注入痕迹"。
             hook_one("opendir", (void *) proxy_opendir, (void **) &orig_opendir);
+            hook_one_opt("execve", (void *) proxy_execve, (void **) &orig_execve, "exec 参数重写");
+            hook_one_opt("execv",  (void *) proxy_execv,  (void **) &orig_execv,  "exec 参数重写");
+            hook_one_opt("execvp", (void *) proxy_execvp, (void **) &orig_execvp, "exec 参数重写");
         }
     }
 
