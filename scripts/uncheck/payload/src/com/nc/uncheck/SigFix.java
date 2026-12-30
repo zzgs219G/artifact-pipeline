@@ -430,7 +430,11 @@ public final class SigFix {
             // ② 释放 origin.apk 到私有目录（已存在且大小一致则复用）
             rep = new java.io.File(ctx.getCodeCacheDir(), ORIGIN_FILE);
             long expect = assetSize(ctx, ORIGIN_ASSET);
-            if (rep.isFile() && rep.length() == expect && expect > 0) {
+            long baseLen = new java.io.File(apkPath).length();
+            boolean reusable = rep.isFile() && expect > 0
+                    && (rep.length() == expect
+                        || (baseLen >= expect && rep.length() == baseLen));
+            if (reusable) {
                 Log.i(TAG, "origin.apk 已存在，复用: " + rep.length() + " B");
             } else {
                 if (rep.exists() && !rep.delete()) {
@@ -439,6 +443,7 @@ public final class SigFix {
                 extractAssetPlain(ctx, ORIGIN_ASSET, rep);
                 Log.i(TAG, "origin.apk 已释放: " + rep.length() + " B");
             }
+            alignOriginMetadata(apkPath, rep);
 
             // ③ 加载 native 库并装 hook
             //
@@ -509,6 +514,68 @@ public final class SigFix {
             }
         }
         return null;
+    }
+
+    /**
+     * 把 origin.apk 补齐到真实 base.apk 的大小并同步 mtime，用于多进程状态探测
+     * (#17)：主进程 stat(base.apk) 走 native 重定向会看到 origin 的长度/mtime，
+     * 隔离进程读真实 base；两边 File.length/lastModified 必须一致。
+     * 追加内容放在 ZIP EOCD comment 里，保持 origin 仍是合法 ZIP。
+     */
+    private static void alignOriginMetadata(String apkPath, java.io.File rep) {
+        try {
+            java.io.File src = new java.io.File(apkPath);
+            long targetLen = src.length();
+            long targetMtime = src.lastModified();
+            long curLen = rep.length();
+            if (targetLen > curLen && targetLen - curLen <= 60000) {
+                long delta = targetLen - curLen;
+                java.io.RandomAccessFile raf = new java.io.RandomAccessFile(rep, "rw");
+                try {
+                    int tail = (int) Math.min(curLen, 65557L);
+                    byte[] buf = new byte[tail];
+                    raf.seek(curLen - tail);
+                    raf.readFully(buf);
+                    int eocd = -1;
+                    for (int i = tail - 22; i >= 0; i--) {
+                        if (buf[i] == 0x50 && buf[i + 1] == 0x4b
+                                && buf[i + 2] == 0x05 && buf[i + 3] == 0x06) {
+                            eocd = i;
+                            break;
+                        }
+                    }
+                    if (eocd >= 0) {
+                        int commentLen = (buf[eocd + 20] & 0xff)
+                                | ((buf[eocd + 21] & 0xff) << 8);
+                        if (eocd + 22 + commentLen == tail) {
+                            int newComment = commentLen + (int) delta;
+                            if (newComment <= 65535) {
+                                raf.seek(curLen - tail + eocd + 20);
+                                raf.write(newComment & 0xff);
+                                raf.write((newComment >>> 8) & 0xff);
+                                raf.seek(curLen);
+                                byte[] zeros = new byte[(int) Math.min(delta, 8192L)];
+                                long left = delta;
+                                while (left > 0) {
+                                    int n = (int) Math.min(left, zeros.length);
+                                    raf.write(zeros, 0, n);
+                                    left -= n;
+                                }
+                                Log.i(TAG, "origin 已补齐到 base 大小: " + targetLen
+                                        + " (+" + delta + "B comment)");
+                            }
+                        }
+                    }
+                } finally {
+                    raf.close();
+                }
+            }
+            if (targetMtime > 0) {
+                rep.setLastModified(targetMtime);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "对齐 origin 元数据失败（不影响功能）", t);
+        }
     }
 
     /**

@@ -47,6 +47,301 @@
     return-void
 .end method
 
+.method private static alignOriginMetadata(Ljava/lang/String;Ljava/io/File;)V
+    .locals 22
+
+    move-object/from16 v0, p1
+
+    const-string v1, "SigFix"
+
+    :try_start_0
+    new-instance v2, Ljava/io/File;
+
+    move-object/from16 v3, p0
+
+    invoke-direct {v2, v3}, Ljava/io/File;-><init>(Ljava/lang/String;)V
+
+    invoke-virtual {v2}, Ljava/io/File;->length()J
+
+    move-result-wide v3
+
+    invoke-virtual {v2}, Ljava/io/File;->lastModified()J
+
+    move-result-wide v5
+
+    invoke-virtual {v0}, Ljava/io/File;->length()J
+
+    move-result-wide v7
+
+    cmp-long v2, v3, v7
+
+    if-lez v2, :cond_4
+
+    sub-long v11, v3, v7
+
+    const-wide/32 v13, 0xea60
+
+    cmp-long v2, v11, v13
+
+    if-gtz v2, :cond_4
+
+    new-instance v2, Ljava/io/RandomAccessFile;
+
+    const-string v13, "rw"
+
+    invoke-direct {v2, v0, v13}, Ljava/io/RandomAccessFile;-><init>(Ljava/io/File;Ljava/lang/String;)V
+    :try_end_0
+    .catchall {:try_start_0 .. :try_end_0} :catchall_1
+
+    const-wide/32 v13, 0x10015
+
+    :try_start_1
+    invoke-static {v7, v8, v13, v14}, Ljava/lang/Math;->min(JJ)J
+
+    move-result-wide v13
+
+    long-to-int v14, v13
+
+    new-array v13, v14, [B
+
+    const-wide/16 v15, 0x0
+
+    int-to-long v9, v14
+
+    sub-long v9, v7, v9
+
+    invoke-virtual {v2, v9, v10}, Ljava/io/RandomAccessFile;->seek(J)V
+
+    invoke-virtual {v2, v13}, Ljava/io/RandomAccessFile;->readFully([B)V
+
+    add-int/lit8 v17, v14, -0x16
+
+    :goto_0
+    if-ltz v17, :cond_1
+
+    move-wide/from16 v18, v15
+
+    aget-byte v15, v13, v17
+
+    move-wide/from16 v20, v9
+
+    const/16 v9, 0x50
+
+    if-ne v15, v9, :cond_0
+
+    add-int/lit8 v9, v17, 0x1
+
+    aget-byte v9, v13, v9
+
+    const/16 v10, 0x4b
+
+    if-ne v9, v10, :cond_0
+
+    add-int/lit8 v9, v17, 0x2
+
+    aget-byte v9, v13, v9
+
+    const/4 v10, 0x5
+
+    if-ne v9, v10, :cond_0
+
+    add-int/lit8 v9, v17, 0x3
+
+    aget-byte v9, v13, v9
+
+    const/4 v10, 0x6
+
+    if-ne v9, v10, :cond_0
+
+    move/from16 v9, v17
+
+    goto :goto_1
+
+    :cond_0
+    add-int/lit8 v17, v17, -0x1
+
+    move-wide/from16 v15, v18
+
+    move-wide/from16 v9, v20
+
+    goto :goto_0
+
+    :cond_1
+    move-wide/from16 v20, v9
+
+    move-wide/from16 v18, v15
+
+    const/16 v17, -0x1
+
+    const/4 v9, -0x1
+
+    :goto_1
+    if-ltz v9, :cond_3
+
+    add-int/lit8 v10, v9, 0x14
+
+    aget-byte v10, v13, v10
+
+    and-int/lit16 v10, v10, 0xff
+
+    add-int/lit8 v15, v9, 0x15
+
+    aget-byte v13, v13, v15
+
+    and-int/lit16 v13, v13, 0xff
+
+    shl-int/lit8 v13, v13, 0x8
+
+    or-int/2addr v10, v13
+
+    add-int/lit8 v13, v9, 0x16
+
+    add-int/2addr v13, v10
+
+    if-ne v13, v14, :cond_3
+
+    long-to-int v13, v11
+
+    add-int/2addr v10, v13
+
+    const v13, 0xffff
+
+    if-gt v10, v13, :cond_3
+
+    int-to-long v13, v9
+
+    add-long v13, v20, v13
+
+    const-wide/16 v15, 0x14
+
+    add-long/2addr v13, v15
+
+    invoke-virtual {v2, v13, v14}, Ljava/io/RandomAccessFile;->seek(J)V
+
+    and-int/lit16 v9, v10, 0xff
+
+    invoke-virtual {v2, v9}, Ljava/io/RandomAccessFile;->write(I)V
+
+    ushr-int/lit8 v9, v10, 0x8
+
+    and-int/lit16 v9, v9, 0xff
+
+    invoke-virtual {v2, v9}, Ljava/io/RandomAccessFile;->write(I)V
+
+    invoke-virtual {v2, v7, v8}, Ljava/io/RandomAccessFile;->seek(J)V
+
+    const-wide/16 v7, 0x2000
+
+    invoke-static {v11, v12, v7, v8}, Ljava/lang/Math;->min(JJ)J
+
+    move-result-wide v7
+
+    long-to-int v8, v7
+
+    new-array v7, v8, [B
+
+    move-wide v9, v11
+
+    :goto_2
+    cmp-long v13, v9, v18
+
+    if-lez v13, :cond_2
+
+    int-to-long v13, v8
+
+    invoke-static {v9, v10, v13, v14}, Ljava/lang/Math;->min(JJ)J
+
+    move-result-wide v13
+
+    long-to-int v14, v13
+
+    const/4 v13, 0x0
+
+    invoke-virtual {v2, v7, v13, v14}, Ljava/io/RandomAccessFile;->write([BII)V
+
+    int-to-long v13, v14
+
+    sub-long/2addr v9, v13
+
+    goto :goto_2
+
+    :cond_2
+    new-instance v7, Ljava/lang/StringBuilder;
+
+    invoke-direct {v7}, Ljava/lang/StringBuilder;-><init>()V
+
+    const-string v8, "origin \u5df2\u8865\u9f50\u5230 base \u5927\u5c0f: "
+
+    invoke-virtual {v7, v8}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+
+    move-result-object v7
+
+    invoke-virtual {v7, v3, v4}, Ljava/lang/StringBuilder;->append(J)Ljava/lang/StringBuilder;
+
+    move-result-object v3
+
+    const-string v4, " (+"
+
+    invoke-virtual {v3, v4}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+
+    move-result-object v3
+
+    invoke-virtual {v3, v11, v12}, Ljava/lang/StringBuilder;->append(J)Ljava/lang/StringBuilder;
+
+    move-result-object v3
+
+    const-string v4, "B comment)"
+
+    invoke-virtual {v3, v4}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+
+    move-result-object v3
+
+    invoke-virtual {v3}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+
+    move-result-object v3
+
+    invoke-static {v1, v3}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
+    :try_end_1
+    .catchall {:try_start_1 .. :try_end_1} :catchall_0
+
+    :cond_3
+    :try_start_2
+    invoke-virtual {v2}, Ljava/io/RandomAccessFile;->close()V
+
+    goto :goto_3
+
+    :catchall_0
+    move-exception v0
+
+    invoke-virtual {v2}, Ljava/io/RandomAccessFile;->close()V
+
+    throw v0
+
+    :cond_4
+    const-wide/16 v18, 0x0
+
+    :goto_3
+    cmp-long v2, v5, v18
+
+    if-lez v2, :cond_5
+
+    invoke-virtual {v0, v5, v6}, Ljava/io/File;->setLastModified(J)Z
+    :try_end_2
+    .catchall {:try_start_2 .. :try_end_2} :catchall_1
+
+    :cond_5
+    return-void
+
+    :catchall_1
+    move-exception v0
+
+    const-string v2, "\u5bf9\u9f50 origin \u5143\u6570\u636e\u5931\u8d25\uff08\u4e0d\u5f71\u54cd\u529f\u80fd\uff09"
+
+    invoke-static {v1, v2, v0}, Landroid/util/Log;->w(Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)I
+
+    return-void
+.end method
+
 .method private static assetSize(Landroid/content/Context;Ljava/lang/String;)J
     .locals 2
     .annotation system Ldalvik/annotation/Throws;
@@ -1302,143 +1597,211 @@
 .end method
 
 .method private static installNativeRedirect(Landroid/content/Context;)V
-    .locals 15
+    .locals 18
 
-    const-string v0, "nc_sigfix/origin.apk"
+    move-object/from16 v0, p0
 
-    const-string v1, "native \u91cd\u5b9a\u5411\u5df2\u751f\u6548: "
+    const-string v1, "nc_sigfix/origin.apk"
 
-    const-string v2, "native \u5e93\u5df2\u52a0\u8f7d: "
+    const-string v2, "native \u91cd\u5b9a\u5411\u5df2\u751f\u6548: "
 
-    const-string v3, "\u627e\u4e0d\u5230 native \u5e93: "
+    const-string v3, "native \u5e93\u5df2\u52a0\u8f7d: "
 
-    const-string v4, "origin.apk \u5df2\u91ca\u653e: "
+    const-string v4, "\u627e\u4e0d\u5230 native \u5e93: "
 
-    const-string v5, "origin.apk \u5df2\u5b58\u5728\uff0c\u590d\u7528: "
+    const-string v5, "origin.apk \u5df2\u91ca\u653e: "
 
-    sget-boolean v6, Lcom/nc/uncheck/SigFix;->sNativeDone:Z
+    const-string v6, "origin.apk \u5df2\u5b58\u5728\uff0c\u590d\u7528: "
 
-    const-string v7, "SigFix"
+    sget-boolean v7, Lcom/nc/uncheck/SigFix;->sNativeDone:Z
 
-    if-eqz v6, :cond_0
+    const-string v8, "SigFix"
 
-    const-string p0, "native hook \u5df2\u5b89\u88c5\uff0c\u8df3\u8fc7"
+    if-eqz v7, :cond_0
 
-    invoke-static {v7, p0}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
+    const-string v0, "native hook \u5df2\u5b89\u88c5\uff0c\u8df3\u8fc7"
+
+    invoke-static {v8, v0}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
 
     return-void
 
     :cond_0
     :try_start_0
-    invoke-static {p0}, Lcom/nc/uncheck/SigFix;->resolveApkPath(Landroid/content/Context;)Ljava/lang/String;
+    invoke-static {v0}, Lcom/nc/uncheck/SigFix;->resolveApkPath(Landroid/content/Context;)Ljava/lang/String;
 
-    move-result-object v6
+    move-result-object v7
 
-    if-nez v6, :cond_1
+    if-nez v7, :cond_1
 
-    const-string p0, "\u62ff\u4e0d\u5230\u81ea\u8eab APK \u8def\u5f84\uff0c\u8df3\u8fc7 native \u91cd\u5b9a\u5411"
+    const-string v0, "\u62ff\u4e0d\u5230\u81ea\u8eab APK \u8def\u5f84\uff0c\u8df3\u8fc7 native \u91cd\u5b9a\u5411"
 
-    invoke-static {v7, p0}, Landroid/util/Log;->w(Ljava/lang/String;Ljava/lang/String;)I
+    invoke-static {v8, v0}, Landroid/util/Log;->w(Ljava/lang/String;Ljava/lang/String;)I
 
     return-void
 
     :cond_1
-    new-instance v8, Ljava/io/File;
+    new-instance v9, Ljava/io/File;
 
-    invoke-virtual {p0}, Landroid/content/Context;->getCodeCacheDir()Ljava/io/File;
+    invoke-virtual {v0}, Landroid/content/Context;->getCodeCacheDir()Ljava/io/File;
 
-    move-result-object v9
+    move-result-object v10
 
-    const-string v10, "sigfix-origin.apk"
+    const-string v11, "sigfix-origin.apk"
 
-    invoke-direct {v8, v9, v10}, Ljava/io/File;-><init>(Ljava/io/File;Ljava/lang/String;)V
+    invoke-direct {v9, v10, v11}, Ljava/io/File;-><init>(Ljava/io/File;Ljava/lang/String;)V
 
-    invoke-static {p0, v0}, Lcom/nc/uncheck/SigFix;->assetSize(Landroid/content/Context;Ljava/lang/String;)J
+    invoke-static {v0, v1}, Lcom/nc/uncheck/SigFix;->assetSize(Landroid/content/Context;Ljava/lang/String;)J
 
-    move-result-wide v9
+    move-result-wide v10
 
-    invoke-virtual {v8}, Ljava/io/File;->isFile()Z
+    new-instance v12, Ljava/io/File;
 
-    move-result v11
+    invoke-direct {v12, v7}, Ljava/io/File;-><init>(Ljava/lang/String;)V
+
+    invoke-virtual {v12}, Ljava/io/File;->length()J
+
+    move-result-wide v12
+
+    invoke-virtual {v9}, Ljava/io/File;->isFile()Z
+
+    move-result v14
     :try_end_0
     .catchall {:try_start_0 .. :try_end_0} :catchall_0
 
-    const-string v12, " B"
+    const-string v15, " B"
 
-    if-eqz v11, :cond_2
+    if-eqz v14, :cond_3
+
+    const-wide/16 v16, 0x0
+
+    cmp-long v14, v10, v16
+
+    if-lez v14, :cond_3
 
     :try_start_1
-    invoke-virtual {v8}, Ljava/io/File;->length()J
+    invoke-virtual {v9}, Ljava/io/File;->length()J
 
-    move-result-wide v13
+    move-result-wide v16
 
-    cmp-long v11, v13, v9
+    cmp-long v14, v16, v10
 
-    if-nez v11, :cond_2
+    if-eqz v14, :cond_2
 
-    const-wide/16 v13, 0x0
+    cmp-long v14, v12, v10
 
-    cmp-long v11, v9, v13
+    if-ltz v14, :cond_3
 
-    if-lez v11, :cond_2
+    invoke-virtual {v9}, Ljava/io/File;->length()J
 
-    new-instance v0, Ljava/lang/StringBuilder;
+    move-result-wide v10
 
-    invoke-direct {v0, v5}, Ljava/lang/StringBuilder;-><init>(Ljava/lang/String;)V
+    cmp-long v14, v10, v12
 
-    invoke-virtual {v8}, Ljava/io/File;->length()J
+    if-nez v14, :cond_3
 
-    move-result-wide v4
+    :cond_2
+    new-instance v1, Ljava/lang/StringBuilder;
 
-    invoke-virtual {v0, v4, v5}, Ljava/lang/StringBuilder;->append(J)Ljava/lang/StringBuilder;
+    invoke-direct {v1, v6}, Ljava/lang/StringBuilder;-><init>(Ljava/lang/String;)V
 
-    move-result-object v0
+    invoke-virtual {v9}, Ljava/io/File;->length()J
 
-    invoke-virtual {v0, v12}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-wide v5
 
-    move-result-object v0
+    invoke-virtual {v1, v5, v6}, Ljava/lang/StringBuilder;->append(J)Ljava/lang/StringBuilder;
 
-    invoke-virtual {v0}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+    move-result-object v1
 
-    move-result-object v0
+    invoke-virtual {v1, v15}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
 
-    invoke-static {v7, v0}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
+    move-result-object v1
+
+    invoke-virtual {v1}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+
+    move-result-object v1
+
+    invoke-static {v8, v1}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
 
     goto :goto_0
 
-    :cond_2
-    invoke-virtual {v8}, Ljava/io/File;->exists()Z
-
-    move-result v5
-
-    if-eqz v5, :cond_3
-
-    invoke-virtual {v8}, Ljava/io/File;->delete()Z
-
-    move-result v5
-
-    if-nez v5, :cond_3
-
-    const-string v5, "\u65e7 origin.apk \u5220\u4e0d\u6389\uff0c\u5c1d\u8bd5\u8986\u76d6"
-
-    invoke-static {v7, v5}, Landroid/util/Log;->w(Ljava/lang/String;Ljava/lang/String;)I
-
     :cond_3
-    invoke-static {p0, v0, v8}, Lcom/nc/uncheck/SigFix;->extractAssetPlain(Landroid/content/Context;Ljava/lang/String;Ljava/io/File;)V
+    invoke-virtual {v9}, Ljava/io/File;->exists()Z
+
+    move-result v6
+
+    if-eqz v6, :cond_4
+
+    invoke-virtual {v9}, Ljava/io/File;->delete()Z
+
+    move-result v6
+
+    if-nez v6, :cond_4
+
+    const-string v6, "\u65e7 origin.apk \u5220\u4e0d\u6389\uff0c\u5c1d\u8bd5\u8986\u76d6"
+
+    invoke-static {v8, v6}, Landroid/util/Log;->w(Ljava/lang/String;Ljava/lang/String;)I
+
+    :cond_4
+    invoke-static {v0, v1, v9}, Lcom/nc/uncheck/SigFix;->extractAssetPlain(Landroid/content/Context;Ljava/lang/String;Ljava/io/File;)V
+
+    new-instance v1, Ljava/lang/StringBuilder;
+
+    invoke-direct {v1, v5}, Ljava/lang/StringBuilder;-><init>(Ljava/lang/String;)V
+
+    invoke-virtual {v9}, Ljava/io/File;->length()J
+
+    move-result-wide v5
+
+    invoke-virtual {v1, v5, v6}, Ljava/lang/StringBuilder;->append(J)Ljava/lang/StringBuilder;
+
+    move-result-object v1
+
+    invoke-virtual {v1, v15}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+
+    move-result-object v1
+
+    invoke-virtual {v1}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+
+    move-result-object v1
+
+    invoke-static {v8, v1}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
+
+    :goto_0
+    invoke-static {v7, v9}, Lcom/nc/uncheck/SigFix;->alignOriginMetadata(Ljava/lang/String;Ljava/io/File;)V
+
+    invoke-virtual {v0}, Landroid/content/Context;->getApplicationInfo()Landroid/content/pm/ApplicationInfo;
+
+    move-result-object v0
+
+    iget-object v0, v0, Landroid/content/pm/ApplicationInfo;->nativeLibraryDir:Ljava/lang/String;
+
+    new-instance v1, Ljava/io/File;
+
+    const-string v5, "libusign.so"
+
+    invoke-direct {v1, v0, v5}, Ljava/io/File;-><init>(Ljava/lang/String;Ljava/lang/String;)V
+
+    invoke-virtual {v1}, Ljava/io/File;->isFile()Z
+
+    move-result v0
+
+    if-nez v0, :cond_5
 
     new-instance v0, Ljava/lang/StringBuilder;
 
     invoke-direct {v0, v4}, Ljava/lang/StringBuilder;-><init>(Ljava/lang/String;)V
 
-    invoke-virtual {v8}, Ljava/io/File;->length()J
+    invoke-virtual {v1}, Ljava/io/File;->getAbsolutePath()Ljava/lang/String;
 
-    move-result-wide v4
+    move-result-object v1
 
-    invoke-virtual {v0, v4, v5}, Ljava/lang/StringBuilder;->append(J)Ljava/lang/StringBuilder;
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
 
     move-result-object v0
 
-    invoke-virtual {v0, v12}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    const-string v1, "\uff08\u8be5 ABI \u672a\u6295\u653e\uff1f\uff09\uff0c\u8df3\u8fc7 native \u91cd\u5b9a\u5411"
+
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
 
     move-result-object v0
 
@@ -1446,139 +1809,96 @@
 
     move-result-object v0
 
-    invoke-static {v7, v0}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
-
-    :goto_0
-    invoke-virtual {p0}, Landroid/content/Context;->getApplicationInfo()Landroid/content/pm/ApplicationInfo;
-
-    move-result-object p0
-
-    iget-object p0, p0, Landroid/content/pm/ApplicationInfo;->nativeLibraryDir:Ljava/lang/String;
-
-    new-instance v0, Ljava/io/File;
-
-    const-string v4, "libusign.so"
-
-    invoke-direct {v0, p0, v4}, Ljava/io/File;-><init>(Ljava/lang/String;Ljava/lang/String;)V
-
-    invoke-virtual {v0}, Ljava/io/File;->isFile()Z
-
-    move-result p0
-
-    if-nez p0, :cond_4
-
-    new-instance p0, Ljava/lang/StringBuilder;
-
-    invoke-direct {p0, v3}, Ljava/lang/StringBuilder;-><init>(Ljava/lang/String;)V
-
-    invoke-virtual {v0}, Ljava/io/File;->getAbsolutePath()Ljava/lang/String;
-
-    move-result-object v0
-
-    invoke-virtual {p0, v0}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
-
-    move-result-object p0
-
-    const-string v0, "\uff08\u8be5 ABI \u672a\u6295\u653e\uff1f\uff09\uff0c\u8df3\u8fc7 native \u91cd\u5b9a\u5411"
-
-    invoke-virtual {p0, v0}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
-
-    move-result-object p0
-
-    invoke-virtual {p0}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
-
-    move-result-object p0
-
-    invoke-static {v7, p0}, Landroid/util/Log;->w(Ljava/lang/String;Ljava/lang/String;)I
-
-    return-void
-
-    :cond_4
-    invoke-virtual {v0}, Ljava/io/File;->getAbsolutePath()Ljava/lang/String;
-
-    move-result-object p0
-
-    invoke-static {p0}, Ljava/lang/System;->load(Ljava/lang/String;)V
-
-    new-instance p0, Ljava/lang/StringBuilder;
-
-    invoke-direct {p0, v2}, Ljava/lang/StringBuilder;-><init>(Ljava/lang/String;)V
-
-    invoke-virtual {v0}, Ljava/io/File;->getAbsolutePath()Ljava/lang/String;
-
-    move-result-object v0
-
-    invoke-virtual {p0, v0}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
-
-    move-result-object p0
-
-    invoke-virtual {p0}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
-
-    move-result-object p0
-
-    invoke-static {v7, p0}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
-
-    invoke-virtual {v8}, Ljava/io/File;->getAbsolutePath()Ljava/lang/String;
-
-    move-result-object p0
-
-    sget v0, Lcom/nc/uncheck/SigFix;->sHookLevel:I
-
-    invoke-static {v6, p0, v0}, Lcom/nc/uncheck/SigFix;->nativeHookApkPath(Ljava/lang/String;Ljava/lang/String;I)Z
-
-    move-result p0
-
-    if-eqz p0, :cond_5
-
-    const/4 p0, 0x1
-
-    sput-boolean p0, Lcom/nc/uncheck/SigFix;->sNativeDone:Z
-
-    new-instance p0, Ljava/lang/StringBuilder;
-
-    invoke-direct {p0, v1}, Ljava/lang/StringBuilder;-><init>(Ljava/lang/String;)V
-
-    invoke-virtual {p0, v6}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
-
-    move-result-object p0
-
-    const-string v0, " -> "
-
-    invoke-virtual {p0, v0}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
-
-    move-result-object p0
-
-    invoke-virtual {v8}, Ljava/io/File;->getAbsolutePath()Ljava/lang/String;
-
-    move-result-object v0
-
-    invoke-virtual {p0, v0}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
-
-    move-result-object p0
-
-    invoke-virtual {p0}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
-
-    move-result-object p0
-
-    invoke-static {v7, p0}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
+    invoke-static {v8, v0}, Landroid/util/Log;->w(Ljava/lang/String;Ljava/lang/String;)I
 
     return-void
 
     :cond_5
-    const-string p0, "native \u91cd\u5b9a\u5411\u8fd4\u56de\u5931\u8d25\uff08\u53bb\u6821\u9a8c\u4ec5\u5269 Java \u5c42\u751f\u6548\uff09"
+    invoke-virtual {v1}, Ljava/io/File;->getAbsolutePath()Ljava/lang/String;
 
-    invoke-static {v7, p0}, Landroid/util/Log;->e(Ljava/lang/String;Ljava/lang/String;)I
+    move-result-object v0
+
+    invoke-static {v0}, Ljava/lang/System;->load(Ljava/lang/String;)V
+
+    new-instance v0, Ljava/lang/StringBuilder;
+
+    invoke-direct {v0, v3}, Ljava/lang/StringBuilder;-><init>(Ljava/lang/String;)V
+
+    invoke-virtual {v1}, Ljava/io/File;->getAbsolutePath()Ljava/lang/String;
+
+    move-result-object v1
+
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+
+    move-result-object v0
+
+    invoke-virtual {v0}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+
+    move-result-object v0
+
+    invoke-static {v8, v0}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
+
+    invoke-virtual {v9}, Ljava/io/File;->getAbsolutePath()Ljava/lang/String;
+
+    move-result-object v0
+
+    sget v1, Lcom/nc/uncheck/SigFix;->sHookLevel:I
+
+    invoke-static {v7, v0, v1}, Lcom/nc/uncheck/SigFix;->nativeHookApkPath(Ljava/lang/String;Ljava/lang/String;I)Z
+
+    move-result v0
+
+    if-eqz v0, :cond_6
+
+    const/4 v0, 0x1
+
+    sput-boolean v0, Lcom/nc/uncheck/SigFix;->sNativeDone:Z
+
+    new-instance v0, Ljava/lang/StringBuilder;
+
+    invoke-direct {v0, v2}, Ljava/lang/StringBuilder;-><init>(Ljava/lang/String;)V
+
+    invoke-virtual {v0, v7}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+
+    move-result-object v0
+
+    const-string v1, " -> "
+
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+
+    move-result-object v0
+
+    invoke-virtual {v9}, Ljava/io/File;->getAbsolutePath()Ljava/lang/String;
+
+    move-result-object v1
+
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+
+    move-result-object v0
+
+    invoke-virtual {v0}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+
+    move-result-object v0
+
+    invoke-static {v8, v0}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
+
+    return-void
+
+    :cond_6
+    const-string v0, "native \u91cd\u5b9a\u5411\u8fd4\u56de\u5931\u8d25\uff08\u53bb\u6821\u9a8c\u4ec5\u5269 Java \u5c42\u751f\u6548\uff09"
+
+    invoke-static {v8, v0}, Landroid/util/Log;->e(Ljava/lang/String;Ljava/lang/String;)I
     :try_end_1
     .catchall {:try_start_1 .. :try_end_1} :catchall_0
 
     return-void
 
     :catchall_0
-    move-exception p0
+    move-exception v0
 
-    const-string v0, "native \u91cd\u5b9a\u5411\u5b89\u88c5\u5931\u8d25\uff08\u4ec5 Java \u5c42\u751f\u6548\uff09"
+    const-string v1, "native \u91cd\u5b9a\u5411\u5b89\u88c5\u5931\u8d25\uff08\u4ec5 Java \u5c42\u751f\u6548\uff09"
 
-    invoke-static {v7, v0, p0}, Landroid/util/Log;->e(Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)I
+    invoke-static {v8, v1, v0}, Landroid/util/Log;->e(Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)I
 
     return-void
 .end method
