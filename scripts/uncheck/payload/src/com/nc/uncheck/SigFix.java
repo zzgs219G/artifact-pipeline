@@ -624,7 +624,36 @@ public final class SigFix {
             while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
             byte[] manifest = bos.toByteArray();
             if (manifest.length == 0) return;
-            long crc = crc32(manifest);
+            java.util.HashMap<String, byte[]> repl = new java.util.HashMap<>();
+            repl.put("AndroidManifest.xml", manifest);
+            java.util.zip.CRC32 markerCrc = new java.util.zip.CRC32();
+            markerCrc.update(manifest);
+            // 被 DexArchivePatch 改写的原始 dex（jian_box 注入 origin_dex_<name>.bin）
+            try {
+                String[] assets = ctx.getAssets().list("nc_sigfix");
+                if (assets != null) {
+                    for (String an : assets) {
+                        if (an == null) continue;
+                        if (!an.startsWith("origin_dex_") || !an.endsWith(".bin")) continue;
+                        String dexName = an.substring("origin_dex_".length(),
+                                an.length() - ".bin".length());
+                        if (dexName.isEmpty()) continue;
+                        java.io.InputStream din = ctx.getAssets().open(
+                                "nc_sigfix/" + an);
+                        try {
+                            java.io.ByteArrayOutputStream dbos = new java.io.ByteArrayOutputStream();
+                            while ((n = din.read(buf)) > 0) dbos.write(buf, 0, n);
+                            byte[] db = dbos.toByteArray();
+                            repl.put(dexName, db);
+                            markerCrc.update(db);
+                        } finally {
+                            try { din.close(); } catch (Throwable ignored) {}
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            long crc = markerCrc.getValue();
             java.io.File mark = new java.io.File(rep.getParentFile(), ORIGIN_MANIFEST_MARK);
             if (mark.isFile() && Long.toString(crc).equals(readSmallText(mark))) {
                 return;
@@ -633,7 +662,7 @@ public final class SigFix {
             java.io.File tmp = java.io.File.createTempFile("nc_origin_m0_", ".apk",
                     rep.getParentFile());
             try {
-                rebuildZipWithManifest(rep, tmp, manifest);
+                rebuildZipWithManifest(rep, tmp, repl);
                 if (sigBlock != null && sigBlock.length > 0) {
                     injectApkSigningBlock(tmp, sigBlock);
                 }
@@ -756,9 +785,9 @@ public final class SigFix {
         }
     }
 
-    /** 重新打包 ZIP，保留各条目压缩方式，并替换 AndroidManifest.xml。 */
+    /** 重新打包 ZIP，保留各条目压缩方式，并按 replacements 替换指定条目。 */
     private static void rebuildZipWithManifest(java.io.File src, java.io.File dst,
-                                               byte[] manifest) throws Throwable {
+                                               java.util.HashMap<String, byte[]> repl) throws Throwable {
         java.util.zip.ZipFile zf = new java.util.zip.ZipFile(src);
         CountingOutputStream counter = null;
         java.util.zip.ZipOutputStream zos = null;
@@ -770,8 +799,9 @@ public final class SigFix {
                 java.util.zip.ZipEntry e = en.nextElement();
                 String name = e.getName();
                 byte[] data;
-                if ("AndroidManifest.xml".equals(name)) {
-                    data = manifest;
+                byte[] repData = repl.get(name);
+                if (repData != null) {
+                    data = repData;
                 } else {
                     java.io.InputStream ein = zf.getInputStream(e);
                     try {
