@@ -47,7 +47,8 @@ with zipfile.ZipFile(base) as zin, zipfile.ZipFile(out, 'w', allowZip64=True) as
     for item in zin.infolist():
         zout.writestr(item, zin.read(item.filename))
     zi = zipfile.ZipInfo('classes.dex')
-    zi.compress_type = zipfile.ZIP_STORED
+    # classes.dex 用 DEFLATED：ART 支持压缩 dex，能显著减小测试 APK 体积
+    zi.compress_type = zipfile.ZIP_DEFLATED
     with open(dex, 'rb') as f:
         zout.writestr(zi, f.read())
 PY

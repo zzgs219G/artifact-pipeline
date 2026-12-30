@@ -218,8 +218,9 @@ def rebuild_apk(src_apk, dst_apk, replace_entries):
                 if name in names:
                     continue
                 zi = zipfile.ZipInfo(name)
-                # origin.apk / .so 用 STORED：体积大且运行时需要随机访问
-                if name.endswith('.apk') or name.endswith('.so'):
+                # origin.apk 用 STORED（zip-reuse 依赖其完整数据区）；
+                # .so 可以 DEFLATED：extractNativeLibs=true 时系统会解压到 nativeLibraryDir。
+                if name.endswith('.apk'):
                     zi.compress_type = zipfile.ZIP_STORED
                 else:
                     zi.compress_type = zipfile.ZIP_DEFLATED
