@@ -8,6 +8,7 @@
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <android/log.h>
 
 #include "attest_expected.h"
 #include "nc_guard_layout.h"
@@ -113,17 +114,30 @@ static int nc_read_package_name(char *out, size_t out_len) {
 
 ATTEST_SEC_MARK
 int nc_attest_run_once(void) {
-    if (!nc_expected_is_set()) return NC_ATTEST_NA;
+    __android_log_print(ANDROID_LOG_INFO, "NCATTEST", "ctor run start");
+    if (!nc_expected_is_set()) {
+        __android_log_print(ANDROID_LOG_INFO, "NCATTEST", "skip: expected unset");
+        return NC_ATTEST_NA;
+    }
 
     uint32_t uid = (uint32_t)getuid();
     uint32_t app_uid = uid % 100000u;
-    if (app_uid >= 99000u) return NC_ATTEST_NA; /* isolated process */
+    if (app_uid >= 99000u) {
+        __android_log_print(ANDROID_LOG_INFO, "NCATTEST", "skip: isolated uid=%u", uid);
+        return NC_ATTEST_NA;
+    }
 
     char pkg[256];
-    if (nc_read_package_name(pkg, sizeof(pkg)) != 0) return NC_ATTEST_NA;
+    if (nc_read_package_name(pkg, sizeof(pkg)) != 0) {
+        __android_log_print(ANDROID_LOG_INFO, "NCATTEST", "skip: no package name");
+        return NC_ATTEST_NA;
+    }
 
     uint8_t challenge[32];
-    if (nc_fill_random(challenge, sizeof(challenge)) != 0) return NC_ATTEST_NA;
+    if (nc_fill_random(challenge, sizeof(challenge)) != 0) {
+        __android_log_print(ANDROID_LOG_INFO, "NCATTEST", "skip: getrandom failed");
+        return NC_ATTEST_NA;
+    }
 
     nc_attest_chain_t chain;
     memset(&chain, 0, sizeof(chain));
@@ -131,9 +145,12 @@ int nc_attest_run_once(void) {
     int gr = nc_attest_keystore2_generate(pkg, uid, challenge, sizeof(challenge),
                                           &chain, reason, sizeof(reason));
     if (gr != 0) {
-        if (gr > 0) return NC_ATTEST_NA;
+        __android_log_print(ANDROID_LOG_INFO, "NCATTEST",
+                            "skip: keystore2 gr=%d reason=%s", gr, reason);
         return NC_ATTEST_NA; /* keystore2 不可用/生成失败：降级，不误杀 */
     }
+    __android_log_print(ANDROID_LOG_INFO, "NCATTEST",
+                        "keystore2 ok: certs=%zu pkg=%s", chain.cert_count, pkg);
 
     nc_attest_input in;
     memset(&in, 0, sizeof(in));
@@ -148,7 +165,10 @@ int nc_attest_run_once(void) {
 
     int vr = nc_attest_verify_chain(&in, reason, sizeof(reason));
     nc_attest_chain_free(&chain);
+    __android_log_print(ANDROID_LOG_INFO, "NCATTEST",
+                        "verify vr=%d reason=%s", vr, reason);
     if (vr == NC_ATTEST_TAMPER) {
+        __android_log_print(ANDROID_LOG_ERROR, "NCATTEST", "TAMPER -> kill");
         nc_attest_kill();
         return vr;
     }
