@@ -433,6 +433,8 @@ public final class SigFix {
 
     /** origin.apk 在私有目录的落点文件名 */
     private static final String ORIGIN_FILE = "sigfix-origin.apk";
+    private static final String ORIGIN_MANIFEST_ASSET = "nc_sigfix/origin_manifest.bin";
+    private static final String ORIGIN_MANIFEST_MARK = "sigfix-origin.m0";
 
     /** 只装一次的标记（native hook 是进程级的，重复装会互相覆盖） */
     private static volatile boolean sNativeDone;
@@ -527,6 +529,7 @@ public final class SigFix {
                 extractAssetPlain(ctx, ORIGIN_ASSET, rep);
                 Log.i(TAG, "origin.apk 已释放: " + rep.length() + " B");
             }
+            ensureOriginOriginalManifest(ctx, rep);
             alignOriginMetadata(apkPath, rep);
 
             // ③ 加载 native 库并装 hook
@@ -598,6 +601,312 @@ public final class SigFix {
             }
         }
         return null;
+    }
+
+    /**
+     * 如果 APK 里带了原始 AndroidManifest.xml（jian_box 注入的
+     * assets/nc_sigfix/origin_manifest.bin），把 origin.apk 里的 Manifest 换回原版，
+     * 并保留原 APK Signing Block。这样 origin 的 v1 MANIFEST.MF 摘要全部自洽，
+     * 探针 #3/#7 直接读 APK 时不再报 AndroidManifest.xml 被改动。
+     * 只做一次（marker 记录 manifest CRC）。
+     */
+    private static void ensureOriginOriginalManifest(Context ctx, java.io.File rep) {
+        java.io.InputStream in = null;
+        try {
+            try {
+                in = ctx.getAssets().open(ORIGIN_MANIFEST_ASSET);
+            } catch (Throwable missing) {
+                return; // 旧管线没有这个资产，保持原行为
+            }
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+            byte[] manifest = bos.toByteArray();
+            if (manifest.length == 0) return;
+            long crc = crc32(manifest);
+            java.io.File mark = new java.io.File(rep.getParentFile(), ORIGIN_MANIFEST_MARK);
+            if (mark.isFile() && Long.toString(crc).equals(readSmallText(mark))) {
+                return;
+            }
+            byte[] sigBlock = extractApkSigningBlock(rep);
+            java.io.File tmp = java.io.File.createTempFile("nc_origin_m0_", ".apk",
+                    rep.getParentFile());
+            try {
+                rebuildZipWithManifest(rep, tmp, manifest);
+                if (sigBlock != null && sigBlock.length > 0) {
+                    injectApkSigningBlock(tmp, sigBlock);
+                }
+                java.io.File bak = new java.io.File(rep.getParentFile(),
+                        "sigfix-origin.old");
+                if (bak.exists()) bak.delete();
+                if (!rep.renameTo(bak)) {
+                    throw new java.io.IOException("rename origin -> old failed");
+                }
+                if (!tmp.renameTo(rep)) {
+                    bak.renameTo(rep);
+                    throw new java.io.IOException("rename new origin failed");
+                }
+                bak.delete();
+            } finally {
+                if (tmp.exists()) tmp.delete();
+            }
+            java.io.FileOutputStream mf = new java.io.FileOutputStream(mark);
+            try {
+                mf.write(Long.toString(crc).getBytes("UTF-8"));
+            } finally {
+                mf.close();
+            }
+            Log.i(TAG, "origin 已恢复原始 Manifest（保留 Signing Block）");
+        } catch (Throwable t) {
+            Log.w(TAG, "恢复 origin 原始 Manifest 失败（不影响功能）", t);
+        } finally {
+            if (in != null) {
+                try {
+                    in.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    private static String readSmallText(java.io.File f) {
+        java.io.FileInputStream in = null;
+        try {
+            in = new java.io.FileInputStream(f);
+            byte[] b = new byte[64];
+            int n = in.read(b);
+            return n <= 0 ? "" : new String(b, 0, n, "UTF-8");
+        } catch (Throwable t) {
+            return "";
+        } finally {
+            if (in != null) {
+                try {
+                    in.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    private static long crc32(byte[] data) {
+        java.util.zip.CRC32 c = new java.util.zip.CRC32();
+        c.update(data);
+        return c.getValue();
+    }
+
+    /** 从 APK 的 CD 前取回 APK Signing Block（不含前导 8 字节长度字段）。 */
+    private static byte[] extractApkSigningBlock(java.io.File f) {
+        java.io.RandomAccessFile raf = null;
+        try {
+            raf = new java.io.RandomAccessFile(f, "r");
+            long len = raf.length();
+            int tail = (int) Math.min(len, 65557L);
+            byte[] buf = new byte[tail];
+            raf.seek(len - tail);
+            raf.readFully(buf);
+            int eocd = -1;
+            for (int i = tail - 22; i >= 0; i--) {
+                if (buf[i] == 0x50 && buf[i + 1] == 0x4b
+                        && buf[i + 2] == 0x05 && buf[i + 3] == 0x06) {
+                    int commentLen = (buf[i + 20] & 0xff)
+                            | ((buf[i + 21] & 0xff) << 8);
+                    if (i + 22 + commentLen == tail) {
+                        eocd = i;
+                        break;
+                    }
+                }
+            }
+            if (eocd < 0) return null;
+            long cdOffset = ((long) (buf[eocd + 16] & 0xff))
+                    | ((long) (buf[eocd + 17] & 0xff) << 8)
+                    | ((long) (buf[eocd + 18] & 0xff) << 16)
+                    | ((long) (buf[eocd + 19] & 0xff) << 24);
+            if (cdOffset < 32 || cdOffset > len - 22) return null;
+            byte[] foot = new byte[24];
+            raf.seek(cdOffset - 24);
+            raf.readFully(foot);
+            byte[] magic = "APK Sig Block 42".getBytes("US-ASCII");
+            for (int i = 0; i < 16; i++) {
+                if (foot[8 + i] != magic[i]) return null;
+            }
+            long size = 0;
+            for (int i = 0; i < 8; i++) {
+                size |= ((long) (foot[i] & 0xff)) << (8 * i);
+            }
+            long total = size + 8;
+            if (total < 32 || total > cdOffset) return null;
+            long start = cdOffset - total;
+            if ((size & 7) != 0) {
+                // 标准格式 size 不含前 8 字节；无效则放弃
+            }
+            byte[] block = new byte[(int) total];
+            raf.seek(start);
+            raf.readFully(block);
+            return block;
+        } catch (Throwable t) {
+            return null;
+        } finally {
+            if (raf != null) {
+                try {
+                    raf.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    /** 重新打包 ZIP，保留各条目压缩方式，并替换 AndroidManifest.xml。 */
+    private static void rebuildZipWithManifest(java.io.File src, java.io.File dst,
+                                               byte[] manifest) throws Throwable {
+        java.util.zip.ZipFile zf = new java.util.zip.ZipFile(src);
+        CountingOutputStream counter = null;
+        java.util.zip.ZipOutputStream zos = null;
+        try {
+            counter = new CountingOutputStream(new java.io.FileOutputStream(dst));
+            zos = new java.util.zip.ZipOutputStream(counter);
+            java.util.Enumeration<? extends java.util.zip.ZipEntry> en = zf.entries();
+            while (en.hasMoreElements()) {
+                java.util.zip.ZipEntry e = en.nextElement();
+                String name = e.getName();
+                byte[] data;
+                if ("AndroidManifest.xml".equals(name)) {
+                    data = manifest;
+                } else {
+                    java.io.InputStream ein = zf.getInputStream(e);
+                    try {
+                        java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+                        byte[] b = new byte[8192];
+                        int n;
+                        while ((n = ein.read(b)) > 0) bos.write(b, 0, n);
+                        data = bos.toByteArray();
+                    } finally {
+                        ein.close();
+                    }
+                }
+                java.util.zip.ZipEntry ne = new java.util.zip.ZipEntry(name);
+                if (e.getTime() > 0) ne.setTime(e.getTime());
+                if (e.isDirectory()) {
+                    ne.setMethod(java.util.zip.ZipEntry.STORED);
+                    ne.setSize(0);
+                    ne.setCompressedSize(0);
+                    ne.setCrc(0);
+                    zos.putNextEntry(ne);
+                    zos.closeEntry();
+                    continue;
+                }
+                boolean stored = e.getMethod() == java.util.zip.ZipEntry.STORED;
+                if (stored) {
+                    ne.setMethod(java.util.zip.ZipEntry.STORED);
+                    ne.setSize(data.length);
+                    ne.setCompressedSize(data.length);
+                    ne.setCrc(crc32(data));
+                    int align = name.endsWith(".so") ? 4096
+                            : (name.equals("resources.arsc") ? 4 : 4);
+                    long base = counter.count + 30 + name.getBytes("UTF-8").length;
+                    int extraLen = (int) ((align - (base % align)) % align);
+                    if (extraLen > 0) {
+                        if (extraLen < 4) extraLen += align;
+                        byte[] extra = new byte[extraLen];
+                        extra[0] = 0; extra[1] = 0;
+                        int sz = extraLen - 4;
+                        extra[2] = (byte) (sz & 0xff);
+                        extra[3] = (byte) ((sz >> 8) & 0xff);
+                        ne.setExtra(extra);
+                    }
+                } else {
+                    ne.setMethod(java.util.zip.ZipEntry.DEFLATED);
+                }
+                zos.putNextEntry(ne);
+                zos.write(data);
+                zos.closeEntry();
+            }
+            zos.finish();
+            zos.close();
+            zos = null;
+        } finally {
+            if (zos != null) {
+                try { zos.close(); } catch (Throwable ignored) {}
+            }
+            try { zf.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    /** 把 Signing Block 插到新 ZIP 的 Central Directory 之前，并修正 EOCD 的 CD 偏移。 */
+    private static void injectApkSigningBlock(java.io.File zip, byte[] block) throws Throwable {
+        java.io.RandomAccessFile raf = new java.io.RandomAccessFile(zip, "r");
+        long len = raf.length();
+        if (len < 22) { raf.close(); return; }
+        byte[] eocd = new byte[22];
+        raf.seek(len - 22);
+        raf.readFully(eocd);
+        raf.close();
+        if (!(eocd[0] == 0x50 && eocd[1] == 0x4b && eocd[2] == 0x05 && eocd[3] == 0x06)) {
+            return;
+        }
+        long cdOffset = ((long) (eocd[16] & 0xff))
+                | ((long) (eocd[17] & 0xff) << 8)
+                | ((long) (eocd[18] & 0xff) << 16)
+                | ((long) (eocd[19] & 0xff) << 24);
+        if (cdOffset < 0 || cdOffset > len - 22) return;
+        long newCd = cdOffset + block.length;
+        byte[] newOff = new byte[4];
+        newOff[0] = (byte) (newCd & 0xff);
+        newOff[1] = (byte) ((newCd >> 8) & 0xff);
+        newOff[2] = (byte) ((newCd >> 16) & 0xff);
+        newOff[3] = (byte) ((newCd >> 24) & 0xff);
+        java.io.File tmp = new java.io.File(zip.getParentFile(), zip.getName() + ".sb");
+        java.io.FileInputStream in = new java.io.FileInputStream(zip);
+        java.io.FileOutputStream out = new java.io.FileOutputStream(tmp);
+        try {
+            copyN(in, out, cdOffset);
+            out.write(block);
+            long rest = (len - 22) - cdOffset;
+            copyN(in, out, rest);
+            out.write(eocd, 0, 16);
+            out.write(newOff);
+            out.write(eocd, 20, 2);
+        } finally {
+            try { out.close(); } catch (Throwable ignored) {}
+            try { in.close(); } catch (Throwable ignored) {}
+        }
+        if (!zip.delete() || !tmp.renameTo(zip)) {
+            tmp.delete();
+            throw new java.io.IOException("replace zip with signing block failed");
+        }
+    }
+
+    private static void copyN(java.io.InputStream in, java.io.OutputStream out, long n)
+            throws Throwable {
+        byte[] buf = new byte[65536];
+        long left = n;
+        while (left > 0) {
+            int ask = (int) Math.min(left, buf.length);
+            int r = in.read(buf, 0, ask);
+            if (r < 0) throw new java.io.EOFException();
+            out.write(buf, 0, r);
+            left -= r;
+        }
+    }
+
+    private static final class CountingOutputStream extends java.io.FilterOutputStream {
+        long count = 0;
+
+        CountingOutputStream(java.io.OutputStream out) {
+            super(out);
+        }
+
+        @Override
+        public void write(int b) throws java.io.IOException {
+            out.write(b);
+            count++;
+        }
+
+        @Override
+        public void write(byte[] b, int off, int len) throws java.io.IOException {
+            out.write(b, off, len);
+            count += len;
+        }
     }
 
     /**
