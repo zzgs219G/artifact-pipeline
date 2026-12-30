@@ -193,7 +193,7 @@ public class SigFixApp extends Application {
         //    改成 Application.attach(Context) 后：它只设置 mBase/mLoadedApk 等
         //    必要字段，不标记"已 attach"，原类再调 super.attachBaseContext 就正常。
         Application app = (Application) cls.getDeclaredConstructor().newInstance();
-        attachContext(app, base);
+        boolean attached = attachContext(app, base);
         mOriginal = app;
         sOriginalApp = targetName;
         try {
@@ -204,24 +204,17 @@ public class SigFixApp extends Application {
         } catch (Throwable ignored) {
         }
 
-        // ⚠️ 先把原实例的 mBase 清零，再让它跑 attachBaseContext。
-        //
-        // 实测（简盒 v2.1.2 / Android 17）：Application.attach(Context) 内部会
-        // 调 attachBaseContext 并标记"已设置"，之后原类自己的
-        // attachBaseContext 里再调 super.attachBaseContext() 就抛
-        //   IllegalStateException: Base context already set
-        // （ContextWrapper.attachBaseContext 有 mBase != null 的断言）。
-        //
-        // 清零 mBase 后，原类的 super 调用就能正常执行，
-        // 它在 attachBaseContext 里的初始化逻辑（dex 加载 / SP 读取等）才不会丢。
-        clearBaseContext(app);
-
-        // 让原 Application 跑它自己的 attachBaseContext（尊重其 override）
-        try {
-            invokeAttachBaseContext(app, base);
-            Log.i(TAG, "已调用原 Application.attachBaseContext");
-        } catch (Throwable t) {
-            Log.w(TAG, "调用原 Application.attachBaseContext 失败（其内部初始化可能缺失）", t);
+        // attachContext 成功意味着 Application.attach(Context) 已经虚分派调用
+        // 过一次原类自己的 attachBaseContext；不能清零 mBase 再调第二次（会重复初始化
+        // MultiDex/SP 等）。只有兜底路径（attach 反射失败）才手动补调一次。
+        if (!attached) {
+            clearBaseContext(app);
+            try {
+                invokeAttachBaseContext(app, base);
+                Log.i(TAG, "已补调原 Application.attachBaseContext");
+            } catch (Throwable t) {
+                Log.w(TAG, "调用原 Application.attachBaseContext 失败（其内部初始化可能缺失）", t);
+            }
         }
 
         // 替换 ActivityThread.mInitialApplication —— 让系统认为原实例才是真的
@@ -296,13 +289,13 @@ public class SigFixApp extends Application {
         }
     }
 
-    /** 退回路径：用反射调 Application.attach(Context)，给新实例装 Context。 */
-    private void attachContext(Application app, Context base) {
+    /** 用反射调 Application.attach(Context)，成功返回 true；失败退回手写 mBase 并返回 false。 */
+    private boolean attachContext(Application app, Context base) {
         try {
             Method m = Application.class.getDeclaredMethod("attach", Context.class);
             m.setAccessible(true);
             m.invoke(app, base);
-            return;
+            return true;
         } catch (Throwable ignored) {
         }
         try {
@@ -314,6 +307,7 @@ public class SigFixApp extends Application {
         } catch (Throwable t) {
             Log.w(TAG, "给原 Application 设置 Context 失败", t);
         }
+        return false;
     }
 
     /** 调原 Application.attachBaseContext(base)，尊重它的 override。 */
