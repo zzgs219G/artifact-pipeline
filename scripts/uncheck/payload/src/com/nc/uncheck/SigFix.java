@@ -100,6 +100,27 @@ public final class SigFix {
             return;
         }
 
+        // 隔离进程：私有 code_cache 不可写，不能释放 payload.dex/origin.apk。
+        // 只需 native 重定向（origin 放 memfd）即可让纯 Java 解析读到原签名块。
+        boolean isolated = false;
+        try {
+            isolated = android.os.Process.isIsolated();
+        } catch (Throwable ignored) {
+        }
+        if (isolated) {
+            try {
+                readCertFromConfig(ctx); // 顺带读 hookLevel；失败用默认
+            } catch (Throwable ignored) {
+            }
+            try {
+                installNativeRedirectMemfd(ctx);
+                sDone = true;
+            } catch (Throwable t) {
+                Log.e(TAG, "隔离进程 native 重定向失败", t);
+            }
+            return;
+        }
+
         if (CERT_B64 == null || CERT_B64.isEmpty()) {
             CERT_B64 = readCertFromConfig(ctx);
         }
@@ -413,6 +434,50 @@ public final class SigFix {
      * 任何一步失败都只记日志：App 照常启动，只是这条路径没绕过。
      * 绝不能让 native 层的问题把 App 搞崩。
      */
+    /** 隔离进程用：把 origin.apk 放进 memfd，native hook 重定向到 /proc/self/fd/N。 */
+    private static void installNativeRedirectMemfd(Context ctx) {
+        String apkPath = resolveApkPath(ctx);
+        if (apkPath == null) {
+            Log.w(TAG, "隔离进程拿不到 APK 路径，跳过");
+            return;
+        }
+        byte[] origin;
+        try {
+            origin = readAssetBytes(ctx, ORIGIN_ASSET);
+        } catch (Throwable t) {
+            Log.w(TAG, "隔离进程读取 origin 资产失败", t);
+            return;
+        }
+        if (origin == null || origin.length == 0) return;
+        try {
+            String libDir = ctx.getApplicationInfo() == null ? null
+                    : ctx.getApplicationInfo().nativeLibraryDir;
+            if (libDir == null) {
+                Log.w(TAG, "隔离进程 nativeLibraryDir 为空");
+                return;
+            }
+            System.load(new java.io.File(libDir, "libusign.so").getAbsolutePath());
+        } catch (Throwable t) {
+            Log.w(TAG, "隔离进程加载 libusign.so 失败", t);
+            return;
+        }
+        boolean ok = nativeHookApkPathMemfd(apkPath, origin, sHookLevel);
+        Log.i(TAG, "隔离进程 native 重定向(memfd) " + (ok ? "成功" : "失败"));
+    }
+
+    private static byte[] readAssetBytes(Context ctx, String name) throws Throwable {
+        java.io.InputStream in = ctx.getAssets().open(name);
+        try {
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+            return bos.toByteArray();
+        } finally {
+            in.close();
+        }
+    }
+
     private static void installNativeRedirect(Context ctx) {
         if (sNativeDone) {
             Log.i(TAG, "native hook 已安装，跳过");
@@ -607,6 +672,7 @@ public final class SigFix {
 
     /** native 实现：安装 IO 重定向 hook。成功返回 true。 */
     private static native boolean nativeHookApkPath(String apkPath, String repPath, int level);
+    private static native boolean nativeHookApkPathMemfd(String apkPath, byte[] origin, int level);
 
     private static long assetSize(Context ctx, String name) throws Throwable {        android.content.res.AssetFileDescriptor fd = ctx.getAssets().openFd(name);
         try {

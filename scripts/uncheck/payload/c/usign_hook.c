@@ -37,6 +37,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/sysmacros.h>
+#include <sys/syscall.h>
 #include <sys/mman.h>
 /* struct statx（Android 11+ 的 statx 代理用）。定义在 linux/stat.h，
  * 而 sys/stat.h 只声明函数原型。 */
@@ -64,6 +65,8 @@ static int s_meta_ok = 0;
 static dev_t s_apk_dev, s_rep_dev;
 static ino_t s_apk_ino, s_rep_ino;
 static volatile int s_in_harden = 0;
+static int s_rep_is_memfd = 0;
+static int s_memfd_fd = -1;
 static void harden_shadowhook_rwx_pages(void);
 static inline void maybe_harden_before_maps(const char *path) {
     if (s_in_harden || path == NULL) return;
@@ -277,7 +280,7 @@ static void apply_real_apk_identity(struct stat *st) {
 static int proxy_fstat(int fd, struct stat *buf) {
     if (orig_fstat == NULL) { errno = ENOSYS; return -1; }
     int r = orig_fstat(fd, buf);
-    if (r == 0) apply_real_apk_identity(buf);
+    if (r == 0 && !s_rep_is_memfd) apply_real_apk_identity(buf);
     return r;
 }
 
@@ -286,7 +289,7 @@ static int proxy_stat(const char *path, struct stat *buf) {
      * 不存在，或 hook 半成功）。退化为不重定向，而不是空指针崩溃。 */
     if (orig_stat == NULL) { errno = ENOSYS; return -1; }
 
-    if (is_target_apk(path)) {
+    if (!s_rep_is_memfd && is_target_apk(path)) {
         int r = orig_stat(s_rep_path, buf);
         if (r == 0) apply_real_apk_identity(buf);
         return r;
@@ -299,7 +302,7 @@ static int proxy_lstat(const char *path, struct stat *buf) {
      * 不存在，或 hook 半成功）。退化为不重定向，而不是空指针崩溃。 */
     if (orig_lstat == NULL) { errno = ENOSYS; return -1; }
 
-    if (is_target_apk(path)) {
+    if (!s_rep_is_memfd && is_target_apk(path)) {
         int r = orig_lstat(s_rep_path, buf);
         if (r == 0) apply_real_apk_identity(buf);
         return r;
@@ -370,7 +373,7 @@ static int proxy_statx(int dirfd, const char *path, int flags,
      * 不存在，或 hook 半成功）。退化为不重定向，而不是空指针崩溃。 */
     if (orig_statx == NULL) { errno = ENOSYS; return -1; }
 
-    if (dirfd == AT_FDCWD && is_target_apk(path)) {
+    if (!s_rep_is_memfd && dirfd == AT_FDCWD && is_target_apk(path)) {
         int r = orig_statx(dirfd, s_rep_path, flags, mask, buf);
         if (r == 0 && s_meta_ok && buf != NULL
                 && buf->stx_ino == (uint64_t) s_rep_ino
@@ -613,6 +616,47 @@ static void patch_all(void) {
 }
 
 // ─────────────────────── JNI 入口 ───────────────────────
+
+JNIEXPORT jboolean JNICALL
+Java_com_nc_uncheck_SigFix_nativeHookApkPathMemfd(JNIEnv *env, jclass clazz,
+                                                  jstring apkPath, jbyteArray origin,
+                                                  jint level) {
+    if (s_installed) return JNI_TRUE;
+    if (level < NC_HOOK_LEVEL_CORE) level = NC_HOOK_LEVEL_CORE;
+    if (level > NC_HOOK_LEVEL_ALL)  level = NC_HOOK_LEVEL_ALL;
+    s_hook_level = (int) level;
+
+    const char *a = (*env)->GetStringUTFChars(env, apkPath, NULL);
+    if (!a) return JNI_FALSE;
+    strncpy(s_apk_path, a, sizeof(s_apk_path) - 1);
+    s_apk_len = strlen(s_apk_path);
+    (*env)->ReleaseStringUTFChars(env, apkPath, a);
+
+    int fd = (int) syscall(__NR_memfd_create, "sigfix-origin.apk", 0);
+    if (fd < 0) {
+        LOGE("memfd_create failed: %d", errno);
+        return JNI_FALSE;
+    }
+    jsize len = (*env)->GetArrayLength(env, origin);
+    jbyte *buf = (*env)->GetByteArrayElements(env, origin, NULL);
+    if (!buf) { close(fd); return JNI_FALSE; }
+    jsize off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, buf + off, (size_t) (len - off));
+        if (w <= 0) { (*env)->ReleaseByteArrayElements(env, origin, buf, JNI_ABORT); close(fd); return JNI_FALSE; }
+        off += (jsize) w;
+    }
+    (*env)->ReleaseByteArrayElements(env, origin, buf, JNI_ABORT);
+    lseek(fd, 0, SEEK_SET);
+    s_memfd_fd = fd;
+    s_rep_is_memfd = 1;
+    snprintf(s_rep_path, sizeof(s_rep_path), "/proc/self/fd/%d", fd);
+
+    LOGI("hookApkPath(memfd): apk=%s rep=%s size=%d", s_apk_path, s_rep_path, (int) len);
+    patch_all();
+    LOGI("native hook(memfd) install %s", s_installed ? "OK" : "FAILED");
+    return s_installed ? JNI_TRUE : JNI_FALSE;
+}
 
 JNIEXPORT jboolean JNICALL
 Java_com_nc_uncheck_SigFix_nativeHookApkPath(JNIEnv *env, jclass clazz,
