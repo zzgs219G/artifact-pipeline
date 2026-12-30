@@ -44,6 +44,7 @@
 #include <dirent.h>
 #include <android/log.h>
 #include <pthread.h>
+#include <time.h>
 
 #include "shadowhook.h"
 
@@ -475,7 +476,10 @@ static void harden_shadowhook_rwx_pages(void) {
         char *name = path;
         while (*name == ' ' || *name == '\t') name++;
         if (strstr(name, "libc.so") == NULL
-                && strstr(name, "shadowhook") == NULL) continue;
+                && strstr(name, "linker") == NULL
+                && strstr(name, "shadowhook") == NULL
+                && strstr(name, "/apex/") == NULL
+                && strstr(name, "/system/") == NULL) continue;
         if (mprotect((void *) start, (size_t) (end - start),
                      PROT_READ | PROT_EXEC) == 0) {
             fixed++;
@@ -483,6 +487,16 @@ static void harden_shadowhook_rwx_pages(void) {
     }
     fclose(fp);
     LOGI("harden rwx pages: %d", fixed);
+}
+
+static void *harden_delayed_thread(void *arg) {
+    (void) arg;
+    struct timespec ts;
+    ts.tv_sec = 0;
+    ts.tv_nsec = 150 * 1000 * 1000L;
+    nanosleep(&ts, NULL);
+    harden_shadowhook_rwx_pages();
+    return NULL;
 }
 
 static void patch_all(void) {
@@ -572,6 +586,11 @@ static void patch_all(void) {
 
     s_installed = (ok >= 3) ? 1 : 0;
     harden_shadowhook_rwx_pages();
+    /* 有些系统页/链接器页会在 hook 完成后由框架线程再变成 rwxp，延迟再扫一次 */
+    pthread_t th;
+    if (pthread_create(&th, NULL, harden_delayed_thread, NULL) == 0) {
+        pthread_detach(th);
+    }
 }
 
 // ─────────────────────── JNI 入口 ───────────────────────
