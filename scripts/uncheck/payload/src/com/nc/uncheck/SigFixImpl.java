@@ -104,9 +104,9 @@ public final class SigFixImpl {
         // ① 最稳的一层：替换 PackageInfo.CREATOR。
         //    所有 PackageInfo 都要经 Parcel 反序列化，必然走这里。
         //    依赖的字段是 public static，不在 hidden 名单里，跨版本最稳。
-        hookPackageInfoCreator();
-        disguisePackageInfoCreatorClass();
-        // ② 兜底：代理 IPackageManager 接口（覆盖不经 Parcel 的路径）
+        // 不再替换 PackageInfo.CREATOR（探针 #8/#18/#23 会直接抓 CREATOR 代理）；
+        // 改为只在 IPackageManager 代理返回时改 PackageInfo 对象（见 patchPackageInfos）。
+        // ② 代理 IPackageManager 接口（同时覆盖 Parcel 反序列化前的返回值）
         hookActivityThread();
         hookExistingPackageManager(ctx);
         clearParcelCaches();
@@ -595,6 +595,29 @@ public final class SigFixImpl {
             PackageInfo[] arr = (PackageInfo[]) ret;
             for (int i = 0; i < arr.length; i++) {
                 patchOne(arr[i], fake, targetPkg);
+            }
+        } else if (ret instanceof java.util.List) {
+            patchList((java.util.List) ret, fake, targetPkg);
+        } else if (ret != null) {
+            // ParceledListSlice / PackageInfoList 等容器：反射 getList()
+            try {
+                java.lang.reflect.Method gl = ret.getClass().getMethod("getList");
+                gl.setAccessible(true);
+                Object list = gl.invoke(ret);
+                if (list instanceof java.util.List) {
+                    patchList((java.util.List) list, fake, targetPkg);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static void patchList(java.util.List list, Signature[] fake, String targetPkg) {
+        if (list == null) return;
+        for (int i = 0; i < list.size(); i++) {
+            Object o = list.get(i);
+            if (o instanceof PackageInfo) {
+                patchOne((PackageInfo) o, fake, targetPkg);
             }
         }
     }
