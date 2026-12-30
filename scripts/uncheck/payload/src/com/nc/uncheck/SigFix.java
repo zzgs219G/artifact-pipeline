@@ -69,6 +69,7 @@ public final class SigFix {
 
     /** 保存宿主 Context，供 getPackageArchiveInfo fallback 用 */
     private static Context sAppCtx;
+    private static String sOriginalApp = "";
     /** 原版证书的 Signature[] 缓存（伪造用） */
     private static android.content.pm.Signature[] sFakeSig;
 
@@ -91,7 +92,9 @@ public final class SigFix {
         if (ctx == null) {
             return;
         }
-        sAppCtx = ctx;
+        if (sAppCtx == null) {
+            sAppCtx = ctx;
+        }
         if (sDone) {
             Log.i(TAG, "已安装过，跳过");
             return;
@@ -124,11 +127,12 @@ public final class SigFix {
             return;   // 注意：没有设置 sDone，下一处调用会重新尝试
         }
 
-        sDone = true;
         try {
             boot(ctx);
+            sDone = true;
         } catch (Throwable t) {
-            // 引导失败：只记日志。校验没绕过是"没生效"，不能让 App 崩。
+            // 引导失败：只记日志。校验没绕过是"没生效"，不能让 App 崩；
+            // 不置 sDone，下一个注入点还能重试。
             Log.e(TAG, "引导失败（去校验未生效，App 可正常使用）", t);
         }
     }
@@ -210,9 +214,9 @@ public final class SigFix {
 
         // 4) 反射调用真正的 install
         java.lang.reflect.Method install =
-                impl.getDeclaredMethod("install", Context.class, String.class);
+                impl.getDeclaredMethod("install", Context.class, String.class, String.class);
         install.setAccessible(true);
-        install.invoke(null, ctx, CERT_B64);
+        install.invoke(null, ctx, CERT_B64, sOriginalApp);
         Log.i(TAG, "payload install() 调用完成");
     }
 
@@ -230,6 +234,7 @@ public final class SigFix {
             org.json.JSONObject o =
                     new org.json.JSONObject(new String(bos.toByteArray(), "UTF-8"));
             String c = o.optString("cert", "");
+            sOriginalApp = o.optString("originalApp", "");
             /* hook 分层（2026-11-27）：同一次读取顺带取 hookLevel，
              * 缺省 3=全量（与历史行为一致）。越界值由 native 侧钳位。 */
             sHookLevel = o.optInt("hookLevel", 6);
@@ -280,13 +285,30 @@ public final class SigFix {
             java.io.File dst = null;
             try {
                 Context c = sAppCtx;
+                boolean isSelf = false;
                 if (c != null && path != null && path.length() > 0) {
-                    dst = new java.io.File(c.getCodeCacheDir(), "nc_archive_tmp.apk");
-                    if (dst.exists()) {
-                        dst.delete();
+                    String srcDir = null;
+                    try {
+                        srcDir = c.getApplicationInfo() == null ? null
+                                : c.getApplicationInfo().sourceDir;
+                    } catch (Throwable ignored) {
                     }
+                    isSelf = path.equals(srcDir);
+                }
+                if (isSelf) {
+                    dst = java.io.File.createTempFile("nc_arch_", ".apk", c.getCodeCacheDir());
+                    dst.delete();
                     Process pr = new ProcessBuilder("cp", path, dst.getAbsolutePath())
                             .redirectErrorStream(true).start();
+                    try {
+                        java.io.InputStream pin = pr.getInputStream();
+                        if (pin != null) {
+                            byte[] pbuf = new byte[256];
+                            while (pin.read(pbuf) >= 0) { /* drain */ }
+                            pin.close();
+                        }
+                    } catch (Throwable ignored) {
+                    }
                     int rc = pr.waitFor();
                     pr.destroy();
                     if (rc == 0 && dst.isFile() && dst.length() > 0) {

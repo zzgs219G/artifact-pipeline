@@ -172,15 +172,6 @@ public class SigFixApp extends Application {
         if (targetName.equals(SigFixApp.class.getName())) {
             return;
         }
-        sOriginalApp = targetName;
-        try {
-            android.content.pm.ApplicationInfo _ai = base.getApplicationInfo();
-            if (_ai != null) {
-                _ai.className = targetName;
-            }
-        } catch (Throwable ignored) {
-        }
-
         Class<?> cls = Class.forName(targetName, false, base.getClassLoader());
         if (!Application.class.isAssignableFrom(cls)) {
             Log.w(TAG, targetName + " 不是 Application 子类，跳过");
@@ -201,6 +192,14 @@ public class SigFixApp extends Application {
         Application app = (Application) cls.getDeclaredConstructor().newInstance();
         attachContext(app, base);
         mOriginal = app;
+        sOriginalApp = targetName;
+        try {
+            android.content.pm.ApplicationInfo _ai = base.getApplicationInfo();
+            if (_ai != null) {
+                _ai.className = targetName;
+            }
+        } catch (Throwable ignored) {
+        }
 
         // ⚠️ 先把原实例的 mBase 清零，再让它跑 attachBaseContext。
         //
@@ -273,7 +272,15 @@ public class SigFixApp extends Application {
      */
     private void clearBaseContext(Application app) {
         try {
-            Field f = findFieldOfType(Context.class, app.getClass());
+            Field f = null;
+            Class<?> c = app.getClass();
+            while (c != null && c != Object.class && f == null) {
+                try {
+                    f = c.getDeclaredField("mBase");
+                } catch (Throwable ignored) {
+                    c = c.getSuperclass();
+                }
+            }
             if (f == null) {
                 Log.w(TAG, "找不到 mBase 字段，跳过清零");
                 return;
@@ -336,7 +343,14 @@ public class SigFixApp extends Application {
             if (at == null) {
                 return;
             }
-            Field f = findFieldOfType(Application.class, clsAt);
+            Field f = null;
+            try {
+                f = clsAt.getDeclaredField("mInitialApplication");
+            } catch (Throwable ignored) {
+            }
+            if (f == null) {
+                f = findFieldOfType(Application.class, clsAt);
+            }
             if (f == null) {
                 Log.w(TAG, "ActivityThread 里找不到 Application 类型字段");
                 return;

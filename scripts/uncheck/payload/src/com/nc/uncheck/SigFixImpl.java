@@ -50,6 +50,8 @@ public final class SigFixImpl {
     }
 
     private static Signature[] sFake;
+    /** 原 Application 类名（空串表示 android.app.Application） */
+    private static String sOriginalAppForHandler = "";
     private static String sTargetPkg;
     private static boolean sFakeReady;
     /** 只打一次"已生效"日志，避免每次 PackageInfo 都刷屏。 */
@@ -62,7 +64,7 @@ public final class SigFixImpl {
      * @param ctx     目标 App 的 Context
      * @param certB64 原版证书 DER 的 Base64
      */
-    public static void install(Context ctx, String certB64) {
+    public static void install(Context ctx, String certB64, String originalApp) {
         Log.i(TAG, "install() 进入（BootClassLoader 域）");
 
         if (!sFakeReady) {
@@ -106,6 +108,10 @@ public final class SigFixImpl {
         // ② 兜底：代理 IPackageManager 接口（覆盖不经 Parcel 的路径）
         hookActivityThread();
         hookExistingPackageManager(ctx);
+        clearParcelCaches();
+        // 记住原 Application 名，供 IpmHandler 改写 ApplicationInfo 用（构造时传入）
+        if (originalApp == null) originalApp = "";
+        sOriginalAppForHandler = originalApp;
 
     }
 
@@ -391,9 +397,9 @@ public final class SigFixImpl {
             Class<?> clsHandler = Class.forName(
                     "com.nc.uncheck.SigFixImpl$IpmHandler", true, cl);
             java.lang.reflect.Constructor<?> ctor = clsHandler.getDeclaredConstructor(
-                    Object.class, Signature[].class, String.class);
+                    Object.class, Signature[].class, String.class, String.class);
             ctor.setAccessible(true);
-            Object handler = ctor.newInstance(real, sFake, sTargetPkg);
+            Object handler = ctor.newInstance(real, sFake, sTargetPkg, sOriginalAppForHandler);
 
             // Proxy 用 iface 的 loader 解析接口、用传入的 loader 解析 handler。
             // 传 cl（parent=boot）两边都能看到。
@@ -452,11 +458,13 @@ public final class SigFixImpl {
          *  sTargetPkg=null）。所以数据必须经构造器传进来。 */
         private final Signature[] mFake;
         private final String mTargetPkg;
+        private final String mOriginalApp;
 
-        IpmHandler(Object real, Signature[] fake, String targetPkg) {
+        IpmHandler(Object real, Signature[] fake, String targetPkg, String originalApp) {
             mReal = real;
             mFake = fake;
             mTargetPkg = targetPkg;
+            mOriginalApp = originalApp;
         }
 
         @Override
@@ -470,6 +478,7 @@ public final class SigFixImpl {
             }
             try {
                 patchPackageInfos(ret, mFake, mTargetPkg);
+                patchApplicationInfos(ret, mTargetPkg, mOriginalApp);
             } catch (Throwable t) {
                 Log.e(TAG, "[patchResult] 抛异常", t);
             }
@@ -487,6 +496,60 @@ public final class SigFixImpl {
      *   handlerLoader 重新加载成另一个 Class 副本，静态字段在副本间不共享
      *   （实测日志：sFake=false sTargetPkg=null，导致改写全被 null 检查挡掉）。
      */
+    /** 把 PMS 返回的 ApplicationInfo 名字改回声明值（空串 = android.app.Application）。 */
+    private static void patchApplicationInfos(Object ret, String targetPkg, String originalApp) {
+        if (ret == null || targetPkg == null) return;
+        String want = (originalApp == null || originalApp.isEmpty())
+                ? "android.app.Application" : originalApp;
+        if (ret instanceof android.content.pm.ApplicationInfo) {
+            patchAppInfo((android.content.pm.ApplicationInfo) ret, targetPkg, want);
+        } else if (ret instanceof android.content.pm.ApplicationInfo[]) {
+            android.content.pm.ApplicationInfo[] arr = (android.content.pm.ApplicationInfo[]) ret;
+            for (int i = 0; i < arr.length; i++) patchAppInfo(arr[i], targetPkg, want);
+        }
+    }
+
+    private static void patchAppInfo(android.content.pm.ApplicationInfo ai, String pkg, String want) {
+        if (ai == null) return;
+        try {
+            if (ai.packageName != null && ai.packageName.equals(pkg)) {
+                ai.className = want;
+                ai.name = want;
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 清掉 Parcel 的 Creator 缓存与 PMS 包信息缓存（best-effort，失败不影响功能）。 */
+    private static void clearParcelCaches() {
+        try {
+            Class<?> pc = Class.forName("android.os.Parcel");
+            String[] names = {"mCreators", "sPairedCreators"};
+            for (String n : names) {
+                try {
+                    Field f = pc.getDeclaredField(n);
+                    f.setAccessible(true);
+                    Object v = f.get(null);
+                    if (v instanceof java.util.Map) {
+                        ((java.util.Map) v).clear();
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            Class<?> pm = Class.forName("android.content.pm.PackageManager");
+            Field f = pm.getDeclaredField("sPackageInfoCache");
+            f.setAccessible(true);
+            Object v = f.get(null);
+            if (v instanceof java.util.Map) {
+                ((java.util.Map) v).clear();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     private static void patchPackageInfos(Object ret, Signature[] fake, String targetPkg) {
         if (ret == null || fake == null || targetPkg == null) {
             return;
