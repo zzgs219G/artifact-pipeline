@@ -4,7 +4,9 @@
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
     <application
         android:label="@string/app_name"
-        android:icon="@drawable/ic_probe"
+        android:icon="@mipmap/ic_probe"
+        android:roundIcon="@mipmap/ic_probe"
+        android:theme="@android:style/Theme.Material.Light.NoActionBar"
         android:debuggable="true"
         android:extractNativeLibs="false">
         <activity

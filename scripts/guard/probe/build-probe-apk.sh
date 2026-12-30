@@ -39,7 +39,7 @@ java -cp "$D8_JAR" com.android.tools.r8.D8 --release --min-api 26 \
 "$AAPT2" link -o "$WORK/base.apk" -I "$ANDROID_JAR" \
   --manifest "$_HERE/tests/harness/AndroidManifest.xml" \
   -A "$WORK/assets" --min-sdk-version 26 --target-sdk-version 34 \
-  --version-code 1 --version-name 1.0 "$WORK/res.zip"
+  --version-code 2 --version-name 1.1 "$WORK/res.zip"
 python3 - "$WORK/base.apk" "$WORK/dex/classes.dex" "$WORK/unsigned.apk" <<'PY'
 import sys, zipfile
 base, dex, out = sys.argv[1:4]
