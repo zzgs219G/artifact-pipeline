@@ -1,0 +1,425 @@
+package com.nc.probe;
+
+import android.content.Context;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
+import android.content.pm.Signature;
+import android.os.Build;
+
+import java.io.File;
+import java.io.InputStream;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
+
+/** 签名类探针实现（检查项 1/3/7/13/15/19/20）。 */
+public final class SignChecks {
+    private SignChecks() {
+    }
+
+    /** API>=28 用 GET_SIGNING_CERTIFICATES，否则退回 GET_SIGNATURES。 */
+    private static int signFlags() {
+        if (Build.VERSION.SDK_INT >= 28) {
+            return PackageManager.GET_SIGNING_CERTIFICATES;
+        }
+        return PackageManager.GET_SIGNATURES;
+    }
+
+    private static String fpOrDash(String fp) {
+        return fp == null || fp.isEmpty() ? "-" : fp;
+    }
+
+    private static String joinFp(List<String> fps) {
+        if (fps == null || fps.isEmpty()) return "-";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < fps.size(); i++) {
+            if (i > 0) sb.append(", ");
+            sb.append(fps.get(i));
+        }
+        return sb.toString();
+    }
+
+    private static boolean matchesExpected(List<String> actual, String expectedFp) {
+        String ex = ProbeUtil.norm(expectedFp);
+        if (ex == null || ex.isEmpty()) return false;
+        if (actual == null) return false;
+        for (String a : actual) {
+            if (ex.equals(ProbeUtil.norm(a))) return true;
+        }
+        return false;
+    }
+
+    // ───────────────────── 1. PackageManager ─────────────────────
+
+    public static ProbeResult run1(Context ctx, String expectedFp, String expectedKeyFp) {
+        ProbeResult r = new ProbeResult("PackageManager");
+        try {
+            String pkg = ctx.getPackageName();
+            PackageInfo pi = ctx.getPackageManager().getPackageInfo(pkg, signFlags());
+            List<String> actual = ProbeUtil.fingerprints(pi);
+            String original = fpOrDash(ProbeUtil.norm(expectedFp));
+            r.value("Original: " + original + "\nActual: " + joinFp(actual));
+
+            String ex = ProbeUtil.norm(expectedFp);
+            if (ex == null || ex.isEmpty()) {
+                return r.status(ProbeUtil.NA).detail("未提供期望指纹");
+            }
+            if (actual.isEmpty()) {
+                return r.status(ProbeUtil.NA)
+                        .detail("PackageManager 未返回签名者（pkg=" + pkg + "）");
+            }
+            boolean ok = matchesExpected(actual, ex);
+            return r.status(ok ? ProbeUtil.OK : ProbeUtil.MISMATCH)
+                    .detail("来源：PackageManager（" + pkg + "）\n"
+                            + "签名比对：" + (ok ? "一致 ✓" : "不一致 ✗"));
+        } catch (Throwable t) {
+            return r.status(ProbeUtil.ERR)
+                    .detail(t.getClass().getSimpleName() + ": " + t.getMessage());
+        }
+    }
+
+    // ───────────────────── 3. 直接读 APK 文件 ─────────────────────
+
+    public static ProbeResult run3(Context ctx, String expectedFp, String expectedKeyFp) {
+        ProbeResult r = new ProbeResult("直接读 APK 文件");
+        try {
+            String path = ctx.getApplicationInfo().sourceDir;
+            ProbeUtil.ApkCerts c = ProbeUtil.parseApk(path);
+
+            r.value("v1: " + fpOrDash(c.v1) + "\n"
+                    + "v2: " + fpOrDash(c.v2) + "\n"
+                    + "v3: " + fpOrDash(c.v3));
+
+            int[] v1 = ProbeUtil.verifyV1Manifest(path);
+            String v1Chain = "v1 全链：校验 " + v1[0] + " 项，异常 " + v1[1] + " 项";
+            String errText = c.errors.isEmpty() ? "" : "解析告警：" + c.errors.toString();
+
+            List<String> certs = new ArrayList<>();
+            if (c.v1 != null) certs.add(c.v1);
+            if (c.v2 != null) certs.add(c.v2);
+            if (c.v3 != null) certs.add(c.v3);
+
+            String ex = ProbeUtil.norm(expectedFp);
+            if (ex == null || ex.isEmpty()) {
+                return r.status(ProbeUtil.NA)
+                        .detail("未提供期望指纹\n" + v1Chain
+                                + (errText.isEmpty() ? "" : "\n" + errText));
+            }
+            if (certs.isEmpty()) {
+                ProbeResult pr = r.status(errText.isEmpty() ? ProbeUtil.NA : ProbeUtil.ERR)
+                        .detail(v1Chain + (errText.isEmpty() ? "" : "\n" + errText));
+                return pr;
+            }
+            boolean match = matchesExpected(certs, ex);
+            boolean v1Bad = v1[0] > 0 && v1[1] > 0;
+            StringBuilder detail = new StringBuilder();
+            detail.append("路径：").append(path).append('\n');
+            detail.append("签名比对：").append(match ? "一致 ✓" : "不一致 ✗").append('\n');
+            detail.append(v1Chain).append(v1Bad ? "（条目摘要异常 ✗）" : "");
+            if (!errText.isEmpty()) detail.append('\n').append(errText);
+            boolean ok = match && !v1Bad;
+            return r.status(ok ? ProbeUtil.OK : ProbeUtil.MISMATCH)
+                    .detail(detail.toString());
+        } catch (Throwable t) {
+            return r.status(ProbeUtil.ERR)
+                    .detail(t.getClass().getSimpleName() + ": " + t.getMessage());
+        }
+    }
+
+    // ───────────────────── 7. MANIFEST 摘要校验 ─────────────────────
+
+    public static ProbeResult run7(Context ctx, String expectedFp, String expectedKeyFp) {
+        ProbeResult r = new ProbeResult("MANIFEST 摘要校验");
+        try {
+            String path = ctx.getApplicationInfo().sourceDir;
+            int[] cnt = ProbeUtil.verifyV1Manifest(path);
+            int checked = cnt[0];
+            int bad = cnt[1];
+            r.value("校验 " + checked + " 项，异常 " + bad + " 项");
+
+            if (checked == 0) {
+                return r.status(ProbeUtil.NA)
+                        .detail("未找到可校验的 v1 MANIFEST.MF 条目摘要（" + path + "）");
+            }
+            if (bad == 0) {
+                return r.status(ProbeUtil.OK).detail("条目摘要全部一致");
+            }
+            List<String> badNames = collectBadManifestNames(path);
+            String names = badNames.isEmpty() ? "不可用" : joinNames(badNames);
+            return r.status(ProbeUtil.MISMATCH).detail("被改动：" + names);
+        } catch (Throwable t) {
+            return r.status(ProbeUtil.ERR)
+                    .detail(t.getClass().getSimpleName() + ": " + t.getMessage());
+        }
+    }
+
+    /** 独立复扫一遍以列出异常条目名（计数仍以 ProbeUtil.verifyV1Manifest 为准）。 */
+    private static List<String> collectBadManifestNames(String apkPath) {
+        List<String> bad = new ArrayList<>();
+        ZipFile zf = null;
+        try {
+            zf = new ZipFile(apkPath);
+            ZipEntry mf = zf.getEntry("META-INF/MANIFEST.MF");
+            if (mf == null) return bad;
+            InputStream in = zf.getInputStream(mf);
+            byte[] all = ProbeUtil.readAll(in);
+            String text = new String(all, "UTF-8");
+            String name = null;
+            for (String line : text.split("\r?\n")) {
+                if (line.startsWith("Name: ")) {
+                    name = line.substring(6).trim();
+                } else if (line.startsWith("SHA-256-Digest: ") && name != null) {
+                    String expected = line.substring(16).trim();
+                    ZipEntry e = zf.getEntry(name);
+                    if (e == null) continue;
+                    byte[] d = ProbeUtil.readAll(zf.getInputStream(e));
+                    String actual = android.util.Base64.encodeToString(
+                            ProbeUtil.sha256(d), android.util.Base64.NO_WRAP);
+                    if (!actual.equals(expected) && !bad.contains(name)) {
+                        bad.add(name);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (zf != null) {
+                try {
+                    zf.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        return bad;
+    }
+
+    private static String joinNames(List<String> names) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < names.size(); i++) {
+            if (i > 0) sb.append(", ");
+            if (i >= 10) {
+                sb.append("…（共 ").append(names.size()).append(" 项）");
+                break;
+            }
+            sb.append(names.get(i));
+        }
+        return sb.toString();
+    }
+
+    // ───────────────────── 13. 签名公钥指纹 ─────────────────────
+
+    public static ProbeResult run13(Context ctx, String expectedFp, String expectedKeyFp) {
+        ProbeResult r = new ProbeResult("签名公钥指纹");
+        try {
+            String ex = ProbeUtil.norm(expectedKeyFp);
+            String path = ctx.getApplicationInfo().sourceDir;
+            ProbeUtil.ApkCerts c = ProbeUtil.parseApk(path);
+
+            String keyFp = null;
+            byte[] der = c.v2Der != null ? c.v2Der : (c.v3Der != null ? c.v3Der : c.v1Der);
+            if (der != null) keyFp = ProbeUtil.pubKeyFp(der);
+            if (keyFp == null && c.v3Der != null && c.v3Der != der) {
+                keyFp = ProbeUtil.pubKeyFp(c.v3Der);
+            }
+            if (keyFp == null && c.v1Der != null && c.v1Der != der) {
+                keyFp = ProbeUtil.pubKeyFp(c.v1Der);
+            }
+
+            r.value(fpOrDash(keyFp));
+            if (ex == null || ex.isEmpty()) {
+                return r.status(ProbeUtil.NA)
+                        .detail("未提供期望公钥指纹（期望：-）");
+            }
+            if (keyFp == null) {
+                return r.status(ProbeUtil.NA)
+                        .detail("无法从 APK 提取证书公钥（" + path + "）"
+                                + (c.errors.isEmpty() ? "" : "\n" + c.errors));
+            }
+            boolean ok = ex.equals(ProbeUtil.norm(keyFp));
+            return r.status(ok ? ProbeUtil.OK : ProbeUtil.MISMATCH)
+                    .detail("期望：" + ex + "\n实际：" + ProbeUtil.norm(keyFp)
+                            + "\n公钥比对：" + (ok ? "一致 ✓" : "不一致 ✗"));
+        } catch (Throwable t) {
+            return r.status(ProbeUtil.ERR)
+                    .detail(t.getClass().getSimpleName() + ": " + t.getMessage());
+        }
+    }
+
+    // ───────────────────── 15. 签名方案齐全度 ─────────────────────
+
+    public static ProbeResult run15(Context ctx, String expectedFp, String expectedKeyFp) {
+        ProbeResult r = new ProbeResult("签名方案齐全度");
+        try {
+            String path = ctx.getApplicationInfo().sourceDir;
+            ProbeUtil.ApkCerts c = ProbeUtil.parseApk(path);
+            boolean hasV1 = c.v1 != null;
+            boolean hasV2 = c.v2 != null;
+            boolean hasV3 = c.v3 != null;
+
+            int signerCount = -1;
+            String pmErr = null;
+            try {
+                String pkg = ctx.getPackageName();
+                PackageInfo pi = ctx.getPackageManager().getPackageInfo(pkg, signFlags());
+                Signature[] arr = ProbeUtil.signers(pi);
+                signerCount = arr == null ? 0 : arr.length;
+            } catch (Throwable t) {
+                pmErr = t.getClass().getSimpleName() + ": " + t.getMessage();
+            }
+
+            r.value("v1=" + (hasV1 ? "有" : "无")
+                    + "  v2=" + (hasV2 ? "有" : "无")
+                    + "  v3=" + (hasV3 ? "有" : "无")
+                    + "  签名者=" + signerCount);
+
+            boolean ok = hasV1 && hasV2 && hasV3 && signerCount == 1;
+            StringBuilder detail = new StringBuilder();
+            detail.append("方案齐全：").append(hasV1 && hasV2 && hasV3 ? "是 ✓" : "否 ✗");
+            detail.append("\n签名者唯一：").append(signerCount == 1 ? "是 ✓" : "否 ✗");
+            if (pmErr != null) detail.append("\nPackageManager 读取失败：").append(pmErr);
+            if (!c.errors.isEmpty()) detail.append("\n解析告警：").append(c.errors);
+            return r.status(ok ? ProbeUtil.OK : ProbeUtil.MISMATCH).detail(detail.toString());
+        } catch (Throwable t) {
+            return r.status(ProbeUtil.ERR)
+                    .detail(t.getClass().getSimpleName() + ": " + t.getMessage());
+        }
+    }
+
+    // ───────────────────── 19. 归档解析 ─────────────────────
+
+    public static ProbeResult run19(Context ctx, String expectedFp, String expectedKeyFp) {
+        ProbeResult r = new ProbeResult("归档解析");
+        try {
+            String path = ctx.getApplicationInfo().sourceDir;
+            PackageInfo pi = ctx.getPackageManager().getPackageArchiveInfo(path, signFlags());
+            if (pi == null) {
+                return r.status(ProbeUtil.NA)
+                        .value("getPackageArchiveInfo 返回 null")
+                        .detail(path);
+            }
+            List<String> actual = ProbeUtil.fingerprints(pi);
+            r.value("Original: " + fpOrDash(ProbeUtil.norm(expectedFp))
+                    + "\nActual: " + joinFp(actual));
+
+            String ex = ProbeUtil.norm(expectedFp);
+            if (ex == null || ex.isEmpty()) {
+                return r.status(ProbeUtil.NA).detail("未提供期望指纹（" + path + "）");
+            }
+            if (actual.isEmpty()) {
+                return r.status(ProbeUtil.NA)
+                        .detail("归档解析未取出签名者（" + path + "）");
+            }
+            boolean ok = matchesExpected(actual, ex);
+            return r.status(ok ? ProbeUtil.OK : ProbeUtil.MISMATCH)
+                    .detail("路径：" + path + "\n签名比对："
+                            + (ok ? "一致 ✓" : "不一致 ✗"));
+        } catch (Throwable t) {
+            return r.status(ProbeUtil.ERR)
+                    .detail(t.getClass().getSimpleName() + ": " + t.getMessage());
+        }
+    }
+
+    // ───────────────────── 20. 私有副本签名解析 ─────────────────────
+
+    public static ProbeResult run20(Context ctx, String expectedFp, String expectedKeyFp) {
+        ProbeResult r = new ProbeResult("私有副本签名解析");
+        File dst = null;
+        try {
+            String sourceDir = ctx.getApplicationInfo().sourceDir;
+            String mapsPath = ProbeUtil.mapsBaseApk(ctx);
+            if (mapsPath == null || mapsPath.isEmpty()) {
+                return r.status(ProbeUtil.NA)
+                        .value("maps 未定位到 base.apk")
+                        .detail("sourceDir=" + sourceDir);
+            }
+            File dir = ctx.getDir("hcc", 0);
+            if (dir == null) {
+                return r.status(ProbeUtil.ERR)
+                        .value("无法创建私有目录")
+                        .detail("mapsPath=" + mapsPath);
+            }
+            if (!dir.exists()) dir.mkdirs();
+            dst = new File(dir, "hc");
+            if (dst.exists()) dst.delete();
+
+            Process proc = new ProcessBuilder("cp", mapsPath, dst.getAbsolutePath())
+                    .redirectErrorStream(true)
+                    .start();
+            int rc = proc.waitFor();
+            try {
+                InputStream in = proc.getInputStream();
+                if (in != null) in.close();
+                proc.getErrorStream().close();
+                proc.getOutputStream().close();
+            } catch (Throwable ignored) {
+            }
+            if (rc != 0 || !dst.exists()) {
+                return r.status(ProbeUtil.ERR)
+                        .value("复制失败 rc=" + rc)
+                        .detail("src=" + mapsPath + "\ndst=" + dst.getAbsolutePath());
+            }
+
+            // 通道 A：PackageManager 解析副本
+            List<String> fpA = new ArrayList<>();
+            PackageInfo pi = ctx.getPackageManager().getPackageArchiveInfo(
+                    dst.getAbsolutePath(), signFlags());
+            if (pi != null) fpA = ProbeUtil.fingerprints(pi);
+
+            // 通道 B：纯 Java 解析副本（v2/v3 优先，退回 v1）
+            ProbeUtil.ApkCerts certs = ProbeUtil.parseApk(dst.getAbsolutePath());
+            List<String> fpB = new ArrayList<>();
+            if (certs.v2 != null) fpB.add(certs.v2);
+            if (certs.v3 != null && !fpB.contains(certs.v3)) fpB.add(certs.v3);
+            if (fpB.isEmpty() && certs.v1 != null) fpB.add(certs.v1);
+
+            boolean crossOk = ProbeUtil.intersects(fpA, fpB);
+            String ex = ProbeUtil.norm(expectedFp);
+            boolean hasExpected = ex != null && !ex.isEmpty();
+            boolean expectedOk = hasExpected
+                    && (matchesExpected(fpA, ex) || matchesExpected(fpB, ex));
+            boolean mtimeOk = mtimeEquals(sourceDir, mapsPath);
+
+            r.value("A: " + joinFp(fpA) + "\nB: " + joinFp(fpB));
+
+            StringBuilder detail = new StringBuilder();
+            detail.append("通道A 系统解析：").append(joinFp(fpA))
+                    .append("（").append(fpA.isEmpty() ? "无结果" : "已取到").append("）\n");
+            detail.append("通道B 纯Java解析：").append(joinFp(fpB))
+                    .append("（").append(fpB.isEmpty() ? "无结果" : "已取到").append("）\n");
+            detail.append("通道交叉：").append(crossOk ? "一致 ✓" : "不一致 ✗").append('\n');
+            if (!hasExpected) {
+                detail.append("签名比对：未提供期望指纹\n");
+            } else {
+                detail.append("签名比对：")
+                        .append(expectedOk ? "与 Original 一致 ✓" : "与 Original 不一致 ✗")
+                        .append('\n');
+            }
+            detail.append("mtime 交叉：").append(mtimeOk ? "通过" : "不通过");
+
+            if (fpA.isEmpty() && fpB.isEmpty()) {
+                return r.status(ProbeUtil.ERR).detail(detail.toString());
+            }
+            boolean ok = crossOk && mtimeOk && (!hasExpected || expectedOk);
+            return r.status(ok ? ProbeUtil.OK : ProbeUtil.MISMATCH)
+                    .detail(detail.toString());
+        } catch (Throwable t) {
+            return r.status(ProbeUtil.ERR)
+                    .detail(t.getClass().getSimpleName() + ": " + t.getMessage());
+        }
+    }
+
+    private static boolean mtimeEquals(String a, String b) {
+        try {
+            if (a == null || b == null) return false;
+            File fa = new File(a);
+            File fb = new File(b);
+            if (!fa.exists() || !fb.exists()) return false;
+            long ma = fa.lastModified();
+            long mb = fb.lastModified();
+            return ma > 0 && mb > 0 && ma == mb;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+}

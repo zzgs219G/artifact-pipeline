@@ -1,0 +1,70 @@
+# scripts/guard/probe — 23 项运行时完整性/签名探针（生产模块）
+
+一套**自己写的干净 Java 源码**实现的签名/完整性探针，覆盖原版
+`签名探针_2.0.apk` 报告里的全部 23 项检查。不依赖反编译产物，不手写 smali。
+
+## 23 项检查
+
+| # | 探针 | 实现类 | # | 探针 | 实现类 |
+|---|---|---|---|---|---|
+| 1 | PackageManager | SignChecks | 13 | 签名公钥指纹 | SignChecks |
+| 2 | IPackageManager 直连 | ProcessChecks | 14 | 自实现 Binder 事务取签名 | ProcessChecks |
+| 3 | 直接读 APK 文件 | SignChecks | 15 | 签名方案齐全度 | SignChecks |
+| 4 | 隔离进程解析 | ProcessChecks | 16 | so 来源与完整性 | EnvChecks |
+| 5 | Key Attestation | ProcessChecks | 17 | 多进程状态一致性 | ProcessChecks |
+| 6 | IO 重定向 / fd 完整性 | EnvChecks | 18 | 系统类身份自检 | ProcessChecks |
+| 7 | MANIFEST 摘要校验 | SignChecks | 19 | 归档解析 | SignChecks |
+| 8 | CREATOR 代理检测 | EnvChecks | 20 | 私有副本签名解析 | SignChecks |
+| 9 | 安装路径检测 | EnvChecks | 21 | 多通道文件元数据交叉 | EnvChecks |
+| 10 | Application 类名校验 | EnvChecks | 22 | PMS 动态代理检测 | EnvChecks |
+| 11 | AppComponentFactory 检测 | EnvChecks | 23 | hidden API 政策探针 | EnvChecks |
+| 12 | ClassLoader dex 来源 | EnvChecks | | | |
+
+## 目录
+
+```
+scripts/guard/probe/
+├── src/com/nc/probe/
+│   ├── ProbeResult.java          单项结果模型（title/status/value/detail/ms）
+│   ├── ProbeUtil.java            哈希/证书/APK(v1+v2/v3 Signing Block)/maps 工具
+│   ├── SignChecks.java           #1 #3 #7 #13 #15 #19 #20
+│   ├── EnvChecks.java            #6 #8 #9 #10 #11 #12 #16 #21 #22 #23
+│   ├── ProcessChecks.java        #2 #4 #5 #14 #17 #18
+│   ├── ProbeIsolatedService.java isolatedProcess 服务（#4/#17 用）
+│   └── ProbeEngine.java          调度 1..23 项 + 统计
+├── build-probe.sh                javac → d8 → out/probe.dex
+├── tests/test-probe-build.sh     宿主断言：23 标题 / 23 个 runX / 类齐全
+└── README.md
+```
+
+## 用法
+
+```java
+// 目标 App 的原始签名指纹（SHA-256 大写 hex）与原始公钥指纹
+ProbeResult[] r = ProbeEngine.runAll(context, expectedCertSha256, expectedPubKeySha256);
+ProbeEngine.Statistical s = ProbeEngine.summarize(r);  // ok/mismatch/na/err
+```
+
+构建 / 测试：
+
+```bash
+bash scripts/guard/probe/build-probe.sh          # → scripts/guard/probe/out/probe.dex
+bash scripts/guard/probe/tests/test-probe-build.sh
+```
+
+说明：
+- #4/#17 依赖目标 App 的 manifest 注册
+  `<service android:name="com.nc.probe.ProbeIsolatedService"
+   android:isolatedProcess="true" android:exported="false"/>`；
+  没注册时这两项返回 `NA`，不影响其它项。
+- 所有 `runX` 都自己 catch Throwable，不崩宿主。
+- 已知环境误报（2026-12-30 小米 Android 17 原包）：`memfd:gralloc_shared_memory`
+  和系统 OAT/odex inode 不一致 —— 本模块的 #6/#16 故意不把这两类信号当异常。
+
+## 验收
+
+- 宿主：编译 + dex 结构断言（`tests/test-probe-build.sh`）。
+- 真机：**待做** —— 同一台设备、同一组被测 APK（原包 / 去签包）上，
+  与原版 `签名探针_2.0.apk` 的 23 项 `status/value/detail` 逐项对拍；
+  不一致先查本模块实现。
+- 未接入 `protect.sh` / `Guard` / `inject-javacheck.py`（尚未修改冻结代码）。
