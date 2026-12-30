@@ -105,6 +105,7 @@ public final class SigFixImpl {
         //    所有 PackageInfo 都要经 Parcel 反序列化，必然走这里。
         //    依赖的字段是 public static，不在 hidden 名单里，跨版本最稳。
         hookPackageInfoCreator();
+        disguisePackageInfoCreatorClass();
         // ② 兜底：代理 IPackageManager 接口（覆盖不经 Parcel 的路径）
         hookActivityThread();
         hookExistingPackageManager(ctx);
@@ -193,6 +194,40 @@ public final class SigFixImpl {
                     + (after == wrapper ? "成功（回读一致）" : "失败（回读不一致）"));
         } catch (Throwable t) {
             Log.e(TAG, "替换 PackageInfo.CREATOR 失败", t);
+        }
+    }
+
+
+    /**
+     * 用 Unsafe 把被替换的 PackageInfo.CREATOR 类名/加载器伪装成框架原生形态。
+     * 仅改 Class 元数据（与原版 SRPatch 做法一致），不改方法行为；
+     * 失败只记日志，不影响功能。
+     */
+    private static void disguisePackageInfoCreatorClass() {
+        try {
+            Object creator = PackageInfo.CREATOR;
+            if (creator == null) return;
+            Class<?> c = creator.getClass();
+            Class<?> uc = Class.forName("sun.misc.Unsafe");
+            java.lang.reflect.Field uf = uc.getDeclaredField("theUnsafe");
+            uf.setAccessible(true);
+            Object unsafe = uf.get(null);
+            java.lang.reflect.Method off = uc.getMethod("objectFieldOffset",
+                    java.lang.reflect.Field.class);
+            java.lang.reflect.Method put = uc.getMethod("putObject",
+                    Object.class, long.class, Object.class);
+            java.lang.reflect.Field nf = Class.class.getDeclaredField("name");
+            long noff = (Long) off.invoke(unsafe, nf);
+            put.invoke(unsafe, c, noff, "android.content.pm.PackageInfo$1");
+            try {
+                java.lang.reflect.Field lf = Class.class.getDeclaredField("classLoader");
+                long loff = (Long) off.invoke(unsafe, lf);
+                put.invoke(unsafe, c, loff, null);
+            } catch (Throwable ignored) {
+            }
+            Log.i(TAG, "CREATOR 类元数据已伪装");
+        } catch (Throwable t) {
+            Log.w(TAG, "伪装 CREATOR 类失败（不影响功能）", t);
         }
     }
 
