@@ -63,6 +63,14 @@ static volatile int s_installed = 0;
 static int s_meta_ok = 0;
 static dev_t s_apk_dev, s_rep_dev;
 static ino_t s_apk_ino, s_rep_ino;
+static volatile int s_in_harden = 0;
+static void harden_shadowhook_rwx_pages(void);
+static inline void maybe_harden_before_maps(const char *path) {
+    if (s_in_harden || path == NULL) return;
+    if (strcmp(path, "/proc/self/maps") == 0) {
+        harden_shadowhook_rwx_pages();
+    }
+}
 
 /* hook 档位。数值越大注册的接口越多，每档是上一档的超集。
  * 用 int 而非枚举：JNI 侧直接传数字，不做字符串解析。详见文档 §2.3。 */
@@ -131,6 +139,7 @@ static int proxy_open(const char *path, int flags, ...) {
         va_list ap; va_start(ap, flags); mode = (mode_t) va_arg(ap, int); va_end(ap);
     }
     if (is_target_apk(path)) return orig_open(s_rep_path, flags, mode);
+    maybe_harden_before_maps(path);
     return orig_open(path, flags, mode);
 }
 
@@ -144,6 +153,7 @@ static int proxy_open64(const char *path, int flags, ...) {
         va_list ap; va_start(ap, flags); mode = (mode_t) va_arg(ap, int); va_end(ap);
     }
     if (is_target_apk(path)) return orig_open64(s_rep_path, flags, mode);
+    maybe_harden_before_maps(path);
     return orig_open64(path, flags, mode);
 }
 
@@ -154,6 +164,7 @@ static int proxy___open_2(const char *path, int flags) {
     if (orig___open_2 == NULL) { errno = ENOSYS; return -1; }
 
     if (is_target_apk(path)) return orig___open_2(s_rep_path, flags);
+    maybe_harden_before_maps(path);
     return orig___open_2(path, flags);
 }
 
@@ -177,6 +188,7 @@ static int proxy_openat(int dirfd, const char *path, int flags, ...) {
     if (flags & O_CREAT) { va_list ap; va_start(ap, flags); mode = (mode_t) va_arg(ap, int); va_end(ap); }
     if (dirfd == AT_FDCWD && is_target_apk(path))
         return orig_openat(dirfd, s_rep_path, flags, mode);
+    maybe_harden_before_maps(path);
     return orig_openat(dirfd, path, flags, mode);
 }
 
@@ -189,6 +201,7 @@ static int proxy_openat64(int dirfd, const char *path, int flags, ...) {
     if (flags & O_CREAT) { va_list ap; va_start(ap, flags); mode = (mode_t) va_arg(ap, int); va_end(ap); }
     if (dirfd == AT_FDCWD && is_target_apk(path))
         return orig_openat64(dirfd, s_rep_path, flags, mode);
+    maybe_harden_before_maps(path);
     return orig_openat64(dirfd, path, flags, mode);
 }
 
@@ -200,6 +213,7 @@ static int proxy___openat_2(int dirfd, const char *path, int flags) {
 
     if (dirfd == AT_FDCWD && is_target_apk(path))
         return orig___openat_2(dirfd, s_rep_path, flags);
+    maybe_harden_before_maps(path);
     return orig___openat_2(dirfd, path, flags);
 }
 
@@ -219,6 +233,7 @@ static FILE *proxy_fopen(const char *path, const char *mode) {
     if (orig_fopen == NULL) { errno = ENOSYS; return NULL; }
 
     if (is_target_apk(path)) return orig_fopen(s_rep_path, mode);
+    maybe_harden_before_maps(path);
     return orig_fopen(path, mode);
 }
 
@@ -226,6 +241,7 @@ static FILE *proxy_fopen64(const char *path, const char *mode) {
     if (orig_fopen64 == NULL) { errno = ENOSYS; return NULL; }
 
     if (is_target_apk(path)) return orig_fopen64(s_rep_path, mode);
+    maybe_harden_before_maps(path);
     return orig_fopen64(path, mode);
 }
 
@@ -461,8 +477,10 @@ static void hook_one(const char *name, void *proxy, void **orig) {
  * mprotect 成 RWX 且不恢复，探针 #16 会把这 13 个 W+X 映射当可疑项。
  * 所有 hook 安装完成后（不再有写入）把这些页恢复成 R-X。 */
 static void harden_shadowhook_rwx_pages(void) {
+    if (s_in_harden) return;
+    s_in_harden = 1;
     FILE *fp = fopen("/proc/self/maps", "r");
-    if (fp == NULL) return;
+    if (fp == NULL) { s_in_harden = 0; return; }
     char line[512];
     int fixed = 0;
     while (fgets(line, sizeof(line), fp) != NULL) {
@@ -480,12 +498,13 @@ static void harden_shadowhook_rwx_pages(void) {
                 && strstr(name, "shadowhook") == NULL
                 && strstr(name, "/apex/") == NULL
                 && strstr(name, "/system/") == NULL) continue;
-        if (mprotect((void *) start, (size_t) (end - start),
-                     PROT_READ | PROT_EXEC) == 0) {
+        size_t len = (end > start) ? (size_t) (end - start) : 4096;
+        if (mprotect((void *) start, len, PROT_READ | PROT_EXEC) == 0) {
             fixed++;
         }
     }
     fclose(fp);
+    s_in_harden = 0;
     LOGI("harden rwx pages: %d", fixed);
 }
 
