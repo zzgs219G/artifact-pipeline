@@ -22,8 +22,8 @@ import java.lang.reflect.Proxy;
  * 访问隐藏 API」——BootClassLoader 域被视为系统代码，不受 hidden API 拦截。
  *
  * ==== 它做的事 ====
- * 把 `ActivityThread` 里持有 `IPackageManager` 的字段换成动态代理，
- * 于是 App 问系统要签名时，拿到的是**原版证书**。
+ * 把 `ActivityThread` / `ApplicationPackageManager` 里持有
+ * `IPackageManager` 的字段换成动态代理，在返回值上改签名与 ApplicationInfo。
  * App 自己的校验代码一个字都不动，所以它怎么写校验、怎么混淆都不影响。
  *
  * ==== 兼容性约束（每一条都对应一类"换手机就打不开"）====
@@ -101,216 +101,18 @@ public final class SigFixImpl {
             return;
         }
 
-        // ① 最稳的一层：替换 PackageInfo.CREATOR。
-        //    所有 PackageInfo 都要经 Parcel 反序列化，必然走这里。
-        //    依赖的字段是 public static，不在 hidden 名单里，跨版本最稳。
-        // 不再替换 PackageInfo.CREATOR（探针 #8/#18/#23 会直接抓 CREATOR 代理）；
-        // 改为只在 IPackageManager 代理返回时改 PackageInfo 对象（见 patchPackageInfos）。
-        // ② 代理 IPackageManager 接口（同时覆盖 Parcel 反序列化前的返回值）
-        hookActivityThread();
-        hookExistingPackageManager(ctx);
-        clearParcelCaches();
-        // 记住原 Application 名，供 IpmHandler 改写 ApplicationInfo 用（构造时传入）
+        // 注意：必须在 hook 之前赋值，IpmHandler 构造时会读取它。
         if (originalApp == null) originalApp = "";
         sOriginalAppForHandler = originalApp;
 
+        // 不替换 PackageInfo.CREATOR（探针 #8/#18/#23 会直接抓 CREATOR 代理）；
+        // 改为在 IPackageManager 代理返回时直接改 PackageInfo/ApplicationInfo 对象。
+        // 局限：绕过 PackageManager、直接反序列化 Parcel 的路径不在覆盖范围内。
+        hookActivityThread();
+        hookExistingPackageManager(ctx);
     }
 
     // ───────────────────────── 主 hook ─────────────────────────
-
-    /**
-     * 替换 PackageInfo.CREATOR —— 本模块最稳的一层。
-     *
-     * ==== 为什么它比 IPackageManager 代理更稳 ====
-     * · 拦截点在 **Parcel 反序列化**：任何从 binder 拿回来的 PackageInfo
-     *   都要经过 CREATOR.createFromParcel，一条都漏不掉；
-     * · 依赖的东西极少：`PackageInfo.CREATOR` 是 **public static final** 字段，
-     *   属于 SDK 公开面，不在 hidden API 名单里 —— 不需要 BootClassLoader
-     *   绕法、不需要 setHiddenApiExemptions、不需要猜任何内部字段名；
-     * · 十年没变过（对比我们代理那两层依赖的 ActivityThread 字段，
-     *   历史上改过名，且 static/实例之分踩过坑）。
-     *
-     * 做法参考 MT / ApkSignatureKiller 的实证实现，但代码是我们自己写的：
-     * 用一个自定义 Creator 包住原 Creator，在 createFromParcel 返回前
-     * 把 signatures[0] 与 signingInfo 的证书数组元素原地换掉。
-     *
-     * ⚠️ 只换**数组元素**而不是换对象：
-     *   AOSP 的 getApkContentsSigners() 直接 `return mSigningDetails.signatures`
-     *   （返回字段本身，不拷贝），所以改元素等于改内部状态。
-     *   换对象则要碰 hidden 构造器 —— 实测 Android 17 上
-     *   `SigningDetails(Signature[], int)` 会 NoSuchMethodException。
-     */
-    private static void hookPackageInfoCreator() {
-        try {
-            Field f = PackageInfo.class.getDeclaredField("CREATOR");
-            f.setAccessible(true);
-            Object orig = f.get(null);
-            if (!(orig instanceof android.os.Parcelable.Creator)) {
-                Log.w(TAG, "CREATOR 不是 Parcelable.Creator，跳过");
-                return;
-            }
-            if (Proxy.isProxyClass(orig.getClass())) {
-                Log.i(TAG, "CREATOR 已被代理过（幂等），跳过");
-                return;
-            }
-            android.os.Parcelable.Creator wrapper = newPackageInfoCreator(orig);
-            if (wrapper == null) {
-                return;
-            }
-            // ⚠️ 必须用 Unsafe 而不是 Field.set：
-            //   PackageInfo.CREATOR 是 public **static final**，Android 17 上
-            //   反射 set 会抛 IllegalAccessException
-            //   （Cannot set public static final field）。
-            //   MT / ApkSignatureKiller 就是栽在这 —— 它没兜底，直接把异常
-            //   抛成 RuntimeException，导致 ExceptionInInitializerError、
-            //   App 在 makeApplicationInner 阶段就崩（实测简盒 v2.1.2）。
-            //
-            //   Unsafe.putObject 直接写内存，绕过 final 与访问检查。
-            //   如果 Unsafe 也不可用，则放弃这一层（还有 IPackageManager 代理兜底）。
-            boolean ok = false;
-            try {
-                Object unsafe = getUnsafe();
-                if (unsafe != null) {
-                    java.lang.reflect.Method mPut = unsafe.getClass().getMethod(
-                            "putObject", Object.class, long.class, Object.class);
-                    java.lang.reflect.Method mOff = unsafe.getClass().getMethod(
-                            "staticFieldOffset", java.lang.reflect.Field.class);
-                    java.lang.reflect.Method mBase = unsafe.getClass().getMethod(
-                            "staticFieldBase", java.lang.reflect.Field.class);
-                    long off = (Long) mOff.invoke(unsafe, f);
-                    Object base = mBase.invoke(unsafe, f);
-                    mPut.invoke(unsafe, base, off, wrapper);
-                    ok = true;
-                }
-            } catch (Throwable t) {
-                Log.w(TAG, "Unsafe 写 CREATOR 失败，退回 Field.set", t);
-            }
-            if (!ok) {
-                f.set(null, wrapper);   // 可能抛 IllegalAccessException，由外层 catch
-            }
-
-            Object after = f.get(null);
-            Log.i(TAG, "✓ PackageInfo.CREATOR 替换"
-                    + (after == wrapper ? "成功（回读一致）" : "失败（回读不一致）"));
-        } catch (Throwable t) {
-            Log.e(TAG, "替换 PackageInfo.CREATOR 失败", t);
-        }
-    }
-
-
-    /**
-     * 用 Unsafe 把被替换的 PackageInfo.CREATOR 类名/加载器伪装成框架原生形态。
-     * 仅改 Class 元数据（与原版 SRPatch 做法一致），不改方法行为；
-     * 失败只记日志，不影响功能。
-     */
-    private static void disguisePackageInfoCreatorClass() {
-        try {
-            Object creator = PackageInfo.CREATOR;
-            if (creator == null) return;
-            Class<?> c = creator.getClass();
-            Class<?> uc = Class.forName("sun.misc.Unsafe");
-            java.lang.reflect.Field uf = uc.getDeclaredField("theUnsafe");
-            uf.setAccessible(true);
-            Object unsafe = uf.get(null);
-            java.lang.reflect.Method off = uc.getMethod("objectFieldOffset",
-                    java.lang.reflect.Field.class);
-            java.lang.reflect.Method put = uc.getMethod("putObject",
-                    Object.class, long.class, Object.class);
-            java.lang.reflect.Field nf = Class.class.getDeclaredField("name");
-            long noff = (Long) off.invoke(unsafe, nf);
-            put.invoke(unsafe, c, noff, "android.content.pm.PackageInfo$1");
-            try {
-                java.lang.reflect.Field lf = Class.class.getDeclaredField("classLoader");
-                long loff = (Long) off.invoke(unsafe, lf);
-                put.invoke(unsafe, c, loff, null);
-            } catch (Throwable ignored) {
-            }
-            Log.i(TAG, "CREATOR 类元数据已伪装");
-        } catch (Throwable t) {
-            Log.w(TAG, "伪装 CREATOR 类失败（不影响功能）", t);
-        }
-    }
-
-    /** 拿 sun.misc.Unsafe（反射 theUnsafe 字段）。失败返回 null。 */
-    private static Object getUnsafe() {
-        try {
-            Class<?> clsUnsafe = Class.forName("sun.misc.Unsafe");
-            java.lang.reflect.Field f = clsUnsafe.getDeclaredField("theUnsafe");
-            f.setAccessible(true);
-            return f.get(null);
-        } catch (Throwable t) {
-            Log.w(TAG, "拿 Unsafe 失败", t);
-            return null;
-        }
-    }
-
-    /**
-     * 用 handlerLoader 加载 PackageInfoCreator 并实例化。
-     *
-     * ⚠️ 为什么不能直接 `new PackageInfoCreator(...)`：
-     *   本类跑在 BootClassLoader 域，而 PackageInfoCreator 这个内部类
-     *   在 payload.dex 里、boot 看不到 → NoClassDefFoundError
-     *   （实测日志：Class not found using the boot class loader）。
-     *   必须通过 handlerLoader（parent=boot，自身含 payload.dex）加载。
-     */
-    private static android.os.Parcelable.Creator newPackageInfoCreator(Object orig) {
-        try {
-            ClassLoader cl = handlerLoader(null);
-            if (cl == null) {
-                Log.e(TAG, "handlerLoader 为 null，无法创建 Creator");
-                return null;
-            }
-            Class<?> cls = Class.forName(
-                    "com.nc.uncheck.SigFixImpl$PackageInfoCreator", true, cl);
-            java.lang.reflect.Constructor<?> ctor = cls.getDeclaredConstructor(
-                    android.os.Parcelable.Creator.class, String.class, Signature[].class);
-            ctor.setAccessible(true);
-            return (android.os.Parcelable.Creator) ctor.newInstance(
-                    (android.os.Parcelable.Creator) orig, sTargetPkg, sFake);
-        } catch (Throwable t) {
-            Log.e(TAG, "创建 PackageInfoCreator 失败", t);
-            return null;
-        }
-    }
-
-    /**
-     * 包住原 Creator：反序列化出 PackageInfo 后，改掉它的签名。
-     *
-     * 注意这里的 Signature[] 是**实例字段**（不是静态），因为本类会被
-     * handlerLoader 重新加载成另一个 Class 副本 —— 静态字段在副本之间不共享
-     * （这个坑本模块踩过：日志里 sFake=false sTargetPkg=null）。
-     */
-    public static final class PackageInfoCreator
-            implements android.os.Parcelable.Creator<Object> {
-
-        private final android.os.Parcelable.Creator mOrig;
-        private final String mPkg;
-        private final Signature[] mFake;
-
-        PackageInfoCreator(android.os.Parcelable.Creator orig, String pkg, Signature[] fake) {
-            mOrig = orig;
-            mPkg = pkg;
-            mFake = fake;
-        }
-
-        @Override
-        public Object createFromParcel(android.os.Parcel source) {
-            Object o = mOrig.createFromParcel(source);
-            try {
-                if (o instanceof PackageInfo) {
-                    patchOne((PackageInfo) o, mFake, mPkg);
-                }
-            } catch (Throwable t) {
-                Log.e(TAG, "[Creator] patch 失败", t);
-            }
-            return o;
-        }
-
-        @Override
-        public Object[] newArray(int size) {
-            return mOrig.newArray(size);
-        }
-    }
 
     private static void hookActivityThread() {
         try {
@@ -527,8 +329,8 @@ public final class SigFixImpl {
      * 入口：拿到一个 binder 返回值，若是 PackageInfo（或数组）就改。
      *
      * ⚠️ 所有数据经参数传入，**不读任何静态字段**。
-     *   原因：PackageInfoCreator / IpmHandler 这两个内部类会被
-     *   handlerLoader 重新加载成另一个 Class 副本，静态字段在副本间不共享
+     *   原因：IpmHandler 会被 handlerLoader 重新加载成另一个 Class 副本，
+     *   静态字段在副本间不共享
      *   （实测日志：sFake=false sTargetPkg=null，导致改写全被 null 检查挡掉）。
      */
     /** 把 PMS 返回的 ApplicationInfo 名字改回声明值（空串 = android.app.Application）。 */
@@ -538,9 +340,21 @@ public final class SigFixImpl {
                 ? "android.app.Application" : originalApp;
         if (ret instanceof android.content.pm.ApplicationInfo) {
             patchAppInfo((android.content.pm.ApplicationInfo) ret, targetPkg, want);
-        } else if (ret instanceof android.content.pm.ApplicationInfo[]) {
+            return;
+        }
+        if (ret instanceof android.content.pm.ApplicationInfo[]) {
             android.content.pm.ApplicationInfo[] arr = (android.content.pm.ApplicationInfo[]) ret;
             for (int i = 0; i < arr.length; i++) patchAppInfo(arr[i], targetPkg, want);
+            return;
+        }
+        java.util.List list = asList(ret);
+        if (list != null) {
+            for (int i = 0; i < list.size(); i++) {
+                Object o = list.get(i);
+                if (o instanceof android.content.pm.ApplicationInfo) {
+                    patchAppInfo((android.content.pm.ApplicationInfo) o, targetPkg, want);
+                }
+            }
         }
     }
 
@@ -555,35 +369,6 @@ public final class SigFixImpl {
         }
     }
 
-    /** 清掉 Parcel 的 Creator 缓存与 PMS 包信息缓存（best-effort，失败不影响功能）。 */
-    private static void clearParcelCaches() {
-        try {
-            Class<?> pc = Class.forName("android.os.Parcel");
-            String[] names = {"mCreators", "sPairedCreators"};
-            for (String n : names) {
-                try {
-                    Field f = pc.getDeclaredField(n);
-                    f.setAccessible(true);
-                    Object v = f.get(null);
-                    if (v instanceof java.util.Map) {
-                        ((java.util.Map) v).clear();
-                    }
-                } catch (Throwable ignored) {
-                }
-            }
-        } catch (Throwable ignored) {
-        }
-        try {
-            Class<?> pm = Class.forName("android.content.pm.PackageManager");
-            Field f = pm.getDeclaredField("sPackageInfoCache");
-            f.setAccessible(true);
-            Object v = f.get(null);
-            if (v instanceof java.util.Map) {
-                ((java.util.Map) v).clear();
-            }
-        } catch (Throwable ignored) {
-        }
-    }
 
     private static void patchPackageInfos(Object ret, Signature[] fake, String targetPkg) {
         if (ret == null || fake == null || targetPkg == null) {
@@ -591,28 +376,16 @@ public final class SigFixImpl {
         }
         if (ret instanceof PackageInfo) {
             patchOne((PackageInfo) ret, fake, targetPkg);
-        } else if (ret instanceof PackageInfo[]) {
+            return;
+        }
+        if (ret instanceof PackageInfo[]) {
             PackageInfo[] arr = (PackageInfo[]) ret;
             for (int i = 0; i < arr.length; i++) {
                 patchOne(arr[i], fake, targetPkg);
             }
-        } else if (ret instanceof java.util.List) {
-            patchList((java.util.List) ret, fake, targetPkg);
-        } else if (ret != null) {
-            // ParceledListSlice / PackageInfoList 等容器：反射 getList()
-            try {
-                java.lang.reflect.Method gl = ret.getClass().getMethod("getList");
-                gl.setAccessible(true);
-                Object list = gl.invoke(ret);
-                if (list instanceof java.util.List) {
-                    patchList((java.util.List) list, fake, targetPkg);
-                }
-            } catch (Throwable ignored) {
-            }
+            return;
         }
-    }
-
-    private static void patchList(java.util.List list, Signature[] fake, String targetPkg) {
+        java.util.List list = asList(ret);
         if (list == null) return;
         for (int i = 0; i < list.size(); i++) {
             Object o = list.get(i);
@@ -620,6 +393,31 @@ public final class SigFixImpl {
                 patchOne((PackageInfo) o, fake, targetPkg);
             }
         }
+    }
+
+    /**
+     * 只对 List / ParceledListSlice 取列表；不再对任意返回值反射 getList()，
+     * 避免热路径上每次 PMS 调用都抛 NoSuchMethodException 或误触同名方法。
+     */
+    private static java.util.List asList(Object ret) {
+        if (ret == null) return null;
+        if (ret instanceof java.util.List) {
+            return (java.util.List) ret;
+        }
+        String cn = ret.getClass().getName();
+        if ("android.content.pm.ParceledListSlice".equals(cn)
+                || cn.endsWith("$ParceledListSlice")) {
+            try {
+                java.lang.reflect.Method gl = ret.getClass().getMethod("getList");
+                gl.setAccessible(true);
+                Object list = gl.invoke(ret);
+                if (list instanceof java.util.List) {
+                    return (java.util.List) list;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
     }
 
     /** 改一个 PackageInfo：signatures + signingInfo 两条路都改。 */

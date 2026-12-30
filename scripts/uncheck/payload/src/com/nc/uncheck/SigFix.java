@@ -298,8 +298,15 @@ public final class SigFix {
                 if (isSelf) {
                     dst = java.io.File.createTempFile("nc_arch_", ".apk", c.getCodeCacheDir());
                     dst.delete();
-                    Process pr = new ProcessBuilder("cp", path, dst.getAbsolutePath())
-                            .redirectErrorStream(true).start();
+                    // ⚠️ 不能直接 `cp <base.apk> <dst>`：native exec hook（#20）会把
+                    // argv 里的 base.apk 改写成 origin.apk，兜底拿到的就不是真实安装包。
+                    // 把源路径放环境变量、经 sh 展开，argv 里不出现 base.apk。
+                    java.lang.ProcessBuilder pb = new java.lang.ProcessBuilder(
+                            "sh", "-c", "cp \"$NC_ARCHIVE_SRC\" \"$1\"",
+                            "sh", dst.getAbsolutePath())
+                            .redirectErrorStream(true);
+                    pb.environment().put("NC_ARCHIVE_SRC", path);
+                    Process pr = pb.start();
                     try {
                         java.io.InputStream pin = pr.getInputStream();
                         if (pin != null) {

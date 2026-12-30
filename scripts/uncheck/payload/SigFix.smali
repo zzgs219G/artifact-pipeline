@@ -754,70 +754,72 @@
 .end method
 
 .method public static getPackageArchiveInfo(Landroid/content/pm/PackageManager;Ljava/lang/String;I)Landroid/content/pm/PackageInfo;
-    .locals 9
+    .locals 11
 
-    const-string v0, "SigFix"
+    const-string v0, "sh"
 
-    const/4 v1, 0x0
+    const-string v1, "SigFix"
+
+    const/4 v2, 0x0
 
     if-nez p0, :cond_0
 
-    return-object v1
+    return-object v2
 
     :cond_0
     :try_start_0
     invoke-virtual {p0, p1, p2}, Landroid/content/pm/PackageManager;->getPackageArchiveInfo(Ljava/lang/String;I)Landroid/content/pm/PackageInfo;
 
-    move-result-object v2
+    move-result-object v3
     :try_end_0
     .catchall {:try_start_0 .. :try_end_0} :catchall_0
 
     goto :goto_0
 
     :catchall_0
-    move-exception v2
+    move-exception v3
 
-    const-string v3, "getPackageArchiveInfo \u539f\u59cb\u8c03\u7528\u5931\u8d25"
+    const-string v4, "getPackageArchiveInfo \u539f\u59cb\u8c03\u7528\u5931\u8d25"
 
-    invoke-static {v0, v3, v2}, Landroid/util/Log;->w(Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)I
+    invoke-static {v1, v4, v3}, Landroid/util/Log;->w(Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)I
 
-    move-object v2, v1
+    move-object v3, v2
 
     :goto_0
-    const/4 v3, 0x0
+    const/4 v4, 0x0
 
-    if-nez v2, :cond_8
+    if-nez v3, :cond_8
 
     :try_start_1
-    sget-object v4, Lcom/nc/uncheck/SigFix;->sAppCtx:Landroid/content/Context;
+    sget-object v5, Lcom/nc/uncheck/SigFix;->sAppCtx:Landroid/content/Context;
 
-    if-eqz v4, :cond_2
+    if-eqz v5, :cond_2
 
     if-eqz p1, :cond_2
 
     invoke-virtual {p1}, Ljava/lang/String;->length()I
 
-    move-result v5
+    move-result v6
     :try_end_1
     .catchall {:try_start_1 .. :try_end_1} :catchall_5
 
-    if-lez v5, :cond_2
+    if-lez v6, :cond_2
 
     :try_start_2
-    invoke-virtual {v4}, Landroid/content/Context;->getApplicationInfo()Landroid/content/pm/ApplicationInfo;
+    invoke-virtual {v5}, Landroid/content/Context;->getApplicationInfo()Landroid/content/pm/ApplicationInfo;
 
-    move-result-object v5
+    move-result-object v6
 
-    if-nez v5, :cond_1
+    if-nez v6, :cond_1
 
     goto :goto_1
 
     :cond_1
-    invoke-virtual {v4}, Landroid/content/Context;->getApplicationInfo()Landroid/content/pm/ApplicationInfo;
+    invoke-virtual {v5}, Landroid/content/Context;->getApplicationInfo()Landroid/content/pm/ApplicationInfo;
 
-    move-result-object v5
+    move-result-object v6
 
-    iget-object v5, v5, Landroid/content/pm/ApplicationInfo;->sourceDir:Ljava/lang/String;
+    iget-object v6, v6, Landroid/content/pm/ApplicationInfo;->sourceDir:Ljava/lang/String;
     :try_end_2
     .catchall {:try_start_2 .. :try_end_2} :catchall_1
 
@@ -825,68 +827,86 @@
 
     :catchall_1
     :goto_1
-    move-object v5, v1
+    move-object v6, v2
 
     :goto_2
     :try_start_3
-    invoke-virtual {p1, v5}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+    invoke-virtual {p1, v6}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
 
-    move-result v5
+    move-result v6
 
     goto :goto_3
 
     :cond_2
-    const/4 v5, 0x0
+    const/4 v6, 0x0
 
     :goto_3
-    if-eqz v5, :cond_5
+    if-eqz v6, :cond_5
 
-    const-string v5, "nc_arch_"
+    const-string v6, "nc_arch_"
 
-    const-string v6, ".apk"
+    const-string v7, ".apk"
 
-    invoke-virtual {v4}, Landroid/content/Context;->getCodeCacheDir()Ljava/io/File;
+    invoke-virtual {v5}, Landroid/content/Context;->getCodeCacheDir()Ljava/io/File;
 
-    move-result-object v4
+    move-result-object v5
 
-    invoke-static {v5, v6, v4}, Ljava/io/File;->createTempFile(Ljava/lang/String;Ljava/lang/String;Ljava/io/File;)Ljava/io/File;
+    invoke-static {v6, v7, v5}, Ljava/io/File;->createTempFile(Ljava/lang/String;Ljava/lang/String;Ljava/io/File;)Ljava/io/File;
 
-    move-result-object v4
+    move-result-object v5
     :try_end_3
     .catchall {:try_start_3 .. :try_end_3} :catchall_5
 
     :try_start_4
-    invoke-virtual {v4}, Ljava/io/File;->delete()Z
+    invoke-virtual {v5}, Ljava/io/File;->delete()Z
 
-    new-instance v5, Ljava/lang/ProcessBuilder;
+    new-instance v6, Ljava/lang/ProcessBuilder;
 
-    const/4 v6, 0x3
+    const/4 v7, 0x5
 
-    new-array v6, v6, [Ljava/lang/String;
+    new-array v7, v7, [Ljava/lang/String;
 
-    const-string v7, "cp"
+    aput-object v0, v7, v4
 
-    aput-object v7, v6, v3
+    const-string v8, "-c"
 
-    const/4 v7, 0x1
+    const/4 v9, 0x1
 
-    aput-object p1, v6, v7
+    aput-object v8, v7, v9
 
-    invoke-virtual {v4}, Ljava/io/File;->getAbsolutePath()Ljava/lang/String;
+    const-string v8, "cp \"$NC_ARCHIVE_SRC\" \"$1\""
 
-    move-result-object p1
+    const/4 v10, 0x2
 
-    const/4 v8, 0x2
+    aput-object v8, v7, v10
 
-    aput-object p1, v6, v8
+    const/4 v8, 0x3
 
-    invoke-direct {v5, v6}, Ljava/lang/ProcessBuilder;-><init>([Ljava/lang/String;)V
+    aput-object v0, v7, v8
 
-    invoke-virtual {v5, v7}, Ljava/lang/ProcessBuilder;->redirectErrorStream(Z)Ljava/lang/ProcessBuilder;
+    invoke-virtual {v5}, Ljava/io/File;->getAbsolutePath()Ljava/lang/String;
 
-    move-result-object p1
+    move-result-object v0
 
-    invoke-virtual {p1}, Ljava/lang/ProcessBuilder;->start()Ljava/lang/Process;
+    const/4 v8, 0x4
+
+    aput-object v0, v7, v8
+
+    invoke-direct {v6, v7}, Ljava/lang/ProcessBuilder;-><init>([Ljava/lang/String;)V
+
+    invoke-virtual {v6, v9}, Ljava/lang/ProcessBuilder;->redirectErrorStream(Z)Ljava/lang/ProcessBuilder;
+
+    move-result-object v0
+
+    invoke-virtual {v0}, Ljava/lang/ProcessBuilder;->environment()Ljava/util/Map;
+
+    move-result-object v6
+
+    const-string v7, "NC_ARCHIVE_SRC"
+
+    invoke-interface {v6, v7, p1}, Ljava/util/Map;->put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
+
+    invoke-virtual {v0}, Ljava/lang/ProcessBuilder;->start()Ljava/lang/Process;
 
     move-result-object p1
     :try_end_4
@@ -895,16 +915,16 @@
     :try_start_5
     invoke-virtual {p1}, Ljava/lang/Process;->getInputStream()Ljava/io/InputStream;
 
-    move-result-object v5
+    move-result-object v0
 
-    if-eqz v5, :cond_4
+    if-eqz v0, :cond_4
 
     const/16 v6, 0x100
 
     new-array v6, v6, [B
 
     :goto_4
-    invoke-virtual {v5, v6}, Ljava/io/InputStream;->read([B)I
+    invoke-virtual {v0, v6}, Ljava/io/InputStream;->read([B)I
 
     move-result v7
 
@@ -913,7 +933,7 @@
     goto :goto_4
 
     :cond_3
-    invoke-virtual {v5}, Ljava/io/InputStream;->close()V
+    invoke-virtual {v0}, Ljava/io/InputStream;->close()V
     :try_end_5
     .catchall {:try_start_5 .. :try_end_5} :catchall_2
 
@@ -922,29 +942,29 @@
     :try_start_6
     invoke-virtual {p1}, Ljava/lang/Process;->waitFor()I
 
-    move-result v5
+    move-result v0
 
     invoke-virtual {p1}, Ljava/lang/Process;->destroy()V
 
-    if-nez v5, :cond_6
+    if-nez v0, :cond_6
 
-    invoke-virtual {v4}, Ljava/io/File;->isFile()Z
+    invoke-virtual {v5}, Ljava/io/File;->isFile()Z
 
     move-result p1
 
     if-eqz p1, :cond_6
 
-    invoke-virtual {v4}, Ljava/io/File;->length()J
+    invoke-virtual {v5}, Ljava/io/File;->length()J
 
-    move-result-wide v5
+    move-result-wide v6
 
-    const-wide/16 v7, 0x0
+    const-wide/16 v8, 0x0
 
-    cmp-long p1, v5, v7
+    cmp-long p1, v6, v8
 
     if-lez p1, :cond_6
 
-    invoke-virtual {v4}, Ljava/io/File;->getAbsolutePath()Ljava/lang/String;
+    invoke-virtual {v5}, Ljava/io/File;->getAbsolutePath()Ljava/lang/String;
 
     move-result-object p1
 
@@ -954,7 +974,7 @@
     :try_end_6
     .catchall {:try_start_6 .. :try_end_6} :catchall_3
 
-    move-object v2, p0
+    move-object v3, p0
 
     goto :goto_5
 
@@ -964,15 +984,15 @@
     goto :goto_7
 
     :cond_5
-    move-object v4, v1
+    move-object v5, v2
 
     :cond_6
     :goto_5
-    if-eqz v4, :cond_8
+    if-eqz v5, :cond_8
 
     :goto_6
     :try_start_7
-    invoke-virtual {v4}, Ljava/io/File;->delete()Z
+    invoke-virtual {v5}, Ljava/io/File;->delete()Z
     :try_end_7
     .catchall {:try_start_7 .. :try_end_7} :catchall_4
 
@@ -986,27 +1006,27 @@
     :catchall_5
     move-exception p0
 
-    move-object v4, v1
+    move-object v5, v2
 
     :goto_7
     :try_start_8
     const-string p1, "getPackageArchiveInfo fallback \u5931\u8d25"
 
-    invoke-static {v0, p1, p0}, Landroid/util/Log;->w(Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)I
+    invoke-static {v1, p1, p0}, Landroid/util/Log;->w(Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)I
     :try_end_8
     .catchall {:try_start_8 .. :try_end_8} :catchall_6
 
-    if-eqz v4, :cond_8
+    if-eqz v5, :cond_8
 
     goto :goto_6
 
     :catchall_6
     move-exception p0
 
-    if-eqz v4, :cond_7
+    if-eqz v5, :cond_7
 
     :try_start_9
-    invoke-virtual {v4}, Ljava/io/File;->delete()Z
+    invoke-virtual {v5}, Ljava/io/File;->delete()Z
     :try_end_9
     .catchall {:try_start_9 .. :try_end_9} :catchall_7
 
@@ -1016,7 +1036,7 @@
 
     :cond_8
     :goto_8
-    if-eqz v2, :cond_c
+    if-eqz v3, :cond_c
 
     :try_start_a
     sget-object p0, Lcom/nc/uncheck/SigFix;->sAppCtx:Landroid/content/Context;
@@ -1028,18 +1048,18 @@
     :cond_9
     invoke-virtual {p0}, Landroid/content/Context;->getPackageName()Ljava/lang/String;
 
-    move-result-object v1
+    move-result-object v2
 
     :goto_9
-    if-eqz v1, :cond_c
+    if-eqz v2, :cond_c
 
-    iget-object p0, v2, Landroid/content/pm/PackageInfo;->packageName:Ljava/lang/String;
+    iget-object p0, v3, Landroid/content/pm/PackageInfo;->packageName:Ljava/lang/String;
 
     if-eqz p0, :cond_a
 
-    iget-object p0, v2, Landroid/content/pm/PackageInfo;->packageName:Ljava/lang/String;
+    iget-object p0, v3, Landroid/content/pm/PackageInfo;->packageName:Ljava/lang/String;
 
-    invoke-virtual {v1, p0}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+    invoke-virtual {v2, p0}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
 
     move-result p0
 
@@ -1052,7 +1072,7 @@
 
     if-eqz p0, :cond_c
 
-    iput-object p0, v2, Landroid/content/pm/PackageInfo;->signatures:[Landroid/content/pm/Signature;
+    iput-object p0, v3, Landroid/content/pm/PackageInfo;->signatures:[Landroid/content/pm/Signature;
 
     sget p1, Landroid/os/Build$VERSION;->SDK_INT:I
 
@@ -1060,14 +1080,14 @@
 
     if-lt p1, p2, :cond_c
 
-    iget-object p1, v2, Landroid/content/pm/PackageInfo;->signingInfo:Landroid/content/pm/SigningInfo;
+    iget-object p1, v3, Landroid/content/pm/PackageInfo;->signingInfo:Landroid/content/pm/SigningInfo;
     :try_end_a
     .catchall {:try_start_a .. :try_end_a} :catchall_9
 
     if-eqz p1, :cond_c
 
     :try_start_b
-    iget-object p1, v2, Landroid/content/pm/PackageInfo;->signingInfo:Landroid/content/pm/SigningInfo;
+    iget-object p1, v3, Landroid/content/pm/PackageInfo;->signingInfo:Landroid/content/pm/SigningInfo;
 
     invoke-virtual {p1}, Landroid/content/pm/SigningInfo;->getApkContentsSigners()[Landroid/content/pm/Signature;
 
@@ -1079,16 +1099,16 @@
 
     if-lez p2, :cond_b
 
-    aget-object p2, p0, v3
+    aget-object p2, p0, v4
 
-    aput-object p2, p1, v3
+    aput-object p2, p1, v4
     :try_end_b
     .catchall {:try_start_b .. :try_end_b} :catchall_8
 
     :catchall_8
     :cond_b
     :try_start_c
-    iget-object p1, v2, Landroid/content/pm/PackageInfo;->signingInfo:Landroid/content/pm/SigningInfo;
+    iget-object p1, v3, Landroid/content/pm/PackageInfo;->signingInfo:Landroid/content/pm/SigningInfo;
 
     invoke-virtual {p1}, Landroid/content/pm/SigningInfo;->getSigningCertificateHistory()[Landroid/content/pm/Signature;
 
@@ -1100,9 +1120,9 @@
 
     if-lez p2, :cond_c
 
-    aget-object p0, p0, v3
+    aget-object p0, p0, v4
 
-    aput-object p0, p1, v3
+    aput-object p0, p1, v4
     :try_end_c
     .catchall {:try_start_c .. :try_end_c} :catchall_a
 
@@ -1113,12 +1133,12 @@
 
     const-string p1, "getPackageArchiveInfo \u7b7e\u540d\u66ff\u6362\u5931\u8d25"
 
-    invoke-static {v0, p1, p0}, Landroid/util/Log;->w(Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)I
+    invoke-static {v1, p1, p0}, Landroid/util/Log;->w(Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)I
 
     :catchall_a
     :cond_c
     :goto_a
-    return-object v2
+    return-object v3
 .end method
 
 .method public static install(Landroid/content/Context;)V

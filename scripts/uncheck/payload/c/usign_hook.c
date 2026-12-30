@@ -350,19 +350,20 @@ static DIR *proxy_opendir(const char *path) {
 /* ── exec 参数重写：子进程（如 cp base.apk）读真实包时改读 origin ── */
 static char *const *rewrite_argv(char *const argv[]) {
     if (argv == NULL || s_apk_len == 0) return NULL;
-    static _Thread_local char *buf[64];
     int n = 0, changed = 0;
-    while (argv[n] != NULL && n < 62) {
-        if (strcmp(argv[n], s_apk_path) == 0) {
-            buf[n] = s_rep_path;
-            changed = 1;
-        } else {
-            buf[n] = argv[n];
-        }
+    /* 先完整扫描：超长 argv 直接放弃改写，绝不截断参数导致命令行为改变 */
+    while (argv[n] != NULL) {
+        if (strcmp(argv[n], s_apk_path) == 0) changed = 1;
         n++;
+        if (n >= 63) return NULL; /* 最多支持 63 个参数（buf[64] 含结尾 NULL） */
+    }
+    if (!changed) return NULL;
+    static _Thread_local char *buf[64];
+    for (int i = 0; i < n; i++) {
+        buf[i] = (strcmp(argv[i], s_apk_path) == 0) ? s_rep_path : argv[i];
     }
     buf[n] = NULL;
-    return changed ? buf : NULL;
+    return buf;
 }
 
 static int proxy_execve(const char *path, char *const argv[], char *const envp[]) {

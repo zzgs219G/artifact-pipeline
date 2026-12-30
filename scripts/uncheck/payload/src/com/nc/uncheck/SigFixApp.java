@@ -193,7 +193,6 @@ public class SigFixApp extends Application {
         //    改成 Application.attach(Context) 后：它只设置 mBase/mLoadedApk 等
         //    必要字段，不标记"已 attach"，原类再调 super.attachBaseContext 就正常。
         Application app = (Application) cls.getDeclaredConstructor().newInstance();
-        boolean attached = attachContext(app, base);
         mOriginal = app;
         sOriginalApp = targetName;
         try {
@@ -204,18 +203,10 @@ public class SigFixApp extends Application {
         } catch (Throwable ignored) {
         }
 
-        // attachContext 成功意味着 Application.attach(Context) 已经虚分派调用
-        // 过一次原类自己的 attachBaseContext；不能清零 mBase 再调第二次（会重复初始化
-        // MultiDex/SP 等）。只有兜底路径（attach 反射失败）才手动补调一次。
-        if (!attached) {
-            clearBaseContext(app);
-            try {
-                invokeAttachBaseContext(app, base);
-                Log.i(TAG, "已补调原 Application.attachBaseContext");
-            } catch (Throwable t) {
-                Log.w(TAG, "调用原 Application.attachBaseContext 失败（其内部初始化可能缺失）", t);
-            }
-        }
+        // Application.attach(Context) 会虚分派调用一次原类自己的
+        // attachBaseContext；若它已经执行过（哪怕之后抛异常），也绝不能再调用
+        // 第二次，否则 MultiDex/SP 等会重复初始化。只有反射根本不可用时才手动补调。
+        attachOriginalApplication(app, base);
 
         // 替换 ActivityThread.mInitialApplication —— 让系统认为原实例才是真的
         replaceInitialApplication(app);
@@ -289,38 +280,56 @@ public class SigFixApp extends Application {
         }
     }
 
-    /** 用反射调 Application.attach(Context)，成功返回 true；失败退回手写 mBase 并返回 false。 */
-    private boolean attachContext(Application app, Context base) {
+    /** 给原 Application 装 Context，保证 attachBaseContext 最多执行一次。 */
+    private void attachOriginalApplication(Application app, Context base) {
+        Method m = null;
         try {
-            Method m = Application.class.getDeclaredMethod("attach", Context.class);
+            m = Application.class.getDeclaredMethod("attach", Context.class);
             m.setAccessible(true);
-            m.invoke(app, base);
-            return true;
-        } catch (Throwable ignored) {
-        }
-        try {
-            Field f = findFieldOfType(Context.class, app.getClass());
-            if (f != null) {
-                f.setAccessible(true);
-                f.set(app, base);
-            }
         } catch (Throwable t) {
-            Log.w(TAG, "给原 Application 设置 Context 失败", t);
+            Log.w(TAG, "Application.attach 不可用，退回手动 attachBaseContext", t);
         }
-        return false;
-    }
-
-    /** 调原 Application.attachBaseContext(base)，尊重它的 override。 */
-    private void invokeAttachBaseContext(Application app, Context base) {
-        try {
-            Method m = findMethod(app.getClass(), "attachBaseContext", Context.class);
-            if (m == null) {
+        if (m != null) {
+            try {
+                m.invoke(app, base);
                 return;
+            } catch (java.lang.reflect.InvocationTargetException ite) {
+                // attach 已经开始执行（可能已调用 attachBaseContext 后才抛）。
+                // 再调一次 attachBaseContext 会造成重复初始化，只能记录并继续。
+                Log.w(TAG, "Application.attach 执行异常（不重复调用 attachBaseContext）",
+                        ite.getCause() != null ? ite.getCause() : ite);
+                return;
+            } catch (Throwable t) {
+                Log.w(TAG, "Application.attach 调用失败，退回手动 attachBaseContext", t);
             }
-            m.setAccessible(true);
-            m.invoke(app, base);
+        }
+        clearBaseContext(app);
+        boolean invoked = false;
+        try {
+            Method ab = findMethod(app.getClass(), "attachBaseContext", Context.class);
+            if (ab != null) {
+                ab.setAccessible(true);
+                ab.invoke(app, base);
+                invoked = true;
+                Log.i(TAG, "已补调原 Application.attachBaseContext");
+            }
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+            invoked = true; // 已进入原类逻辑，不再重试
+            Log.w(TAG, "原 Application.attachBaseContext 执行异常",
+                    ite.getCause() != null ? ite.getCause() : ite);
         } catch (Throwable t) {
-            Log.w(TAG, "原 Application.attachBaseContext 调用失败", t);
+            Log.w(TAG, "调用原 Application.attachBaseContext 失败", t);
+        }
+        if (!invoked) {
+            try {
+                Field f = findFieldOfType(Context.class, app.getClass());
+                if (f != null) {
+                    f.setAccessible(true);
+                    f.set(app, base);
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "给原 Application 设置 Context 失败", t);
+            }
         }
     }
 
