@@ -37,6 +37,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/sysmacros.h>
+#include <sys/mman.h>
 /* struct statx（Android 11+ 的 statx 代理用）。定义在 linux/stat.h，
  * 而 sys/stat.h 只声明函数原型。 */
 #include <linux/stat.h>
@@ -455,6 +456,35 @@ static void hook_one(const char *name, void *proxy, void **orig) {
     hook_one_opt(name, proxy, orig, NULL);
 }
 
+/* shadowhook inline hook 会把被 hook 的 libc 页和自建 trampoline/island 页
+ * mprotect 成 RWX 且不恢复，探针 #16 会把这 13 个 W+X 映射当可疑项。
+ * 所有 hook 安装完成后（不再有写入）把这些页恢复成 R-X。 */
+static void harden_shadowhook_rwx_pages(void) {
+    FILE *fp = fopen("/proc/self/maps", "r");
+    if (fp == NULL) return;
+    char line[512];
+    int fixed = 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        unsigned long start = 0, end = 0;
+        char perms[8] = {0};
+        char path[256] = {0};
+        int n = sscanf(line, "%lx-%lx %7s %*s %*s %*s %255[^\n]",
+                       &start, &end, perms, path);
+        if (n < 3) continue;
+        if (perms[0] != 'r' || perms[1] != 'w' || perms[2] != 'x') continue;
+        char *name = path;
+        while (*name == ' ' || *name == '\t') name++;
+        if (strstr(name, "libc.so") == NULL
+                && strstr(name, "shadowhook") == NULL) continue;
+        if (mprotect((void *) start, (size_t) (end - start),
+                     PROT_READ | PROT_EXEC) == 0) {
+            fixed++;
+        }
+    }
+    fclose(fp);
+    LOGI("harden rwx pages: %d", fixed);
+}
+
 static void patch_all(void) {
     // shadowhook 初始化。
     //
@@ -541,6 +571,7 @@ static void patch_all(void) {
     LOGI("hook 汇总: %d/5 关键函数挂上", ok);
 
     s_installed = (ok >= 3) ? 1 : 0;
+    harden_shadowhook_rwx_pages();
 }
 
 // ─────────────────────── JNI 入口 ───────────────────────
