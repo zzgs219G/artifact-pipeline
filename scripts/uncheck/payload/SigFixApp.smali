@@ -1132,6 +1132,10 @@
 
     :cond_0
     :try_start_0
+    invoke-direct {p0, v1}, Lcom/nc/uncheck/SigFixApp;->replaceInitialApplication(Landroid/app/Application;)V
+
+    iget-object v1, p0, Lcom/nc/uncheck/SigFixApp;->mOriginal:Landroid/app/Application;
+
     invoke-virtual {v1}, Landroid/app/Application;->onCreate()V
 
     new-instance v1, Ljava/lang/StringBuilder;

@@ -145,6 +145,9 @@ public class SigFixApp extends Application {
             return;
         }
         try {
+            // 系统在 makeApplication 返回后才把 mInitialApplication 设回
+            // SigFixApp，所以 attachBaseContext 里的替换会被覆盖；onCreate 再补一次。
+            replaceInitialApplication(mOriginal);
             // 转发给原 Application.onCreate。
             // 用反射调用而不是直接调：类型是 Application，但实现是原类，
             // 直接 mOriginal.onCreate() 走虚分派即可 —— 这里显式说明意图。
