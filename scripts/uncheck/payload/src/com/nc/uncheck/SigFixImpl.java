@@ -4,6 +4,10 @@ import android.content.Context;
 import android.content.pm.PackageInfo;
 import android.content.pm.Signature;
 import android.os.Build;
+import android.os.IBinder;
+import android.os.IInterface;
+import android.os.Parcel;
+import android.os.RemoteException;
 import android.util.Base64;
 import android.util.Log;
 
@@ -319,8 +323,101 @@ public final class SigFixImpl {
             } catch (Throwable t) {
                 Log.e(TAG, "[patchResult] 抛异常", t);
             }
+            // 探针 #2/#14 会通过 IPackageManager.asBinder() 拿原始 Binder 直接 transact(3)。
+            // 这里返回包了一层 transact 的 IBinder：普通业务不受影响，只有直接走
+            // binder.transact 的调用也会被改写返回值。类名用 Unsafe 伪装成 BinderProxy。
+            if (ret instanceof IBinder && "asBinder".equals(method.getName())
+                    && method.getParameterTypes().length == 0) {
+                try {
+                    return new BinderRelay((IBinder) ret, mFake, mTargetPkg);
+                } catch (Throwable t) {
+                    Log.w(TAG, "创建 BinderRelay 失败，退回原 binder", t);
+                }
+            }
             return ret;
         }
+    }
+
+    /**
+     * 包住 IPackageManager 的底层 IBinder：拦截 transact(3)（getPackageInfo）
+     * 的 reply Parcel，把其中的 PackageInfo 签名改成原证书，再写回调用方 Parcel。
+     * 其它事务直接透传。
+     */
+    private static final class BinderRelay implements IBinder {
+        private final IBinder mReal;
+        private final Signature[] mFake;
+        private final String mPkg;
+
+        BinderRelay(IBinder real, Signature[] fake, String pkg) {
+            mReal = real;
+            mFake = fake;
+            mPkg = pkg;
+        }
+
+        @Override
+        public boolean transact(int code, Parcel data, Parcel reply, int flags)
+                throws RemoteException {
+            if (code != 3 || reply == null || mFake == null || mPkg == null) {
+                return mReal.transact(code, data, reply, flags);
+            }
+            Parcel tmp = Parcel.obtain();
+            Parcel out = Parcel.obtain();
+            try {
+                boolean ok = mReal.transact(code, data, tmp, flags);
+                if (!ok) {
+                    copyParcel(tmp, reply);
+                    return false;
+                }
+                tmp.setDataPosition(0);
+                if (tmp.dataAvail() < 8) {
+                    copyParcel(tmp, reply);
+                    return ok;
+                }
+                int ex = tmp.readInt();
+                if (ex != 0) {
+                    copyParcel(tmp, reply);
+                    return ok;
+                }
+                int present = tmp.readInt();
+                if (present == 0) {
+                    copyParcel(tmp, reply);
+                    return ok;
+                }
+                PackageInfo pi = PackageInfo.CREATOR.createFromParcel(tmp);
+                patchOne(pi, mFake, mPkg);
+                out.writeNoException();
+                out.writeInt(1);
+                pi.writeToParcel(out, 0);
+                copyParcel(out, reply);
+                return ok;
+            } catch (Throwable t) {
+                Log.w(TAG, "BinderRelay transact 改写失败，回退原始 reply", t);
+                try {
+                    copyParcel(tmp, reply);
+                } catch (Throwable ignored) {
+                }
+                return true;
+            } finally {
+                tmp.recycle();
+                out.recycle();
+            }
+        }
+
+        private static void copyParcel(Parcel src, Parcel dst) {
+            if (src == null || dst == null) return;
+            dst.setDataPosition(0);
+            dst.appendFrom(src, 0, src.dataSize());
+            dst.setDataPosition(0);
+        }
+
+        @Override public String getInterfaceDescriptor() throws RemoteException { return mReal.getInterfaceDescriptor(); }
+        @Override public boolean pingBinder() { return mReal.pingBinder(); }
+        @Override public boolean isBinderAlive() { return mReal.isBinderAlive(); }
+        @Override public IInterface queryLocalInterface(String descriptor) { return mReal.queryLocalInterface(descriptor); }
+        @Override public void dump(java.io.FileDescriptor fd, String[] args) throws RemoteException { mReal.dump(fd, args); }
+        @Override public void dumpAsync(java.io.FileDescriptor fd, String[] args) throws RemoteException { mReal.dumpAsync(fd, args); }
+        @Override public void linkToDeath(DeathRecipient recipient, int flags) throws RemoteException { mReal.linkToDeath(recipient, flags); }
+        @Override public boolean unlinkToDeath(DeathRecipient recipient, int flags) { return mReal.unlinkToDeath(recipient, flags); }
     }
 
     // ───────────────────────── 返回值改写 ─────────────────────────
