@@ -36,6 +36,7 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/sysmacros.h>
 /* struct statx（Android 11+ 的 statx 代理用）。定义在 linux/stat.h，
  * 而 sys/stat.h 只声明函数原型。 */
 #include <linux/stat.h>
@@ -55,6 +56,11 @@ static char s_apk_path[PATH_MAX];
 static char s_rep_path[PATH_MAX];
 static size_t s_apk_len = 0;
 static volatile int s_installed = 0;
+/* 真实 base.apk 与 origin.apk 的 inode/dev：用于让 stat/fstat 对外报告
+ * base.apk 的真实 inode（避免 stat/fstat 与 /proc/self/maps 对不上）。 */
+static int s_meta_ok = 0;
+static dev_t s_apk_dev, s_rep_dev;
+static ino_t s_apk_ino, s_rep_ino;
 
 /* hook 档位。数值越大注册的接口越多，每档是上一档的超集。
  * 用 int 而非枚举：JNI 侧直接传数字，不做字符串解析。详见文档 §2.3。 */
@@ -100,6 +106,8 @@ static access_t    orig_access    = NULL;
 static faccessat_t orig_faccessat = NULL;
 static stat_t      orig_stat      = NULL;
 static stat_t      orig_lstat     = NULL;
+typedef int (*fstat_t)(int, struct stat *);
+static fstat_t     orig_fstat     = NULL;
 static stat_t      orig___stat    = NULL;
 static readlink_t  orig_readlink  = NULL;
 static readlinkat_t orig_readlinkat = NULL;
@@ -240,12 +248,31 @@ static int proxy_faccessat(int dirfd, const char *path, int mode, int flags) {
     return orig_faccessat(dirfd, path, mode, flags);
 }
 
+static void apply_real_apk_identity(struct stat *st) {
+    if (!s_meta_ok || st == NULL) return;
+    if (st->st_dev == s_rep_dev && st->st_ino == s_rep_ino) {
+        st->st_dev = s_apk_dev;
+        st->st_ino = s_apk_ino;
+    }
+}
+
+static int proxy_fstat(int fd, struct stat *buf) {
+    if (orig_fstat == NULL) { errno = ENOSYS; return -1; }
+    int r = orig_fstat(fd, buf);
+    if (r == 0) apply_real_apk_identity(buf);
+    return r;
+}
+
 static int proxy_stat(const char *path, struct stat *buf) {
     /* orig 为 NULL = shadowhook 没给回原函数指针（该符号在目标系统
      * 不存在，或 hook 半成功）。退化为不重定向，而不是空指针崩溃。 */
     if (orig_stat == NULL) { errno = ENOSYS; return -1; }
 
-    if (is_target_apk(path)) return orig_stat(s_rep_path, buf);
+    if (is_target_apk(path)) {
+        int r = orig_stat(s_rep_path, buf);
+        if (r == 0) apply_real_apk_identity(buf);
+        return r;
+    }
     return orig_stat(path, buf);
 }
 
@@ -254,7 +281,11 @@ static int proxy_lstat(const char *path, struct stat *buf) {
      * 不存在，或 hook 半成功）。退化为不重定向，而不是空指针崩溃。 */
     if (orig_lstat == NULL) { errno = ENOSYS; return -1; }
 
-    if (is_target_apk(path)) return orig_lstat(s_rep_path, buf);
+    if (is_target_apk(path)) {
+        int r = orig_lstat(s_rep_path, buf);
+        if (r == 0) apply_real_apk_identity(buf);
+        return r;
+    }
     return orig_lstat(path, buf);
 }
 
@@ -263,14 +294,25 @@ static int proxy_lstat(const char *path, struct stat *buf) {
 // 解析出 fd 的真实文件路径做一致性校验：open(base.apk) 被我们重定向后，
 // fd 实际指向 code_cache/sigfix-origin.apk —— readlink 一查就露馅
 // （路径对不上 base.apk）。代理：结果路径等于 rep_path 时改报 apk_path。
+static int is_origin_link(const char *buf, ssize_t r) {
+    if (r <= 0) return 0;
+    if (s_apk_len == 0) return 0;
+    size_t n = (size_t) r;
+    size_t rep_len = strlen(s_rep_path);
+    if (n == rep_len && strncmp(buf, s_rep_path, n) == 0) return 1;
+    /* /data/user/0 与 /data/data 可能在 /proc/self/fd 里被 canonicalize，按后缀兜底 */
+    static const char suffix[] = "/sigfix-origin.apk";
+    size_t sl = sizeof(suffix) - 1;
+    return n >= sl && strncmp(buf + n - sl, suffix, sl) == 0;
+}
+
 static ssize_t proxy_readlink(const char *path, char *buf, size_t bufsiz) {
     /* orig 为 NULL = shadowhook 没给回原函数指针（该符号在目标系统
      * 不存在，或 hook 半成功）。退化为不重定向，而不是空指针崩溃。 */
     if (orig_readlink == NULL) { errno = ENOSYS; return -1; }
 
     ssize_t r = orig_readlink(path, buf, bufsiz);
-    if (r > 0 && (size_t) r == strlen(s_rep_path)
-            && strncmp(buf, s_rep_path, (size_t) r) == 0) {
+    if (is_origin_link(buf, r)) {
         // fd 确实指向 origin.apk —— 谎报为安装包路径
         ssize_t n = (ssize_t) strlen(s_apk_path);
         if ((size_t) n <= bufsiz) {
@@ -291,8 +333,7 @@ static ssize_t proxy_readlinkat(int dirfd, const char *path, char *buf, size_t b
     if (orig_readlinkat == NULL) { errno = ENOSYS; return -1; }
 
     ssize_t r = orig_readlinkat(dirfd, path, buf, bufsiz);
-    if (r > 0 && (size_t) r == strlen(s_rep_path)
-            && strncmp(buf, s_rep_path, (size_t) r) == 0) {
+    if (is_origin_link(buf, r)) {
         ssize_t n = (ssize_t) strlen(s_apk_path);
         if ((size_t) n <= bufsiz) {
             memcpy(buf, s_apk_path, (size_t) n);
@@ -311,8 +352,18 @@ static int proxy_statx(int dirfd, const char *path, int flags,
      * 不存在，或 hook 半成功）。退化为不重定向，而不是空指针崩溃。 */
     if (orig_statx == NULL) { errno = ENOSYS; return -1; }
 
-    if (dirfd == AT_FDCWD && is_target_apk(path))
-        return orig_statx(dirfd, s_rep_path, flags, mask, buf);
+    if (dirfd == AT_FDCWD && is_target_apk(path)) {
+        int r = orig_statx(dirfd, s_rep_path, flags, mask, buf);
+        if (r == 0 && s_meta_ok && buf != NULL
+                && buf->stx_ino == (uint64_t) s_rep_ino
+                && (uint32_t) buf->stx_dev_major == (uint32_t) major(s_rep_dev)
+                && (uint32_t) buf->stx_dev_minor == (uint32_t) minor(s_rep_dev)) {
+            buf->stx_dev_major = (uint32_t) major(s_apk_dev);
+            buf->stx_dev_minor = (uint32_t) minor(s_apk_dev);
+            buf->stx_ino = (uint64_t) s_apk_ino;
+        }
+        return r;
+    }
     return orig_statx(dirfd, path, flags, mask, buf);
 }
 
@@ -434,6 +485,9 @@ static void patch_all(void) {
                  "fopen 的别名，同址已挂");
     hook_one("access",    (void *) proxy_access,    (void **) &orig_access);
     hook_one("stat",      (void *) proxy_stat,      (void **) &orig_stat);
+    hook_one("fstat",     (void *) proxy_fstat,     (void **) &orig_fstat);
+    hook_one_opt("fstat64",   (void *) proxy_fstat,     (void **) &orig_fstat,
+                 "fstat 的别名，同址已挂");
 
     if (lv < NC_HOOK_LEVEL_FULL) {
         // 第 2 层以下是"边缘路径"。选 C 档时到此为止 —— WebView /
@@ -519,6 +573,14 @@ Java_com_nc_uncheck_SigFix_nativeHookApkPath(JNIEnv *env, jclass clazz,
 
     LOGI("hookApkPath: apk=%s", s_apk_path);
     LOGI("hookApkPath: rep=%s", s_rep_path);
+    {
+        struct stat sa, sr;
+        if (stat(s_apk_path, &sa) == 0 && stat(s_rep_path, &sr) == 0) {
+            s_apk_dev = sa.st_dev; s_apk_ino = sa.st_ino;
+            s_rep_dev = sr.st_dev; s_rep_ino = sr.st_ino;
+            s_meta_ok = 1;
+        }
+    }
 
     patch_all();
 
