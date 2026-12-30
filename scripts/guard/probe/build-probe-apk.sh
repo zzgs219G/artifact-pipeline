@@ -28,9 +28,9 @@ keytool -exportcert -alias probe -keystore "$KEYSTORE" -storepass android -file 
 CERT_FP="$(sha256sum "$WORK/cert.der" | awk '{print toupper($1)}')"
 KEY_FP="$(openssl x509 -inform DER -in "$WORK/cert.der" -pubkey -noout \
   | openssl pkey -pubin -outform DER | sha256sum | awk '{print toupper($1)}')"
-mkdir -p "$WORK/assets" "$WORK/res/values" "$WORK/classes" "$WORK/dex"
+mkdir -p "$WORK/assets" "$WORK/res" "$WORK/classes" "$WORK/dex"
 printf 'cert=%s\nkey=%s\n' "$CERT_FP" "$KEY_FP" > "$WORK/assets/expected.txt"
-cp "$_HERE/tests/harness/res/values/strings.xml" "$WORK/res/values/"
+cp -r "$_HERE/tests/harness/res/." "$WORK/res/"
 javac -nowarn -cp "$ANDROID_JAR" -d "$WORK/classes" \
   $(find "$_HERE/src" "$_HERE/tests/harness/src" -name '*.java' | sort)
 java -cp "$D8_JAR" com.android.tools.r8.D8 --release --min-api 26 \

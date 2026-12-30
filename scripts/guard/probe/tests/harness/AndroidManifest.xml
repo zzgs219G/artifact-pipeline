@@ -3,7 +3,8 @@
     package="com.nc.probe">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
     <application
-        android:label="NC Probe"
+        android:label="@string/app_name"
+        android:icon="@drawable/ic_probe"
         android:debuggable="true"
         android:extractNativeLibs="false">
         <activity
