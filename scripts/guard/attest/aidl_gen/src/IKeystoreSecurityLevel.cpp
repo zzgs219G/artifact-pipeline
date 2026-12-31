@@ -493,6 +493,13 @@ IKeystoreSecurityLevel::~IKeystoreSecurityLevel() {}
 
 std::shared_ptr<IKeystoreSecurityLevel> IKeystoreSecurityLevel::fromBinder(const ::ndk::SpAIBinder& binder) {
   if (binder.get() == nullptr) return nullptr;
+  if (_g_aidl_android_system_keystore2_IKeystoreSecurityLevel_clazz == nullptr) {
+    _g_aidl_android_system_keystore2_IKeystoreSecurityLevel_clazz =
+        ::ndk::ICInterface::defineClass(descriptor, _aidl_android_system_keystore2_IKeystoreSecurityLevel_onTransact);
+  }
+  if (_g_aidl_android_system_keystore2_IKeystoreSecurityLevel_clazz != nullptr) {
+    (void)AIBinder_associateClass(binder.get(), _g_aidl_android_system_keystore2_IKeystoreSecurityLevel_clazz);
+  }
   return ::ndk::SharedRefBase::make<BpKeystoreSecurityLevel>(binder);
 }
 

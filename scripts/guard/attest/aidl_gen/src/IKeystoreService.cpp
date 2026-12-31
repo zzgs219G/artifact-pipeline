@@ -676,6 +676,13 @@ IKeystoreService::~IKeystoreService() {}
 
 std::shared_ptr<IKeystoreService> IKeystoreService::fromBinder(const ::ndk::SpAIBinder& binder) {
   if (binder.get() == nullptr) return nullptr;
+  if (_g_aidl_android_system_keystore2_IKeystoreService_clazz == nullptr) {
+    _g_aidl_android_system_keystore2_IKeystoreService_clazz =
+        ::ndk::ICInterface::defineClass(descriptor, _aidl_android_system_keystore2_IKeystoreService_onTransact);
+  }
+  if (_g_aidl_android_system_keystore2_IKeystoreService_clazz != nullptr) {
+    (void)AIBinder_associateClass(binder.get(), _g_aidl_android_system_keystore2_IKeystoreService_clazz);
+  }
   return ::ndk::SharedRefBase::make<BpKeystoreService>(binder);
 }
 

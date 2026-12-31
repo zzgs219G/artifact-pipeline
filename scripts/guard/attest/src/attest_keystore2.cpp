@@ -43,8 +43,9 @@ static void fmt_status(const ndk::ScopedAStatus& st, const char* what,
     if (st.getExceptionCode() == EX_SERVICE_SPECIFIC) {
         snprintf(reason, rlen, "%s: service error %d", what, st.getServiceSpecificError());
     } else {
-        snprintf(reason, rlen, "%s: binder error %d", what,
-                 static_cast<int>(st.getExceptionCode()));
+        snprintf(reason, rlen, "%s: binder error %d status %d", what,
+                 static_cast<int>(st.getExceptionCode()),
+                 static_cast<int>(st.getStatus()));
     }
 }
 
@@ -107,12 +108,14 @@ void nc_attest_chain_free(nc_attest_chain_t* c) {
 using WaitForServiceFn = AIBinder* (*)(const char*);
 
 static WaitForServiceFn get_wait_for_service() {
-    static WaitForServiceFn fn = []() -> WaitForServiceFn {
+    static WaitForServiceFn fn = nullptr;
+    if (!fn) {
         void* lib = dlopen("libbinder_ndk.so", RTLD_NOW | RTLD_LOCAL);
-        if (!lib) return nullptr;
-        return reinterpret_cast<WaitForServiceFn>(
-                dlsym(lib, "AServiceManager_waitForService"));
-    }();
+        if (lib) {
+            fn = reinterpret_cast<WaitForServiceFn>(
+                    dlsym(lib, "AServiceManager_waitForService"));
+        }
+    }
     return fn;
 }
 

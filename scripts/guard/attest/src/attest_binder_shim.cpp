@@ -13,8 +13,11 @@
 #include <cstddef>
 
 static void *nc_binder_sym(const char *name) {
-    static void *lib = dlopen("libbinder_ndk.so", RTLD_NOW | RTLD_LOCAL);
-    if (!lib) return nullptr;
+    static void *lib = nullptr;
+    if (!lib) {
+        lib = dlopen("libbinder_ndk.so", RTLD_NOW | RTLD_LOCAL);
+        if (!lib) return nullptr;
+    }
     return dlsym(lib, name);
 }
 
@@ -102,3 +105,6 @@ NC_WRAP(bool, AStatus_isOk, (const AStatus *s), (s), false)
 NC_WRAP(binder_exception_t, AStatus_getExceptionCode, (const AStatus *s), (s),
         EX_NONE)
 NC_WRAP(int32_t, AStatus_getServiceSpecificError, (const AStatus *s), (s), 0)
+NC_WRAP(binder_status_t, AStatus_getStatus, (const AStatus *s), (s),
+        STATUS_UNKNOWN_ERROR)
+NC_WRAP(const char *, AStatus_getMessage, (const AStatus *s), (s), nullptr)
