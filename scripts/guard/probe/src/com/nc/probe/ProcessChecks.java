@@ -722,10 +722,11 @@ public final class ProcessChecks {
                 asBinder.setAccessible(true);
                 Object asB = asBinder.invoke(pm);
                 proxyBinderCls = asB == null ? "null" : asB.getClass().getName();
-                // 精确 Class 身份比对（且 BinderProxy 必须 boot 加载），包装/同名类均会被抓。
+                // 精确 Class 对象相等即同时包含加载器身份（ART 中 Class 由 类名+ClassLoader 唯一标识），
+                // 不要再写 bpCls.getClassLoader()==null——ART 的 BootClassLoader 实例非 null 会误杀。
                 Class<?> bpCls = Class.forName("android.os.BinderProxy");
                 boolean okBinder = (asB != null) && (asB.getClass() == Binder.class
-                        || (asB.getClass() == bpCls && bpCls.getClassLoader() == null));
+                        || asB.getClass() == bpCls);
                 if (!okBinder) {
                     detections.add("Proxy.asBinder() 返回 " + proxyBinderCls
                             + "，不是原生 BinderProxy/Binder");
