@@ -129,7 +129,9 @@ int nc_attest_keystore2_generate(const char* package_name,
     if (reason && reason_len) reason[0] = '\0';
     if (!out) return -1;
     memset(out, 0, sizeof(*out));
-    if (!challenge || challenge_len == 0 || challenge_len > 128) {
+    /* alias 格式化读前 6 字节，短于 6 会越界读；调用方固定传 32 字节，
+     * 这里保留最小长度校验，防止公共 API 被误用。 */
+    if (!challenge || challenge_len < 6 || challenge_len > 128) {
         snprintf(reason, reason_len, "invalid challenge");
         return -1;
     }
@@ -149,7 +151,7 @@ int nc_attest_keystore2_generate(const char* package_name,
             ks2::IKeystoreService::fromBinder(binder);
     if (!ks) {
         snprintf(reason, reason_len, "keystore2 fromBinder failed");
-        return 1;
+        return -2; /* 有服务但绑定失败：不允许降级 */
     }
 
     std::shared_ptr<ks2::IKeystoreSecurityLevel> sec;
@@ -157,7 +159,7 @@ int nc_attest_keystore2_generate(const char* package_name,
             ks->getSecurityLevel(km::SecurityLevel::TRUSTED_ENVIRONMENT, &sec);
     if (!st.isOk() || !sec) {
         fmt_status(st, "getSecurityLevel", reason, reason_len);
-        return 1;
+        return -2;
     }
 
     char alias[80];
@@ -197,7 +199,7 @@ int nc_attest_keystore2_generate(const char* package_name,
         fmt_status(st, "generateKey", reason, reason_len);
         /* 可能残留半成品 alias，尽力删一次 */
         (void) ks->deleteKey(key);
-        return 1;
+        return -2;
     }
 
     std::optional<std::vector<uint8_t>> leaf = md.certificate;

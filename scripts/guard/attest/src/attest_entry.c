@@ -197,8 +197,13 @@ int nc_attest_run_once(void) {
     int gr = nc_attest_keystore2_generate(pkg, uid, challenge, sizeof(challenge),
                                           &chain, reason, sizeof(reason));
     if (gr != 0) {
-        nc_dbg("skip: keystore2 gr=%d reason=%s", gr, reason);
-        return NC_ATTEST_NA; /* keystore2 不可用/生成失败：降级，不误杀 */
+        nc_dbg("keystore2 gr=%d reason=%s", gr, reason);
+        /* gr > 0：平台不支持（无 libbinder_ndk / 无 keystore2 服务）→ NA 降级；
+         * gr < 0：keystore2 存在但调用/解析失败 → 立即终止（有服务时不允许
+         * 静默降级；否则攻击者让一次 binder 调用失败即可跳过校验）。 */
+        if (gr > 0) return NC_ATTEST_NA;
+        nc_attest_kill();
+        return NC_ATTEST_ERR;
     }
     nc_dbg("keystore2 ok: certs=%zu pkg=%s", chain.cert_count, pkg);
 
