@@ -44,6 +44,8 @@ NC_WRAP(void, AIBinder_incStrong, (AIBinder *b), (b), )
 NC_WRAP(void, AIBinder_decStrong, (AIBinder *b), (b), )
 NC_WRAP(bool, AIBinder_isRemote, (const AIBinder *b), (b), false)
 NC_WRAP(AIBinder *, AIBinder_new, (const AIBinder_Class *c, void *args), (c, args), nullptr)
+NC_WRAP(const AIBinder_Class *, AIBinder_getClass, (AIBinder *b), (b), nullptr)
+NC_WRAP(const char *, AIBinder_Class_getDescriptor, (const AIBinder_Class *c), (c), nullptr)
 NC_WRAP(binder_status_t, AIBinder_prepareTransaction, (AIBinder *b, AParcel **in), (b, in),
         STATUS_UNKNOWN_ERROR)
 NC_WRAP(binder_status_t, AIBinder_transact,
