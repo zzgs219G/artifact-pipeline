@@ -31,7 +31,10 @@
 /* .ncx 段解锁(2026-12)：本文件 12 个探针已标进加密段，constructor 里
  * 必须先解锁再跑探针，否则调用的是密文 → SIGILL。实现见 nc_guard_unlock.c
  * （与 so-section-lock.py 配套的"开箱"半边）。 */
-extern int ncguard_unlock(void);
+/* nox 注入时由 nc_guard_boot.c 提供；--no-nox / 只勾 envcheck 时不存在，
+ * 必须 weak + 判空（与 nc_heartbeat_arm_constructor 同规则，避免 undefined
+ * symbol 或 weak 未定义直接调用跳 0）。 */
+extern int ncguard_unlock(void) __attribute__((weak));
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <netinet/in.h>
@@ -758,7 +761,7 @@ __attribute__((constructor)) static void env_check_entry(void) {
      * 失败(负数)不阻断——解密失败时下面调探针会崩，但那正是要暴露的问题，
      * 且 selftest 入口已能从 Java 侧读到失败码。
      * 注：本段是新追加的逻辑行，不改动下面任何既有行（AGENTS.md §2.4）。 */
-    ncguard_unlock();
+    if (ncguard_unlock) ncguard_unlock();
     anti_debug_preempt();   /* 2026-10 追加:先抢占(声明不许被调试),再跑探针 */
     /* 心跳武装(2026-10-16 修复):so 加载即倒计时——N 秒内 Java 必须开始喂。
      * nc_link 仅在勾 sigcheck 时入工程,envcheck 单勾时符号缺失 → weak 落空跳过。

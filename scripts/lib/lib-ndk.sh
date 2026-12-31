@@ -183,6 +183,19 @@ PROFEOF
     echo "  [mk] ⚠️ NC_STRDEC_PROFILE=1：编入解密耗时统计（产物不可发布）"
   fi
 
+  # ── Key Attestation 调试日志（仅验证包，产物不可发布）──────────────
+  # NC_ATTEST_DEBUG 默认关闭（release 无 NCATTEST 日志、无 FUSE 文件写入）。
+  # 验证归因时设 NC_ATTEST_DEBUG=1（本地 ndk-build），或走 --strdec-profile
+  # 调试档（已声明「产物不可发布」）自动带 -DNC_ATTEST_DEBUG，可看到
+  # `verify vr=0` / `verify vr=-1` + `TAMPER -> kill`。
+  if [[ "${NC_ATTEST_DEBUG:-0}" == "1" || "${NC_STRDEC_PROFILE:-0}" == "1" ]]; then
+    cat >> "$jni/Application.mk" <<'ATTESTDBGEOF'
+APP_CFLAGS   += -DNC_ATTEST_DEBUG
+APP_CPPFLAGS += -DNC_ATTEST_DEBUG
+ATTESTDBGEOF
+    echo "  [mk] ⚠️ NC_ATTEST_DEBUG=1：编入 attest 调试日志（产物不可发布）"
+  fi
+
   cat > "$jni/Android.mk" <<EOF
 LOCAL_PATH := \$(call my-dir)
 
