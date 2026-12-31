@@ -360,7 +360,6 @@ int nc_attest_check_cert(const uint8_t *cert_der, size_t cert_len,
     return check_app_id(app_id, app_id_len, in, reason, reason_len);
 }
 
-ATTEST_VERIFY_SEC
 /* 收集已验证链上 depth==0 的 leaf 与最大 depth（mbedTLS 仅对已验证成员回调） */
 typedef struct {
     mbedtls_x509_crt *leaf;
@@ -377,6 +376,7 @@ static int attest_vrfy_collect_cb(void *p, mbedtls_x509_crt *crt, int depth,
     return 0;
 }
 
+ATTEST_VERIFY_SEC
 int nc_attest_verify_chain(const nc_attest_input *in,
                            char *reason, size_t reason_len) {
     if (!reason) reason_len = 0;

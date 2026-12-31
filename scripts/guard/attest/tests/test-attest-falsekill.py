@@ -73,6 +73,18 @@ def hex_colon(b):
     return ":".join(f"{x:02x}" for x in b)
 
 
+def pick_host_cc():
+    """统一走仓库 scripts/lib/host-cc.sh 的 nc_pick_host_cc（避免选中 CI 的 NDK aarch64 转发 clang）。"""
+    if os.environ.get("NC_TEST_HOST_CC"):
+        return os.environ["NC_TEST_HOST_CC"]
+    r = subprocess.run(["bash", "-c",
+                        f'source "{os.path.join(ROOT, "scripts", "lib", "host-cc.sh")}" && nc_pick_host_cc'],
+                       capture_output=True, text=True)
+    cc = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else ""
+    if not cc or not shutil.which(cc):
+        raise RuntimeError("nc_pick_host_cc 未找到可用 host 编译器: " + r.stderr)
+    return cc
+
 def run(cmd, cwd=None, check=True):
     r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
     if check and r.returncode != 0:
@@ -194,21 +206,11 @@ class Suite:
         with open(drv, "w") as f:
             f.write(DRIVER_C)
         # 找 host 编译器
-        cc = os.environ.get("CC")
-        if not cc:
-            for c in ("clang", "gcc", "cc"):
-                p = shutil.which(c)
-                if p:
-                    # Termux 下系统 clang 可用；验证可执行
-                    r = subprocess.run([p, "--version"], capture_output=True)
-                    if r.returncode == 0:
-                        cc = p
-                        break
-        assert cc, "no host cc"
+        cc = pick_host_cc()
         objs = []
         cache_dir = os.path.join(os.path.dirname(self.w), "attest-mb-obj-cache")
         # 仅当 self.w 在临时根目录下时可共享；固定用系统临时目录缓存 mbedtls .o 提速
-        cache_dir = os.path.join(tempfile.gettempdir(), "attest-mb-obj-cache-v1")
+        cache_dir = os.path.join(tempfile.gettempdir(), "attest-mb-obj-cache-v2")
         os.makedirs(cache_dir, exist_ok=True)
         for s in sorted(os.listdir(os.path.join(TP, "library"))):
             if not s.endswith(".c"):

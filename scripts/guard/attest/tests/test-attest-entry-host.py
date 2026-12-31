@@ -84,6 +84,18 @@ int nc_attest_verify_chain(const nc_attest_input *in, char *reason, size_t reaso
 """
 
 
+def pick_host_cc():
+    """统一走仓库 scripts/lib/host-cc.sh 的 nc_pick_host_cc（避免选中 CI 的 NDK aarch64 转发 clang）。"""
+    if os.environ.get("NC_TEST_HOST_CC"):
+        return os.environ["NC_TEST_HOST_CC"]
+    r = subprocess.run(["bash", "-c",
+                        f'source "{os.path.join(ROOT, "scripts", "lib", "host-cc.sh")}" && nc_pick_host_cc'],
+                       capture_output=True, text=True)
+    cc = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else ""
+    if not cc or not shutil.which(cc):
+        raise RuntimeError("nc_pick_host_cc 未找到可用 host 编译器: " + r.stderr)
+    return cc
+
 def run(cmd, env=None):
     return subprocess.run(cmd, capture_output=True, text=True, env=env)
 
@@ -113,7 +125,7 @@ static const unsigned char ATTEST_EXPECTED_CERT_SHA256[32] = { [0 ... 31] = 0x11
     os.makedirs(pkgdir, exist_ok=True)
     out_bin = os.path.join(pkgdir, "base.apk")
 
-    cc = os.environ.get("CC") or shutil.which("clang") or shutil.which("gcc") or "cc"
+    cc = pick_host_cc()
     cmd = [cc, "-O1", "-Wall", "-Wno-unused-function", "-DNC_ATTEST_HOST_TEST",
            f"-I{sub}", f"-I{NOX_INC}",
            os.path.join(sub, "attest_entry.c"), os.path.join(sub, "mock.c"),
