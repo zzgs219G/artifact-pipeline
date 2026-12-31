@@ -215,13 +215,27 @@ public final class EnvChecks {
 
             String mapsLineFound = null;
             boolean mapsOk = true;
-            String expectDev = devToString(st.st_dev);
+            long expectMajor = ((st.st_dev >> 8) & 0xfffL) | ((st.st_dev >> 32) & 0xfffff000L);
+            long expectMinor = (st.st_dev & 0xffL)
+                    | (((st.st_dev >> 12) & 0xffffffffL) & 0xffffff00L);
             for (MapsLine m : parseMaps()) {
                 String p = stripDeleted(m.path);
                 if (p == null) continue;
                 if (p.equals(sourceDir) || p.equals(canon)) {
                     if (mapsLineFound == null) mapsLineFound = m.line;
-                    boolean devOk = m.dev != null && m.dev.equalsIgnoreCase(expectDev);
+                    // maps 的 dev 是固定宽度十六进制（如 "00:137"），devToString 去前导零
+                    // 后成 "0:137"，字符串比较会误判 → 拆成 major/minor 数值比较
+                    boolean devOk = false;
+                    if (m.dev != null) {
+                        String[] mp = m.dev.split(":");
+                        if (mp.length == 2) {
+                            try {
+                                devOk = Long.parseLong(mp[0], 16) == expectMajor
+                                        && Long.parseLong(mp[1], 16) == expectMinor;
+                            } catch (NumberFormatException ignored) {
+                            }
+                        }
+                    }
                     boolean inoMapsOk = m.inode >= 0 && m.inode == st.st_ino;
                     if (!devOk || !inoMapsOk) mapsOk = false;
                 }
