@@ -244,6 +244,9 @@ def rebuild_apk(src_apk, dst_apk, replace_entries):
                 zi.external_attr = info.external_attr
                 zi.internal_attr = info.internal_attr
                 zi.create_system = info.create_system
+                # 保留原条目的 extra（含原有对齐/扩展字段）：漏拷会让
+                # extractNativeLibs=false 包里 STORED .so 的页对齐信息丢失。
+                zi.extra = info.extra
                 zout.writestr(zi, data)
             # 新增条目（原包里没有的）
             for name, data in replace_entries.items():
@@ -316,7 +319,10 @@ def zipalign(src, dst):
                  os.path.expanduser('~/逆向工具/bin/zipalign'),
                  os.path.expanduser('~/逆向工具/android-tools/zipalign')):
         if cand and os.path.isfile(cand):
-            r = subprocess.run([cand, '-f', '4', src, dst], capture_output=True, text=True)
+            # -p：把未压缩（STORED）的 .so 按 4096 页对齐。--java-only /
+            # extractNativeLibs=false 的包保留 STORED .so 且系统直接 mmap，
+            # 只做 4 字节对齐会导致加载失败（F-P1-6）。
+            r = subprocess.run([cand, '-f', '-p', '4', src, dst], capture_output=True, text=True)
             if r.returncode == 0:
                 return cand
             raise RuntimeError(f'zipalign 失败:\n{r.stdout}\n{r.stderr}')
