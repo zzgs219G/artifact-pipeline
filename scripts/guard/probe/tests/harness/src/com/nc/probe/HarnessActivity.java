@@ -5,11 +5,16 @@ import android.app.Dialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
+import android.content.pm.Signature;
+import android.content.pm.SigningInfo;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
 import android.os.Bundle;
 import android.util.Log;
 import android.util.TypedValue;
@@ -28,6 +33,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.security.MessageDigest;
 
 /**
  * 真机测试壳 UI（2026-12-31 重做）：渐变头部 + 四项统计 + 筛选 chips +
@@ -58,6 +64,8 @@ public class HarnessActivity extends Activity {
     private LinearLayout filterChips;
     private ProgressBar progressBar;
     private TextView subtitleView;
+    private TextView sigBadgeView;
+    private TextView sigExpectedView;
     private TextView rerunBtn;
     private final TextView[] countViews = new TextView[4];
     private final TextView[] chipViews = new TextView[5];
@@ -192,6 +200,9 @@ public class HarnessActivity extends Activity {
         }
         root.addView(header);
 
+        // 当前安装包签名卡片：打开即见「原签名 xxxx…」/「陌生签名 xxxx…」
+        root.addView(buildSignatureBanner());
+
         // ── 筛选 chips ────────────────────────────────────────
         LinearLayout filterRow = new LinearLayout(this);
         filterRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -259,6 +270,134 @@ public class HarnessActivity extends Activity {
         b.setClickable(true);
         b.setFocusable(true);
         return b;
+    }
+
+    private View buildSignatureBanner() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(C_CARD);
+        bg.setCornerRadius(dp(14));
+        bg.setStroke(dp(1), C_BORDER);
+        box.setBackground(bg);
+        box.setPadding(dp(14), dp(10), dp(14), dp(10));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(dp(12), dp(10), dp(12), 0);
+        box.setLayoutParams(lp);
+
+        TextView cap = new TextView(this);
+        cap.setText("当前安装包签名");
+        cap.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        cap.setTextColor(C_SUB);
+        box.addView(cap);
+
+        sigBadgeView = new TextView(this);
+        sigBadgeView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 19);
+        sigBadgeView.setTypeface(Typeface.create("sans-serif-black", Typeface.BOLD));
+        sigBadgeView.setPadding(0, dp(2), 0, 0);
+        box.addView(sigBadgeView);
+
+        sigExpectedView = new TextView(this);
+        sigExpectedView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        sigExpectedView.setTextColor(C_SUB);
+        sigExpectedView.setPadding(0, dp(2), 0, 0);
+        box.addView(sigExpectedView);
+
+        refreshSignatureBanner();
+        return box;
+    }
+
+    /** 刷新顶部签名卡片：实际安装证书指纹 vs assets/expected.txt 原证书。 */
+    private void refreshSignatureBanner() {
+        if (sigBadgeView == null) return;
+        String expected = readExpectedCert();
+        String[] actuals = readInstalledCertFps();
+        String expShort = shortFp(expected);
+        if (actuals.length == 0) {
+            sigBadgeView.setText("签名读取失败");
+            sigBadgeView.setTextColor(C_AMBER);
+            sigExpectedView.setText(expShort.isEmpty() ? "" : ("预期原签名：" + expShort + "…"));
+            return;
+        }
+        String actual = actuals[0];
+        if (expected.isEmpty()) {
+            sigBadgeView.setText("陌生签名 " + shortFp(actual) + "…");
+            sigBadgeView.setTextColor(C_RED);
+            sigExpectedView.setText("未找到预期原签名（assets/expected.txt）");
+            return;
+        }
+        boolean match = actual.equalsIgnoreCase(expected);
+        if (match) {
+            sigBadgeView.setText("原签名 " + shortFp(actual) + "…");
+            sigBadgeView.setTextColor(C_GREEN);
+        } else {
+            sigBadgeView.setText("陌生签名 " + shortFp(actual) + "…");
+            sigBadgeView.setTextColor(C_RED);
+        }
+        String line = "预期原签名：" + expShort + "…";
+        if (actuals.length > 1) line += "  ·  当前包共 " + actuals.length + " 个签名者";
+        sigExpectedView.setText(line);
+    }
+
+    private String readExpectedCert() {
+        try {
+            String txt = readAsset("expected.txt");
+            for (String line : txt.split("\n")) {
+                if (line.startsWith("cert=")) return line.substring(5).trim();
+            }
+        } catch (Throwable ignored) {
+        }
+        return "";
+    }
+
+    /** 读取当前安装包真实签名证书（SHA-256 大写 hex，可能多个签名者）。 */
+    private String[] readInstalledCertFps() {
+        try {
+            PackageManager pm = getPackageManager();
+            Signature[] sigs = null;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                PackageInfo pi = pm.getPackageInfo(getPackageName(),
+                        PackageManager.GET_SIGNING_CERTIFICATES);
+                SigningInfo si = pi == null ? null : pi.signingInfo;
+                if (si != null) {
+                    sigs = si.getApkContentsSigners();
+                    if (sigs == null || sigs.length == 0) {
+                        sigs = si.getSigningCertificateHistory();
+                    }
+                }
+            } else {
+                PackageInfo pi = pm.getPackageInfo(getPackageName(),
+                        PackageManager.GET_SIGNATURES);
+                sigs = pi == null ? null : pi.signatures;
+            }
+            if (sigs == null || sigs.length == 0) return new String[0];
+            String[] out = new String[sigs.length];
+            for (int i = 0; i < sigs.length; i++) {
+                out[i] = sha256Hex(sigs[i].toByteArray());
+            }
+            return out;
+        } catch (Throwable t) {
+            Log.w(TAG, "读取安装包签名失败", t);
+            return new String[0];
+        }
+    }
+
+    private static String sha256Hex(byte[] data) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        byte[] d = md.digest(data);
+        StringBuilder sb = new StringBuilder(d.length * 2);
+        for (byte b : d) {
+            sb.append(Character.forDigit((b >>> 4) & 0xF, 16));
+            sb.append(Character.forDigit(b & 0xF, 16));
+        }
+        return sb.toString().toUpperCase();
+    }
+
+    private static String shortFp(String fp) {
+        if (fp == null) return "";
+        String s = fp.trim().toUpperCase();
+        return s.length() <= 8 ? s : s.substring(0, 8);
     }
 
     private void startProbe() {
