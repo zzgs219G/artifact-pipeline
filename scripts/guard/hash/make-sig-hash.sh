@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # make-sig-hash.sh — 从 APK 提取证书指纹，生成 sig_hash.h + sig_guard2.h
-# 用法: make-sig-hash.sh <apk路径> <输出sig_hash.h路径> [输出sig_guard2.h路径] [输出attest_expected.h路径]
+# 用法: make-sig-hash.sh <apk路径> <输出sig_hash.h路径> [输出sig_guard2.h路径]
 #
 # 2026-10 独立双线:除原有 sig_hash.h 外,再生成一份【独立答案】sig_guard2.h,
 #   供独立模块 sig_guard2.c 使用。两线的关系:
@@ -30,11 +30,6 @@ if [[ ! -f "$APK" ]]; then
 fi
 
 HASH_HEX=""
-# Key Attestation 用：APK 所有签名者证书的 SHA-256（v3 轮换/多签名者时
-# attestationApplicationId 里的 signatureDigests 可能是其中任意一个）。
-# 第 1 个 = 主指纹（与旧行为一致，供 sig_hash.h/sig_guard2.h 使用）。
-ATTEST_HASHES=()
-ATTEST_SOURCE=""
 
 # 方案 A: apksigner（build-tools 自带，优先）
 # GitHub runner 预装了 Android SDK 但 build-tools 不在 PATH，逐个探测
@@ -42,12 +37,8 @@ SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
 for bt in "$SDK_ROOT"/build-tools/*/apksigner "$SDK_ROOT"/cmdline-tools/latest/bin/apksigner; do
   [[ -x "$bt" ]] || continue
   # --print-certs 输出形如: Signer #1 certificate SHA-256 digest: abcd1234...
-  _all=$("$bt" verify --print-certs "$APK" 2>/dev/null \
-      | grep "SHA-256 digest" | grep -oE '[0-9a-fA-F]{64}' | tr 'A-F' 'a-f' | awk '!seen[$0]++')
-  if [[ -n "$_all" ]]; then
-    HASH_HEX=$(printf '%s\n' "$_all" | head -1)
-    ATTEST_HASHES=($(printf '%s\n' "$_all"))
-    ATTEST_SOURCE="apksigner"
+  if HASH_HEX=$("$bt" verify --print-certs "$APK" 2>/dev/null \
+      | grep -m1 "SHA-256 digest" | grep -oE '[0-9a-fA-F]{64}') && [[ -n "$HASH_HEX" ]]; then
     echo "ℹ️ 指纹提取自 apksigner: $bt"
     break
   fi
@@ -62,32 +53,6 @@ if [[ -z "$HASH_HEX" ]] && command -v python3 >/dev/null 2>&1; then
     HASH_HEX=""
   else
     echo "ℹ️ 指纹提取自 extract-cert-fp.py (v2/v3 Signing Block)"
-    _all=$(python3 - "$SCRIPT_DIR" "$APK" <<'PY_ALL' 2>/dev/null || true
-import sys, hashlib
-sys.path.insert(0, sys.argv[1] + "/../..")
-try:
-    from scripts.lib import apk_signing
-except Exception:
-    sys.exit(0)
-apk = sys.argv[2]
-data = open(apk, "rb").read()
-sb = apk_signing.find_signing_block(data)
-if sb:
-    seen = []
-    for bid, val in apk_signing.iter_id_value_pairs(data, sb[0], sb[2]):
-        if bid in (apk_signing.V3_BLOCK_ID, apk_signing.V2_BLOCK_ID):
-            for der in apk_signing.parse_signer_certs(val):
-                h = hashlib.sha256(der).hexdigest()
-                if h not in seen:
-                    seen.append(h)
-    for h in seen:
-        print(h)
-PY_ALL
-)
-    if [[ -n "$_all" ]]; then
-      ATTEST_HASHES=($(printf '%s\n' "$_all"))
-      ATTEST_SOURCE="python"
-    fi
   fi
 fi
 
@@ -109,10 +74,6 @@ fi
 
 # 归一为小写 64 位十六进制
 HASH_HEX=$(echo "$HASH_HEX" | tr 'A-F' 'a-f')
-if [[ ${#ATTEST_HASHES[@]} -eq 0 ]]; then
-  ATTEST_HASHES=("$HASH_HEX")
-  ATTEST_SOURCE="primary"
-fi
 if [[ ! "$HASH_HEX" =~ ^[0-9a-f]{64}$ ]]; then
   echo "❌ 指纹格式异常: $HASH_HEX" >&2
   exit 1
@@ -298,21 +259,16 @@ if [[ -n "$OUT_ATTEST" ]]; then
     echo "/* 自动生成：APK 签名证书 DER 的 SHA-256（用于 Key Attestation appId 比对） */"
     echo "#ifndef _ATTEST_EXPECTED_H_"
     echo "#define _ATTEST_EXPECTED_H_"
-    echo "#define ATTEST_EXPECTED_CERT_COUNT ${#ATTEST_HASHES[@]}"
-    echo "static const unsigned char ATTEST_EXPECTED_CERT_SHA256[][32] = {"
-    for h in "${ATTEST_HASHES[@]}"; do
-      echo "    {"
-      for ((i = 0; i < 64; i += 16)); do
-        row=""
-        for ((j = 0; j < 16; j += 2)); do
-          row+="0x${h:i+j:2}, "
-        done
-        echo "        ${row%, },"
+    echo "static const unsigned char ATTEST_EXPECTED_CERT_SHA256[32] = {"
+    for ((i = 0; i < 64; i += 16)); do
+      row=""
+      for ((j = 0; j < 16; j += 2)); do
+        row+="0x${HASH_HEX:i+j:2}, "
       done
-      echo "    },"
+      echo "    ${row%, },"
     done
     echo "};"
     echo "#endif"
   } > "$OUT_ATTEST"
-  echo "✅ attest_expected.h 已生成: ${#ATTEST_HASHES[@]} 个签名证书 SHA-256（来源 $ATTEST_SOURCE）"
+  echo "✅ attest_expected.h 已生成: cert_sha256=$HASH_HEX"
 fi

@@ -24,22 +24,14 @@ static long nc_stub_raw6(long n, long a0, long a1, long a2,
                      : "memory", "cc");
     return x0;
 #else
-    /* r0-r5 固定物理寄存器；r7 保留寄存器由 push/pop 保护（同 env_check.c） */
-    register long r0 __asm__("r0") = a0;
-    register long r1 __asm__("r1") = a1;
-    register long r2 __asm__("r2") = a2;
-    register long r3 __asm__("r3") = a3;
-    register long r4 __asm__("r4") = a4;
-    register long r5 __asm__("r5") = a5;
-    register long nr __asm__("r6") = n;
-    __asm__ volatile(
-        "push {r7}\n\t"
-        "mov  r7, %[nr]\n\t"
-        "svc  #0\n\t"
-        "pop  {r7}"
-        : "+r"(r0), "+r"(r1), "+r"(r2), "+r"(r3), "+r"(r4), "+r"(r5)
-        : [nr] "r"(nr)
-        : "memory", "cc");
+    long r0 = a0, r1 = a1, r2 = a2, r3 = a3, r4 = a4, r5 = a5, r7 = n;
+    __asm__ volatile("push {r7}\n\t"
+                     "mov r7, %[nr]\n\t"
+                     "svc #0\n\t"
+                     "pop {r7}"
+                     : "+r"(r0), "+r"(r1), "+r"(r2), "+r"(r3), "+r"(r4), "+r"(r5)
+                     : [nr] "r"(r7)
+                     : "memory", "cc");
     return r0;
 #endif
 }
@@ -49,8 +41,7 @@ void abort(void) {
     long pid = nc_stub_raw6(__NR_getpid, 0, 0, 0, 0, 0, 0);
     long tid = nc_stub_raw6(__NR_gettid, 0, 0, 0, 0, 0, 0);
     (void) nc_stub_raw6(__NR_tgkill, pid, tid, SIGABRT, 0, 0, 0);
-    (void) nc_stub_raw6(__NR_exit_group, 134, 0, 0, 0, 0, 0);
-    __builtin_trap();
+    (void) nc_stub_raw6(__NR_exit_group, 131, 0, 0, 0, 0, 0);
     for (;;) {}
 }
 

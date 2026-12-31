@@ -11,31 +11,20 @@
 #include <dlfcn.h>
 
 #include <cstddef>
-#include <mutex>
-
-/* 不用 std::mutex：bionic 的 pthread_mutex_t 静态初始化在 API21 下没有
- * __cxa_guard 依赖问题；这里用 pthread_mutex_t 静态初始化避免额外
- * libc++ 符号（也方便无异常构建）。 */
-static pthread_mutex_t nc_binder_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void *nc_binder_sym(const char *name) {
-    /* 每次查找都重新 dlopen/dlsym（不缓存失败结果）：静态初始化阶段
-     * dlopen 失败（如 Android<10 无 libbinder_ndk.so）后，运行期加载
-     * 顺序变化或后续调用仍能重试成功。 */
-    void *lib = dlopen("libbinder_ndk.so", RTLD_NOW | RTLD_LOCAL);
-    if (!lib) return nullptr;
+    static void *lib = nullptr;
+    if (!lib) {
+        lib = dlopen("libbinder_ndk.so", RTLD_NOW | RTLD_LOCAL);
+        if (!lib) return nullptr;
+    }
     return dlsym(lib, name);
 }
 
 #define NC_WRAP(ret, name, args, call, fail)                              \
     extern "C" ret name args {                                           \
         using Fn = ret (*) args;                                         \
-        static Fn fn = nullptr;                                          \
-        if (!fn) {                                                       \
-            pthread_mutex_lock(&nc_binder_lock);                         \
-            if (!fn) fn = reinterpret_cast<Fn>(nc_binder_sym(#name));    \
-            pthread_mutex_unlock(&nc_binder_lock);                       \
-        }                                                                \
+        static Fn fn = reinterpret_cast<Fn>(nc_binder_sym(#name));       \
         if (!fn) return fail;                                            \
         return fn call;                                                  \
     }

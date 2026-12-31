@@ -1,4 +1,3 @@
-#include <pthread.h>
 /*
  * This file is auto-generated.  DO NOT MODIFY.
  * Using: /data/data/com.termux/files/home/android-sdk/build-tools/35.0.0/aidl --lang=ndk --structured --stability=vintf -I aidl -o out_min/src -h out_min/include aidl/android/hardware/security/keymint/Algorithm.aidl aidl/android/hardware/security/keymint/BlockMode.aidl aidl/android/hardware/security/keymint/Digest.aidl aidl/android/hardware/security/keymint/EcCurve.aidl aidl/android/hardware/security/keymint/HardwareAuthenticatorType.aidl aidl/android/hardware/security/keymint/KeyOrigin.aidl aidl/android/hardware/security/keymint/KeyParameter.aidl aidl/android/hardware/security/keymint/KeyParameterValue.aidl aidl/android/hardware/security/keymint/KeyPurpose.aidl aidl/android/hardware/security/keymint/PaddingMode.aidl aidl/android/hardware/security/keymint/SecurityLevel.aidl aidl/android/hardware/security/keymint/Tag.aidl aidl/android/hardware/security/keymint/TagType.aidl aidl/android/system/keystore2/AuthenticatorSpec.aidl aidl/android/system/keystore2/Authorization.aidl aidl/android/system/keystore2/CreateOperationResponse.aidl aidl/android/system/keystore2/Domain.aidl aidl/android/system/keystore2/EphemeralStorageKeyResponse.aidl aidl/android/system/keystore2/IKeystoreOperation.aidl aidl/android/system/keystore2/IKeystoreSecurityLevel.aidl aidl/android/system/keystore2/IKeystoreService.aidl aidl/android/system/keystore2/KeyDescriptor.aidl aidl/android/system/keystore2/KeyEntryResponse.aidl aidl/android/system/keystore2/KeyMetadata.aidl aidl/android/system/keystore2/KeyParameters.aidl aidl/android/system/keystore2/OperationChallenge.aidl aidl/android/system/keystore2/ResponseCode.aidl
@@ -677,23 +676,12 @@ IKeystoreService::~IKeystoreService() {}
 
 std::shared_ptr<IKeystoreService> IKeystoreService::fromBinder(const ::ndk::SpAIBinder& binder) {
   if (binder.get() == nullptr) return nullptr;
-  /* 手工补丁：AIDL 重新生成会覆盖，见 attest/README.md。
-   * 1) 惰性 defineClass 加 std::call_once，避免并发 fromBinder 竞争泄漏；
-   * 2) AIBinder_associateClass 失败时 binder 未关联 class，
-   *    prepareTransaction 会返回 INVALID_OPERATION(-129)，直接返回 nullptr
-   *    （上层按“有服务但绑定失败”处理，不再静默继续）。 */
-  /* pthread_once 静态初始化，避免 std::call_once/cxa_guard 额外符号 */
-  static pthread_once_t once = PTHREAD_ONCE_INIT;
-  pthread_once(&once, []() {
-    if (_g_aidl_android_system_keystore2_IKeystoreService_clazz == nullptr) {
-      _g_aidl_android_system_keystore2_IKeystoreService_clazz =
-          ::ndk::ICInterface::defineClass(descriptor, _aidl_android_system_keystore2_IKeystoreService_onTransact);
-    }
-  });
-  if (_g_aidl_android_system_keystore2_IKeystoreService_clazz == nullptr) return nullptr;
-
-  if (!AIBinder_associateClass(binder.get(), _g_aidl_android_system_keystore2_IKeystoreService_clazz)) {
-    return nullptr;
+  if (_g_aidl_android_system_keystore2_IKeystoreService_clazz == nullptr) {
+    _g_aidl_android_system_keystore2_IKeystoreService_clazz =
+        ::ndk::ICInterface::defineClass(descriptor, _aidl_android_system_keystore2_IKeystoreService_onTransact);
+  }
+  if (_g_aidl_android_system_keystore2_IKeystoreService_clazz != nullptr) {
+    (void)AIBinder_associateClass(binder.get(), _g_aidl_android_system_keystore2_IKeystoreService_clazz);
   }
   return ::ndk::SharedRefBase::make<BpKeystoreService>(binder);
 }
