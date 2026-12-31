@@ -19,7 +19,7 @@ static unsigned char *readf(const char *p, size_t *n) {
 
 int main(int argc, char **argv) {
     const char *dir = argc > 1 ? argv[1] : "fixtures";
-    int mode = argc > 2 ? atoi(argv[2]) : 0; /* 0=ok 1=bad challenge 2=bad digest 3=time-tampered cert */
+    int mode = argc > 2 ? atoi(argv[2]) : 0; /* 0=ok 1=bad challenge 2=bad digest 3=bad-leaf-signature */
     char path[512];
     size_t ll, rl, cl, dl;
     snprintf(path, sizeof(path), "%s/leaf.der", dir);
@@ -56,9 +56,9 @@ int main(int argc, char **argv) {
     free(leaf); free(root); free(ch); free(dg);
     if (mode == 0) return r == NC_ATTEST_OK ? 0 : 1;
     if (mode == 3) {
-        /* 签名被翻转 → mbedTLS 报 NOT_TRUSTED 类失败，新策略归为 ERR（不误杀），
-         * 但绝不能是 OK / NA。 */
-        return (r == NC_ATTEST_ERR || r == NC_ATTEST_TAMPER) ? 0 : 1;
+        /* 签名被翻转 → mbedTLS 报 NOT_TRUSTED(0x8) → 当前策略精确归 ERR（不杀），
+         * 精确断言 ERR（禁止 ERR||TAMPER 双接受假绿，AGENTS §2.2）。 */
+        return r == NC_ATTEST_ERR ? 0 : 1;
     }
     return r == NC_ATTEST_TAMPER ? 0 : 1;
 }

@@ -5,6 +5,7 @@
 #include <stdarg.h>
 #include <stddef.h>
 #include <signal.h>
+#include <errno.h>
 #include <sys/syscall.h>
 
 #if defined(__aarch64__) || defined(__arm__)
@@ -65,6 +66,15 @@ long syscall(long number, ...) {
     long a4 = va_arg(ap, long);
     long a5 = va_arg(ap, long);
     va_end(ap);
-    return nc_stub_raw6(number, a0, a1, a2, a3, a4, a5);
+    /* 必须遵循 libc syscall() 的 errno 契约（raw -errno 对调用方是不可见的）：
+     * 静态链接的 libunwind 在 UnwindCursor 里调 syscall 后读取 errno==EFAULT
+     * 判断目标地址是否可读；原实现直接返回 raw -14 且不写 errno，会导致
+     * libunwind 把不可读 IP 误判为可读而二次 SIGSEGV（arm64 实测绑定）。 */
+    long r = nc_stub_raw6(number, a0, a1, a2, a3, a4, a5);
+    if (r < 0 && r >= -4095) {
+        errno = (int)(-r);
+        return -1;
+    }
+    return r;
 }
 #endif

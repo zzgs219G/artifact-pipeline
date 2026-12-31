@@ -61,9 +61,12 @@ APP_STL := c++_static
 #    显式 goto 分发，不依赖 .eh_frame，所以安全。
 # ⚠️ 2026-12-31：-fno-asynchronous-unwind-tables（C/C++ 都加）——即使开了
 #    -fno-unwind-tables，C 编译单元在 aarch64 上默认仍生成 .eh_frame
-#    （实测 libnc.so 的 .eh_frame 40KB + .eh_frame_hdr 11KB ≈ 51KB 纯元数据）。
-#    它只用于崩溃 tombstone 的自然回溯（调试体验），不参与任何运行逻辑，
-#    去掉无功能/兼容性风险。这是唯一"直接砍无风险"的体积项。
+#    （实测 libnc.so 的 .eh_frame 40KB + .eh_frame_hdr 11KB ≈ 51KB 元数据）。
+# ⚠️ 2026-12-31 审查纠偏（AI审核 #2 P2-8）：此前注释称"完全不参与运行逻辑、
+#    零风险"不准确——本工程源码虽 -fno-exceptions，但静态链接的预编译 libc++
+#    在 OOM 分配失败时仍抛 std::bad_alloc；模块帧无 FDE 时无法 unwind 跨过
+#    本模块帧，不会优雅降级而可能 terminate/abort（另生产 protect.sh
+#    --strip-meta 本来就删 .eh_frame）。非 OOM 正常路径不参与运行逻辑。
 APP_CPPFLAGS += -fvisibility=hidden -fno-ident -Oz -ffunction-sections -fdata-sections \
                 -fno-exceptions -fno-rtti -fno-unwind-tables \
                 -fno-asynchronous-unwind-tables

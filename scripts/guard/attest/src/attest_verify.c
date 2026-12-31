@@ -165,7 +165,7 @@ static int check_app_id(const uint8_t *der, size_t len, const nc_attest_input *i
     Der seq;
     if (der_read(der, len, &p, &seq) != 0 || !der_expect(&seq, 0, 1, 16)) {
         snprintf(reason, rlen, "invalid AttestationApplicationId DER");
-        return NC_ATTEST_TAMPER;
+        return NC_ATTEST_ERR;
     }
     size_t q = 0;
     Der pkgs, digs;
@@ -174,7 +174,7 @@ static int check_app_id(const uint8_t *der, size_t len, const nc_attest_input *i
         || der_read(seq.val, seq.len, &q, &digs) != 0
         || !der_expect(&digs, 0, 1, 17)) {
         snprintf(reason, rlen, "invalid AttestationApplicationId sets");
-        return NC_ATTEST_TAMPER;
+        return NC_ATTEST_ERR;
     }
 
     int pkg_ok = 0;
@@ -184,14 +184,14 @@ static int check_app_id(const uint8_t *der, size_t len, const nc_attest_input *i
         if (der_read(pkgs.val, pkgs.len, &a, &info) != 0
             || !der_expect(&info, 0, 1, 16)) {
             snprintf(reason, rlen, "invalid package_info");
-            return NC_ATTEST_TAMPER;
+            return NC_ATTEST_ERR;
         }
         size_t b = 0;
         Der name;
         if (der_read(info.val, info.len, &b, &name) != 0
             || !der_expect(&name, 0, 0, 4)) {
             snprintf(reason, rlen, "invalid package_name");
-            return NC_ATTEST_TAMPER;
+            return NC_ATTEST_ERR;
         }
         if (name.len == in->package_name_len
             && memcmp(name.val, in->package_name, name.len) == 0) {
@@ -207,20 +207,25 @@ static int check_app_id(const uint8_t *der, size_t len, const nc_attest_input *i
         if (der_read(digs.val, digs.len, &d, &sig) != 0
             || !der_expect(&sig, 0, 0, 4)) {
             snprintf(reason, rlen, "invalid signature_digest");
-            return NC_ATTEST_TAMPER;
+            return NC_ATTEST_ERR;
         }
         if (sig.len == 32 && memcmp(sig.val, in->expected_cert_sha256, 32) == 0) {
             sig_ok = 1;
         }
     }
 
-    if (!pkg_ok) {
-        snprintf(reason, rlen, "attestation package name mismatch");
-        return NC_ATTEST_TAMPER;
-    }
+    /* 2026-12-31 防误杀解耦：签名摘要是否包含原开发者证书才是重签的本质判据
+     * （AAID 由系统侧 keystore2 按调用 UID 生成，App 进程改 open/getuid 改不了它）。
+     * 只有 sig_ok==0 才判 TAMPER；sig_ok==1 但本次包名候选没猜中 manifest 包名
+     * （自定义非冒号进程名/maps 撞到其它 APK）返回 NA 让外层换包名候选再试，
+     * 全部候选仍 NA 则降级不杀，绝不因猜包名误杀正常用户。 */
     if (!sig_ok) {
         snprintf(reason, rlen, "attestation signature digest mismatch");
         return NC_ATTEST_TAMPER;
+    }
+    if (!pkg_ok) {
+        snprintf(reason, rlen, "attestation package name mismatch (sig matched)");
+        return NC_ATTEST_NA;
     }
     return NC_ATTEST_OK;
 }
@@ -232,6 +237,10 @@ int nc_attest_check_cert(const uint8_t *cert_der, size_t cert_len,
                          int *out_keymaster_level,
                          char *reason, size_t reason_len) {
     if (!reason) reason_len = 0;
+    if (!in) {
+        if (reason_len) snprintf(reason, reason_len, "null input");
+        return NC_ATTEST_ERR;
+    }
     if (!cert_der || cert_len == 0) {
         snprintf(reason, reason_len, "empty cert");
         return NC_ATTEST_ERR;
@@ -241,7 +250,7 @@ int nc_attest_check_cert(const uint8_t *cert_der, size_t cert_len,
     int found = find_cert_attestation_ext(cert_der, cert_len, &ext, &ext_len);
     if (found < 0) {
         snprintf(reason, reason_len, "parse certificate extensions failed");
-        return NC_ATTEST_TAMPER;
+        return NC_ATTEST_ERR;
     }
     if (found == 0) return NC_ATTEST_NA;
 
@@ -317,7 +326,7 @@ int nc_attest_check_cert(const uint8_t *cert_der, size_t cert_len,
     /* 4 attestationChallenge OCTET STRING */
     if (!der_expect(&f[4], 0, 0, 4)) {
         snprintf(reason, reason_len, "invalid attestationChallenge type");
-        return NC_ATTEST_TAMPER;
+        return NC_ATTEST_ERR;
     }
     if (f[4].len != in->challenge_len
         || memcmp(f[4].val, in->challenge, in->challenge_len) != 0) {
@@ -328,35 +337,56 @@ int nc_attest_check_cert(const uint8_t *cert_der, size_t cert_len,
     /* 6 softwareEnforced / 7 teeEnforced */
     if (!der_expect(&f[6], 0, 1, 16) || !der_expect(&f[7], 0, 1, 16)) {
         snprintf(reason, reason_len, "invalid AuthorizationList");
-        return NC_ATTEST_TAMPER;
+        return NC_ATTEST_ERR;
     }
     const uint8_t *app_id = NULL;
     size_t app_id_len = 0;
     int r = find_tag_709(f[6].val, f[6].len, &app_id, &app_id_len);
     if (r < 0) {
         snprintf(reason, reason_len, "invalid softwareEnforced tag 709");
-        return NC_ATTEST_TAMPER;
+        return NC_ATTEST_ERR;
     }
     if (r == 0) {
         r = find_tag_709(f[7].val, f[7].len, &app_id, &app_id_len);
         if (r < 0) {
             snprintf(reason, reason_len, "invalid teeEnforced tag 709");
-            return NC_ATTEST_TAMPER;
+            return NC_ATTEST_ERR;
         }
     }
     if (r == 0) {
         snprintf(reason, reason_len, "attestationApplicationId missing");
-        return NC_ATTEST_TAMPER;
+        return NC_ATTEST_ERR;
     }
     return check_app_id(app_id, app_id_len, in, reason, reason_len);
 }
 
 ATTEST_VERIFY_SEC
+/* 收集已验证链上 depth==0 的 leaf 与最大 depth（mbedTLS 仅对已验证成员回调） */
+typedef struct {
+    mbedtls_x509_crt *leaf;
+    int max_depth;
+} attest_verify_chain_cb_ctx;
+
+static int attest_vrfy_collect_cb(void *p, mbedtls_x509_crt *crt, int depth,
+                                  uint32_t *flags) {
+    attest_verify_chain_cb_ctx *ctx = (attest_verify_chain_cb_ctx *) p;
+    (void) flags;   /* 不改动 mbedTLS 计算的 flags，沿用外层 compat_bits 判定 */
+    if (!ctx) return 0;
+    if (depth > ctx->max_depth) ctx->max_depth = depth;
+    if (depth == 0) ctx->leaf = crt;
+    return 0;
+}
+
 int nc_attest_verify_chain(const nc_attest_input *in,
                            char *reason, size_t reason_len) {
     if (!reason) reason_len = 0;
     if (!in || in->cert_count == 0 || !in->certs || !in->cert_lens) {
         snprintf(reason, reason_len, "empty certificate chain");
+        return NC_ATTEST_ERR;
+    }
+    if (!in->challenge || in->challenge_len == 0
+        || !in->package_name || in->package_name_len == 0) {
+        snprintf(reason, reason_len, "empty challenge or package name");
         return NC_ATTEST_ERR;
     }
 
@@ -371,6 +401,12 @@ int nc_attest_verify_chain(const nc_attest_input *in,
                 sizeof(ATTEST_ROOTS_PEM));
         /* mbedtls 返回 >0 表示「部分根解析失败，其余成功」；只有负值或
          * 一张根都没解析出来才算失败（否则追加 PQC/新根会全量误杀）。 */
+        /* 内存分配失败（OOM）不是篡改证据 → ERR 不杀（防极端内存压力误杀） */
+        if (rpr == MBEDTLS_ERR_X509_ALLOC_FAILED) {
+            snprintf(reason, reason_len, "roots parse alloc failed");
+            ret = NC_ATTEST_ERR;
+            goto out;
+        }
         if (rpr < 0 || roots.version == 0) {
             snprintf(reason, reason_len, "parse embedded roots failed (%d)", rpr);
             ret = NC_ATTEST_TAMPER; /* 内嵌根损坏=fail-closed */
@@ -396,7 +432,9 @@ int nc_attest_verify_chain(const nc_attest_input *in,
     }
 
     uint32_t flags = 0;
-    int vr = mbedtls_x509_crt_verify(&chain, &roots, NULL, NULL, &flags, NULL, NULL);
+    attest_verify_chain_cb_ctx cb_ctx = { NULL, 0 };
+    int vr = mbedtls_x509_crt_verify(&chain, &roots, NULL, NULL, &flags,
+                                     attest_vrfy_collect_cb, &cb_ctx);
     if (vr != 0 || flags != 0) {
         snprintf(reason, reason_len, "certificate chain verify failed (vr=%d flags=0x%x)",
                  vr, (unsigned) flags);
@@ -420,20 +458,39 @@ int nc_attest_verify_chain(const nc_attest_input *in,
         goto out;
     }
 
-    /* 官方：从根往下找第一张（离根最近）带 attestation 扩展的证书 */
-    int found_any = 0;
-    for (size_t i = in->cert_count; i-- > 0;) {
-        int level = -1, keylevel = -1;
-        int c = nc_attest_check_cert(in->certs[i], in->cert_lens[i], in,
-                                     &level, &keylevel, reason, reason_len);
-        if (c == NC_ATTEST_NA) continue;
-        found_any = 1;
-        ret = c;
+    /* 2026-12-31 P0-1 修复：只对已验证链的 leaf（depth==0）做扩展校验，
+     * 严禁再扫未验签的原始输入数组（原实现下标倒序挑证书，遇到 mbedTLS
+     * 「受信根即 EE 短路」（x509_crt.c:2608）时，`[内嵌根 R, 自签伪造证书 F]`
+     * 会绕过验签拿 F 的伪造扩展返回 OK）。 */
+    {
+        mbedtls_x509_crt *leaf = cb_ctx.leaf;
+        int bad_shape = (leaf == NULL || cb_ctx.max_depth < 1);
+        if (!bad_shape) {
+            /* leaf 不能自签（真 keystore2 的 leaf 由 CA 签发） */
+            if (leaf->issuer_raw.len == leaf->subject_raw.len
+                && leaf->issuer_raw.len > 0
+                && memcmp(leaf->issuer_raw.p, leaf->subject_raw.p,
+                          leaf->issuer_raw.len) == 0) {
+                bad_shape = 1;
+            }
+            /* leaf 不能是内嵌受信根本身 */
+            for (const mbedtls_x509_crt *r = &roots; r != NULL && !bad_shape;
+                 r = r->next) {
+                if (r->raw.len == leaf->raw.len
+                    && r->raw.len > 0
+                    && memcmp(r->raw.p, leaf->raw.p, r->raw.len) == 0) {
+                    bad_shape = 1;
+                }
+            }
+        }
+        if (bad_shape) {
+            snprintf(reason, reason_len, "invalid chain leaf shape (root/self-signed)");
+            ret = NC_ATTEST_TAMPER;
+            goto out;
+        }
+        ret = nc_attest_check_cert(leaf->raw.p, leaf->raw.len, in,
+                                   NULL, NULL, reason, reason_len);
         goto out;
-    }
-    if (!found_any) {
-        snprintf(reason, reason_len, "no attestation extension in chain");
-        ret = NC_ATTEST_NA;
     }
 
 out:

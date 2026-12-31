@@ -895,6 +895,16 @@ jobs:
         if: steps.scope.outputs.code == 'true'
         run: python3 scripts/guard/tests/test-no-static-buffers.py
 
+      # 2026-12-31：Key Attestation host 行为测试（含防误杀与防假绿 P0-1 用例）。
+      # 此前 attest 零 CI 覆盖，防误杀分支被改坏也全绿（AI审核 #4 变异实测）。
+      # 不挂 skip 分支：缺依赖直接红。
+      - name: Key Attestation 行为测试（验链/防误杀/防P0-1假绿 + entry 杀与放行编排）
+        if: steps.scope.outputs.code == 'true'
+        run: |
+          bash scripts/guard/attest/tests/test-attest-verify.sh
+          python3 scripts/guard/attest/tests/test-attest-falsekill.py
+          python3 scripts/guard/attest/tests/test-attest-entry-host.py
+
       # 2026-12-17 加：被引用的 `AGENTS.md §N` 必须真的存在。
       # 起因：§3.3 被 11 处注释引用（protect.sh 8 处），但文档里从来没有
       # 这一节 —— 悬空引用会让读的人以为自己看漏了，或"自己编一个"。

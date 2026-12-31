@@ -88,7 +88,7 @@ public final class ProbeUtil {
     }
 
     public static String norm(String fp) {
-        return fp == null ? null : fp.replace(":", "").trim().toUpperCase(Locale.US);
+        return fp == null ? null : fp.replace(":", "").replaceAll("\\s+", "").toUpperCase(Locale.US);
     }
 
     public static Signature[] signers(PackageInfo pi) {
@@ -96,7 +96,11 @@ public final class ProbeUtil {
         if (Build.VERSION.SDK_INT >= 28) {
             SigningInfo si = pi.signingInfo;
             if (si != null) {
-                return si.getApkContentsSigners();
+                try {
+                    Signature[] arr = si.getApkContentsSigners();
+                    if (arr != null && arr.length > 0) return arr;
+                } catch (Throwable ignored) {
+                }
             }
         }
         return pi.signatures;

@@ -722,7 +722,17 @@ static void env_check_run(void) {
     r = libc_text_crc_probe();
     /*LSG:ENV_CRC|【数据】libc .text 内存完整性校验结果*/
     envlog_c(0, LSG_ENV_CRC, r ? "hit" : "clean");
-    if (!hit && r) hit = 1;
+    /* 2026-12-31 经用户授权修误杀：与下方 watchdog 分支对齐——自家 uncheck
+     * （libusign.so）shadowhook 改写 libc 后 .text CRC 必不等；watchdog 已有
+     * own_uncheck_lib_present() 豁免而初始分支漏了，导致 F==B 正常包也会
+     * 在进主页后典型 ~7~10s 被 env_delayed_kill 误杀（SIGABRT）。 */
+    if (!hit && r) {
+        if (own_uncheck_lib_present != NULL && own_uncheck_lib_present()) {
+            /* 自家 uncheck hook，不算入侵 */
+        } else {
+            hit = 1;
+        }
+    }
 
     r = self_text_crc_probe();
     /*LSG:ENV_SELF_CRC|【数据】本 so .text 内存完整性校验结果*/

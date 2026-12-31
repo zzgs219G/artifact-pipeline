@@ -44,7 +44,6 @@ static void nc_dbg(const char *fmt, ...) {
 #include "attest_expected.h"
 #include "nc_guard_layout.h"
 
-#if defined(__aarch64__) || defined(__arm__)
 static long nc_raw_syscall6(long n, long a0, long a1, long a2,
                            long a3, long a4, long a5) {
 #if defined(__aarch64__)
@@ -60,7 +59,7 @@ static long nc_raw_syscall6(long n, long a0, long a1, long a2,
                      : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
                      : "memory", "cc");
     return x0;
-#else
+#elif defined(__arm__)
     /* r0-r5 必须通过 register asm 固定到物理寄存器：普通 "+r" 约束会让
      * 编译器把 sysno 放进 r0、把参数分散到其它寄存器（armv7 -Oz 实测），
      * 导致 getrandom/tgkill 参数错位。r7 是 Thumb 保留寄存器，不能用
@@ -81,14 +80,19 @@ static long nc_raw_syscall6(long n, long a0, long a1, long a2,
         : [nr] "r"(nr)
         : "memory", "cc");
     return r0;
+#else
+    return syscall(n, a0, a1, a2, a3, a4, a5);
 #endif
 }
 
+#if defined(__aarch64__) || defined(__arm__)
 static int nc_fill_random(uint8_t *buf, size_t len) {
     size_t off = 0;
+    int eintr_retries = 0;
     while (off < len) {
         long r = nc_raw_syscall6(__NR_getrandom, (long)(buf + off),
                                  (long)(len - off), 0, 0, 0, 0);
+        if (r == -4 /* -EINTR */ && ++eintr_retries <= 8) continue;
         if (r <= 0) return -1;
         off += (size_t)r;
     }
@@ -234,7 +238,7 @@ int nc_attest_run_once(void) {
         return NC_ATTEST_NA;
     }
 
-    uint32_t uid = (uint32_t)getuid();
+    uint32_t uid = (uint32_t)nc_raw_syscall6(__NR_getuid, 0, 0, 0, 0, 0, 0);
     uint32_t app_uid = uid % 100000u;
     if (app_uid >= 99000u) {
         nc_dbg("skip: isolated uid=%u", uid);
@@ -280,21 +284,37 @@ int nc_attest_run_once(void) {
     in.challenge_len = sizeof(challenge);
     /* 候选包名逐个试：任一与 attestationApplicationId 匹配即可
      * （自定义进程名时 maps 反推的才是 manifest 包名）。 */
-    int vr = NC_ATTEST_TAMPER;
-    for (size_t pi = 0; pi < pkg_count && vr != NC_ATTEST_OK; pi++) {
+    /* 聚合优先级：OK（任一组合全匹配） > NA（签名匹配但包名未中 / 平台降级，不杀）
+     * > ERR（链/结构解析失败，不杀） > TAMPER（签名摘要不含原证书，才杀）。
+     * 这样多证书摘要/多包名候选交叉时，绝不会用一个不匹配 hash 的 TAMPER 去掩盖
+     * 另一个匹配 hash 因包名未中的 NA 而误杀自家包。 */
+    int vr = NC_ATTEST_NA;
+    int saw_na = 0, saw_err = 0, saw_tamper = 0, done = 0;
+    for (size_t pi = 0; pi < pkg_count && !done; pi++) {
         in.package_name = pkgs[pi];
         in.package_name_len = strlen(pkgs[pi]);
+        int n_hash = 1;
 #ifdef ATTEST_EXPECTED_CERT_COUNT
-        for (int hi = 0; hi < ATTEST_EXPECTED_CERT_COUNT && vr != NC_ATTEST_OK; hi++) {
-            memcpy(in.expected_cert_sha256, ATTEST_EXPECTED_CERT_SHA256[hi], 32);
-            vr = nc_attest_verify_chain(&in, reason, sizeof(reason));
-            if (vr == NC_ATTEST_ERR || vr == NC_ATTEST_NA) break;
-        }
-#else
-        memcpy(in.expected_cert_sha256, ATTEST_EXPECTED_CERT_SHA256, 32);
-        vr = nc_attest_verify_chain(&in, reason, sizeof(reason));
+        n_hash = ATTEST_EXPECTED_CERT_COUNT;
 #endif
-        if (vr == NC_ATTEST_ERR || vr == NC_ATTEST_NA) break;
+        for (int hi = 0; hi < n_hash; hi++) {
+#ifdef ATTEST_EXPECTED_CERT_COUNT
+            memcpy(in.expected_cert_sha256, ATTEST_EXPECTED_CERT_SHA256[hi], 32);
+#else
+            memcpy(in.expected_cert_sha256, ATTEST_EXPECTED_CERT_SHA256, 32);
+#endif
+            int r = nc_attest_verify_chain(&in, reason, sizeof(reason));
+            if (r == NC_ATTEST_OK) { vr = r; done = 1; break; }
+            if (r == NC_ATTEST_NA) saw_na = 1;
+            else if (r == NC_ATTEST_TAMPER) saw_tamper = 1;
+            else saw_err = 1;
+        }
+    }
+    if (!done) {
+        if (saw_na) vr = NC_ATTEST_NA;
+        else if (saw_err) vr = NC_ATTEST_ERR;
+        else if (saw_tamper) vr = NC_ATTEST_TAMPER;
+        else vr = NC_ATTEST_NA;
     }
     nc_attest_chain_free(&chain);
     nc_dbg("verify vr=%d reason=%s", vr, reason);

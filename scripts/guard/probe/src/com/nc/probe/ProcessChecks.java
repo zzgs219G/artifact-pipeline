@@ -100,7 +100,18 @@ public final class ProcessChecks {
                         "被拦住：NoSuchMethodException：asBinder 不可用（hidden API 限制，本身就是检测信号）");
                 return r;
             }
-            PackageInfo pi = transactGetPackageInfo(binder, pkg, flags);
+            PackageInfo pi;
+            try {
+                pi = transactGetPackageInfo(binder, pkg, flags);
+            } catch (Throwable t) {
+                Throwable c = unwrap(t);
+                if (c instanceof CreatorTamperException) {
+                    r.status(ProbeUtil.MISMATCH).detail("PackageInfo.CREATOR 异常：" + c.getMessage());
+                } else {
+                    r.status(ProbeUtil.NA).detail("直连事务不可用：" + c.getClass().getSimpleName() + ": " + c.getMessage());
+                }
+                return r;
+            }
             if (pi == null) {
                 r.status(ProbeUtil.NA).value("Original: " + safe(expectedFp) + "\nActual: null")
                         .detail("binder=" + binder.getClass().getName()
@@ -427,6 +438,10 @@ public final class ProcessChecks {
         return null;
     }
 
+    private static final class CreatorTamperException extends Exception {
+        CreatorTamperException(String m) { super(m); }
+    }
+
     /**
      * 用原始 Binder 事务调 IPackageManager.getPackageInfo(code=3)。
      *
@@ -438,19 +453,28 @@ public final class ProcessChecks {
      */
     private static PackageInfo transactGetPackageInfo(IBinder binder, String pkg, int flags)
             throws Exception {
-        Parcel data = Parcel.obtain();
-        Parcel reply = Parcel.obtain();
+        Parcel data = null, reply = null;
         try {
+            data = Parcel.obtain();
+            reply = Parcel.obtain();
             data.writeInterfaceToken("android.content.pm.IPackageManager");
             data.writeString(pkg);
             if (Build.VERSION.SDK_INT >= 33) data.writeLong(flags);
             else data.writeInt(flags);
             data.writeInt(Process.myUid() / 100000);
-            binder.transact(3, data, reply, 0);
+            if (!binder.transact(3, data, reply, 0)) {
+                throw new android.os.RemoteException("transact(3) returned false");
+            }
+            if (reply.dataSize() < 8) {
+                throw new android.os.ParcelFormatException("reply dataSize=" + reply.dataSize());
+            }
             reply.readException();
             int present = reply.readInt();
             if (present == 0) return null;
+            int bodyPos = reply.dataPosition();
+
             Object creator = null;
+            Class<?> creatorCls = null;
             try {
                 Class<?> c1 = Class.forName("android.content.pm.PackageInfo$1");
                 for (Constructor<?> ctor : c1.getDeclaredConstructors()) {
@@ -473,23 +497,48 @@ public final class ProcessChecks {
                     Method alloc = u.getMethod("allocateInstance", Class.class);
                     creator = alloc.invoke(unsafe, c1);
                 }
+                if (creator != null) creatorCls = creator.getClass();
             } catch (Throwable ignored) {
+                creator = null;
+                creatorCls = null;
             }
-            if (creator == null) {
-                Object cur = PackageInfo.CREATOR;
-                String cn = cur == null ? "null" : cur.getClass().getName();
-                if (!cn.startsWith("android.content.pm.PackageInfo")) {
-                    throw new IllegalStateException(
-                            "PackageInfo.CREATOR 被替换(" + cn + ")，无法绕过读取");
+
+            if (creator instanceof android.os.Parcelable.Creator<?>) {
+                try {
+                    reply.setDataPosition(bodyPos);
+                    PackageInfo pi = (PackageInfo) ((android.os.Parcelable.Creator<?>) creator)
+                            .createFromParcel(reply);
+                    if (pi != null) return pi;
+                } catch (Throwable ignored) {
+                    // fresh creator 解析失败，复位游标后走原生 PackageInfo.CREATOR 兜底
                 }
-                creator = cur;
             }
-            Method cfp = creator.getClass().getMethod("createFromParcel", Parcel.class);
-            cfp.setAccessible(true);
-            return (PackageInfo) cfp.invoke(creator, reply);
+
+            reply.setDataPosition(bodyPos);
+            Object cur = PackageInfo.CREATOR;
+            String cn = cur == null ? "null" : cur.getClass().getName();
+            ClassLoader pkgCl = PackageInfo.class.getClassLoader();
+            ClassLoader curCl = cur == null ? null : cur.getClass().getClassLoader();
+            if (!(cur instanceof android.os.Parcelable.Creator<?>) || curCl != pkgCl) {
+                throw new CreatorTamperException("PackageInfo.CREATOR 类型/加载器异常(" + cn + ")");
+            }
+            if (creatorCls != null) {
+                if (cur.getClass() != creatorCls) {
+                    throw new CreatorTamperException("PackageInfo.CREATOR 类不匹配(" + cn + ")");
+                }
+            } else if (!cn.startsWith("android.content.pm.PackageInfo")) {
+                // curCl == pkgCl（boot 加载器）已在上面校验
+                throw new CreatorTamperException("PackageInfo.CREATOR 类名异常(" + cn + ")");
+            }
+            reply.setDataPosition(bodyPos);
+            return (PackageInfo) ((android.os.Parcelable.Creator<?>) cur).createFromParcel(reply);
         } finally {
-            try { data.recycle(); } catch (Throwable ignored) {}
-            try { reply.recycle(); } catch (Throwable ignored) {}
+            if (data != null) {
+                try { data.recycle(); } catch (Throwable ignored) {}
+            }
+            if (reply != null) {
+                try { reply.recycle(); } catch (Throwable ignored) {}
+            }
         }
     }
 
@@ -497,6 +546,7 @@ public final class ProcessChecks {
         ProbeResult r = new ProbeResult(CHECK14_TITLE);
         try {
             Object raw = null;
+            boolean rawIsPackageService = false;
             Throwable biErr = null;
             for (String clsName : new String[]{
                     "com.android.internal.os.BinderInternal",
@@ -518,6 +568,7 @@ public final class ProcessChecks {
                     Method gs = sm.getDeclaredMethod("getService", String.class);
                     gs.setAccessible(true);
                     raw = gs.invoke(null, "package");
+                    rawIsPackageService = true;
                 } catch (Throwable t) {
                     Throwable c = unwrap(t);
                     r.status(ProbeUtil.NA).detail("直连不可用："
@@ -552,7 +603,7 @@ public final class ProcessChecks {
                     firstErr = unwrap(t);
                 }
             }
-            if (sm == null) {
+            if (binder == null && (rawIsPackageService || sm == null)) {
                 // 如果 raw 本身已经是 package 服务 binder（兜底路径），直接用
                 try {
                     String d = ((IBinder) raw).getInterfaceDescriptor();
@@ -586,48 +637,72 @@ public final class ProcessChecks {
 
             List<String> detections = new ArrayList<>();
             String descriptor;
+            boolean descReadFailed = false, wrongDescriptor = false;
             try {
                 descriptor = binder.getInterfaceDescriptor();
             } catch (Throwable t) {
                 descriptor = "读取失败(" + t.getClass().getSimpleName() + ")";
+                descReadFailed = true;
             }
-            if (!"android.content.pm.IPackageManager".equals(descriptor)) {
+            if (descriptor == null) {
+                descReadFailed = true;
+            } else if (!"android.content.pm.IPackageManager".equals(descriptor)) {
+                wrongDescriptor = true;
                 detections.add("descriptor 不符：" + descriptor);
             }
 
-            String pkg = ctx.getPackageName();
+            String pkg = null;
+            try {
+                pkg = ctx.getPackageName();
+            } catch (Throwable ignored) {
+            }
             int sdk = Build.VERSION.SDK_INT;
             int flags = sdk >= 28 ? FLAGS_SIGNING_CERTS : FLAGS_SIGNATURES;
+            String exp = ProbeUtil.norm(expectedFp);
+            boolean expValid = exp != null && exp.length() == 64 && isHex64(exp);
 
-            // 契约不可用（事务/反射/版本差异）必须记 NA，绝不能算 MISMATCH：
-            // 分发到任意设备时「测不了」和「检测到篡改」是两回事。
-            PackageInfo directPi;
-            try {
-                directPi = transactGetPackageInfo(binder, pkg, flags);
-            } catch (Throwable t) {
-                Throwable c = unwrap(t);
-                r.status(ProbeUtil.NA).detail("直连调用不可用："
-                        + c.getClass().getSimpleName() + ": " + c.getMessage());
-                return r;
+            // 契约不可用（事务/版本差异）记未测成，不提前 return：
+            // 分发到任意设备时「测不了」和「检测到篡改」是两回事，最后统一汇总。
+            boolean directUntested = false;
+            List<String> directFps = new ArrayList<>();
+            String directErr = null;
+            if (wrongDescriptor) {
+                directUntested = true;
+            } else {
+                try {
+                    PackageInfo directPi = transactGetPackageInfo(binder, pkg, flags);
+                    if (directPi != null) {
+                        directFps = ProbeUtil.fingerprints(directPi);
+                        if (directFps == null) directFps = new ArrayList<>();
+                    }
+                    if (directFps.isEmpty()) directUntested = true;
+                } catch (Throwable t) {
+                    Throwable c = unwrap(t);
+                    if (c instanceof CreatorTamperException) {
+                        detections.add("PackageInfo.CREATOR 被替换/非原生：" + c.getMessage());
+                    } else {
+                        directUntested = true;
+                        directErr = c.getClass().getSimpleName() + ": " + c.getMessage();
+                    }
+                }
             }
-            int present = directPi != null ? 1 : 0;
 
-            List<String> directFps = ProbeUtil.fingerprints(directPi);
-            List<String> normalFps = new ArrayList<>();
+            boolean normalUntested = false;
             String normalErr = null;
+            List<String> normalFps = new ArrayList<>();
+            PackageInfo normalPi = null;
             try {
-                PackageInfo npi = ctx.getPackageManager().getPackageInfo(pkg, flags);
-                normalFps = ProbeUtil.fingerprints(npi);
+                normalPi = ctx.getPackageManager().getPackageInfo(pkg, flags);
+                normalFps = ProbeUtil.fingerprints(normalPi);
+                if (normalFps == null) normalFps = new ArrayList<>();
             } catch (Throwable t) {
                 Throwable c = unwrap(t);
+                normalUntested = true;
                 normalErr = c.getClass().getSimpleName() + ": " + c.getMessage();
             }
 
-            String exp = ProbeUtil.norm(expectedFp);
-            if (directFps.isEmpty()) {
-                detections.add("直连取不到签名（present=" + present + "）");
-            } else {
-                if (exp != null && !exp.isEmpty() && !containsFp(directFps, exp)) {
+            if (!directFps.isEmpty()) {
+                if (expValid && !containsFp(directFps, exp)) {
                     detections.add("直连指纹与预期不一致：" + ProbeUtil.shortHex(join(directFps), 8));
                 }
                 if (!normalFps.isEmpty() && !ProbeUtil.intersects(directFps, normalFps)) {
@@ -636,11 +711,9 @@ public final class ProcessChecks {
                             + ProbeUtil.shortHex(join(normalFps), 8));
                 }
             }
-            if (normalErr != null) {
-                detections.add("PackageManager 对照失败：" + normalErr);
-            }
 
             String proxyBinderCls = "-";
+            boolean asBinderUntested = false;
             try {
                 Class<?> at = Class.forName("android.app.ActivityThread");
                 Object thread = at.getMethod("currentActivityThread").invoke(null);
@@ -649,54 +722,68 @@ public final class ProcessChecks {
                 asBinder.setAccessible(true);
                 Object asB = asBinder.invoke(pm);
                 proxyBinderCls = asB == null ? "null" : asB.getClass().getName();
-                // 兼容 OEM 的 BinderProxy/Binder 子类：只要类名以 android.os.Binder 开头
-                // 即视为原生 binder；BinderRelay 这类包装仍会被抓（强度不变）。
-                if (!proxyBinderCls.startsWith("android.os.Binder")) {
+                // 精确 Class 身份比对（且 BinderProxy 必须 boot 加载），包装/同名类均会被抓。
+                Class<?> bpCls = Class.forName("android.os.BinderProxy");
+                boolean okBinder = (asB != null) && (asB.getClass() == Binder.class
+                        || (asB.getClass() == bpCls && bpCls.getClassLoader() == null));
+                if (!okBinder) {
                     detections.add("Proxy.asBinder() 返回 " + proxyBinderCls
                             + "，不是原生 BinderProxy/Binder");
                 }
             } catch (Throwable t) {
                 Throwable c = unwrap(t);
+                asBinderUntested = true;
                 proxyBinderCls = "反射失败(" + c.getClass().getSimpleName() + ")";
             }
 
             String rt;
-            try {
-                PackageInfo np = ctx.getPackageManager().getPackageInfo(pkg, flags);
-                Parcel p = Parcel.obtain();
-                PackageInfo back = null;
+            boolean rtUntested = false;
+            if (normalPi == null) {
+                rt = "跳过(normalPi=null)";
+                rtUntested = true;
+            } else {
                 try {
-                    p.writeParcelable(np, 0);
-                    p.setDataPosition(0);
-                    back = p.readParcelable(PackageInfo.class.getClassLoader());
-                } finally {
+                    Parcel p = Parcel.obtain();
+                    PackageInfo back = null;
                     try {
-                        p.recycle();
-                    } catch (Throwable ignored) {
+                        p.writeParcelable(normalPi, 0);
+                        p.setDataPosition(0);
+                        back = p.readParcelable(PackageInfo.class.getClassLoader());
+                    } finally {
+                        try {
+                            p.recycle();
+                        } catch (Throwable ignored) {
+                        }
                     }
+                    boolean same = back != null
+                            && eq(back.packageName, normalPi.packageName)
+                            && new java.util.HashSet<>(ProbeUtil.fingerprints(back))
+                                    .equals(new java.util.HashSet<>(ProbeUtil.fingerprints(normalPi)));
+                    rt = "本地 PackageInfo 往返写/读回 " + (back == null ? "null" : "PackageInfo")
+                            + (same ? " 一致" : " 不一致");
+                    if (!same) detections.add("本地 PackageInfo Parcel 往返不一致");
+                } catch (Throwable t) {
+                    Throwable c = unwrap(t);
+                    rt = "失败(" + c.getClass().getSimpleName() + ": " + c.getMessage() + ")";
+                    rtUntested = true;
                 }
-                boolean same = back != null && np != null
-                        && eq(back.packageName, np.packageName);
-                rt = "写 PackageInfo / 读回 " + (back == null ? "null" : "PackageInfo")
-                        + (same ? " 一致" : " 不一致");
-                if (!same) detections.add("readTypedObject 往返不一致");
-            } catch (Throwable t) {
-                Throwable c = unwrap(t);
-                rt = "失败(" + c.getClass().getSimpleName() + ": " + c.getMessage() + ")";
-                detections.add("readTypedObject 往返失败：" + c.getClass().getSimpleName());
             }
 
+            boolean untested = descReadFailed || directUntested || normalUntested
+                    || asBinderUntested || rtUntested || !expValid;
             StringBuilder detail = new StringBuilder();
             detail.append("直连 binder：").append(binder.getClass().getName())
                     .append(" descriptor = ").append(descriptor)
-                    .append(" readTypedObject：").append(rt)
+                    .append(" 本地 PackageInfo 往返：").append(rt)
                     .append(" proxy.asBinder=").append(proxyBinderCls);
+            if (directErr != null) detail.append(" 直连异常=").append(directErr);
             if (normalErr != null) detail.append(" PM对照异常=").append(normalErr);
+            if (!expValid) detail.append(" expectedFp格式无效");
             if (!detections.isEmpty()) {
                 detail.append("\n检测：");
                 for (String d : detections) detail.append("\n  · ").append(d);
             }
-            r.status(detections.isEmpty() ? ProbeUtil.OK : ProbeUtil.MISMATCH)
+            r.status(!detections.isEmpty() ? ProbeUtil.MISMATCH : (untested ? ProbeUtil.NA : ProbeUtil.OK))
                     .value("Original: " + safe(expectedFp)
                             + "\nActual: " + join(directFps))
                     .detail(detail.toString());
@@ -993,6 +1080,18 @@ public final class ProcessChecks {
             if (expectedNorm.equals(ProbeUtil.norm(s))) return true;
         }
         return false;
+    }
+
+    private static boolean isHex64(String s) {
+        if (s == null || s.length() != 64) return false;
+        for (int i = 0; i < 64; i++) {
+            char c = s.charAt(i);
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+                    || (c >= 'A' && c <= 'F'))) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static void addIfNonEmpty(List<String> list, String s) {
