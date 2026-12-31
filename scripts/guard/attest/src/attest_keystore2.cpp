@@ -16,8 +16,10 @@
 #include <aidl/android/system/keystore2/KeyMetadata.h>
 #include <android/binder_manager.h>
 #include <dlfcn.h>
+#include <pthread.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -29,6 +31,22 @@
 
 namespace km = aidl::android::hardware::security::keymint;
 namespace ks2 = aidl::android::system::keystore2;
+
+namespace {
+
+/* 返回值约定（见 attest_keystore2.h）：
+ *   0  成功
+ *   1  平台不支持（无 libbinder_ndk / 无 keystore2 服务）→ 调用方 NA 降级
+ *  -1  参数/内存等内部错误
+ *  -2  有 keystore2 服务但调用/解析失败 → 调用方 fail-closed */
+constexpr int kOk = 0;
+constexpr int kUnsupported = 1;
+constexpr int kInternalError = -1;
+constexpr int kServiceFailed = -2;
+constexpr size_t kChallengeMin = 6;    /* alias 取前 6 字节 */
+constexpr size_t kChallengeMax = 128;
+
+}  // namespace
 
 static km::KeyParameter make_param(km::Tag tag, km::KeyParameterValue value) {
     km::KeyParameter p;
@@ -68,19 +86,31 @@ static int der_cert_total(const uint8_t* p, size_t remain, size_t* total) {
 }
 
 static int append_cert(const uint8_t* der, size_t len, nc_attest_chain_t* out) {
-    uint8_t* copy = (uint8_t*) malloc(len);
+    if (!der || len == 0 || !out) return -1;
+    uint8_t* copy = static_cast<uint8_t*>(malloc(len));
     if (!copy) return -1;
     memcpy(copy, der, len);
-    uint8_t** nc = (uint8_t**) realloc(out->certs, (out->cert_count + 1) * sizeof(uint8_t*));
-    if (!nc) { free(copy); return -1; }
-    out->certs = nc;
-    size_t* nl = (size_t*) realloc(out->cert_lens,
-                                   (out->cert_count + 1) * sizeof(size_t));
-    if (!nl) { free(copy); return -1; }
-    out->cert_lens = nl;
+
+    const size_t n = out->cert_count + 1;
+    /* 先把两个数组都 realloc 好再提交，避免一个成功一个失败留下
+     * 「certs 已扩容、cert_lens 未扩容」的半成品状态。 */
+    uint8_t** new_certs = static_cast<uint8_t**>(
+            realloc(out->certs, n * sizeof(uint8_t*)));
+    if (!new_certs) { free(copy); return -1; }
+    out->certs = new_certs;
+
+    size_t* new_lens = static_cast<size_t*>(
+            realloc(out->cert_lens, n * sizeof(size_t)));
+    if (!new_lens) {
+        /* certs 已扩容但 cert_count 未变：旧条目仍有效，仅容量变大，
+         * 释放时按 cert_count 遍历，不会泄漏/越界。 */
+        free(copy);
+        return -1;
+    }
+    out->cert_lens = new_lens;
     out->certs[out->cert_count] = copy;
     out->cert_lens[out->cert_count] = len;
-    out->cert_count++;
+    out->cert_count = n;
     return 0;
 }
 
@@ -108,17 +138,25 @@ void nc_attest_chain_free(nc_attest_chain_t* c) {
 using WaitForServiceFn = AIBinder* (*)(const char*);
 
 static WaitForServiceFn get_wait_for_service() {
-    static WaitForServiceFn fn = nullptr;
-    if (!fn) {
+    static std::atomic<WaitForServiceFn> fn{nullptr};
+    WaitForServiceFn f = fn.load(std::memory_order_acquire);
+    if (f) return f;
+    /* 非阻塞：Android < 12 没有 keystore2，waitForService 会挂住启动；
+     * checkService 不存在服务时立即返回 null → NA 降级。
+     * 失败不缓存（下次重试），成功用 release 发布。 */
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&lock);
+    f = fn.load(std::memory_order_relaxed);
+    if (!f) {
         void* lib = dlopen("libbinder_ndk.so", RTLD_NOW | RTLD_LOCAL);
         if (lib) {
-            /* 非阻塞：Android < 12 没有 keystore2，waitForService 会挂住启动；
-             * checkService 不存在服务时立即返回 null → NA 降级。 */
-            fn = reinterpret_cast<WaitForServiceFn>(
+            f = reinterpret_cast<WaitForServiceFn>(
                     dlsym(lib, "AServiceManager_checkService"));
+            if (f) fn.store(f, std::memory_order_release);
         }
     }
-    return fn;
+    pthread_mutex_unlock(&lock);
+    return f;
 }
 
 int nc_attest_keystore2_generate(const char* package_name,
@@ -127,33 +165,37 @@ int nc_attest_keystore2_generate(const char* package_name,
                                  size_t challenge_len,
                                  nc_attest_chain_t* out,
                                  char* reason, size_t reason_len) {
-    (void) package_name;
     if (reason && reason_len) reason[0] = '\0';
-    if (!out) return -1;
+    if (!out) return kInternalError;
     memset(out, 0, sizeof(*out));
     /* alias 格式化读前 6 字节，短于 6 会越界读；调用方固定传 32 字节，
      * 这里保留最小长度校验，防止公共 API 被误用。 */
-    if (!challenge || challenge_len < 6 || challenge_len > 128) {
+    if (!challenge || challenge_len < kChallengeMin
+        || challenge_len > kChallengeMax) {
         snprintf(reason, reason_len, "invalid challenge");
-        return -1;
+        return kInternalError;
+    }
+    if (!package_name || package_name[0] == '\0') {
+        snprintf(reason, reason_len, "empty package name");
+        return kInternalError;
     }
 
     WaitForServiceFn waitForService = get_wait_for_service();
     if (!waitForService) {
         snprintf(reason, reason_len, "libbinder_ndk unavailable");
-        return 1; /* 平台不支持 → NA */
+        return kUnsupported; /* 平台不支持 → NA */
     }
     ndk::SpAIBinder binder(
             waitForService("android.system.keystore2.IKeystoreService/default"));
     if (binder.get() == nullptr) {
         snprintf(reason, reason_len, "keystore2 service unavailable");
-        return 1;
+        return kUnsupported;
     }
     std::shared_ptr<ks2::IKeystoreService> ks =
             ks2::IKeystoreService::fromBinder(binder);
     if (!ks) {
         snprintf(reason, reason_len, "keystore2 fromBinder failed");
-        return -2; /* 有服务但绑定失败：不允许降级 */
+        return kServiceFailed; /* 有服务但绑定失败：不允许降级 */
     }
 
     std::shared_ptr<ks2::IKeystoreSecurityLevel> sec;
@@ -161,7 +203,7 @@ int nc_attest_keystore2_generate(const char* package_name,
             ks->getSecurityLevel(km::SecurityLevel::TRUSTED_ENVIRONMENT, &sec);
     if (!st.isOk() || !sec) {
         fmt_status(st, "getSecurityLevel", reason, reason_len);
-        return -2;
+        return kServiceFailed;
     }
 
     char alias[80];
@@ -201,7 +243,7 @@ int nc_attest_keystore2_generate(const char* package_name,
         fmt_status(st, "generateKey", reason, reason_len);
         /* 可能残留半成品 alias，尽力删一次 */
         (void) ks->deleteKey(key);
-        return -2;
+        return kServiceFailed;
     }
 
     std::optional<std::vector<uint8_t>> leaf = md.certificate;
@@ -216,18 +258,18 @@ int nc_attest_keystore2_generate(const char* package_name,
         }
     }
 
-    int rc = 0;
+    int rc = kOk;
     if (!leaf || leaf->empty()) {
         snprintf(reason, reason_len, "keystore2 returned no certificate");
-        rc = -1;
+        rc = kInternalError;
     } else {
         if (append_cert(leaf->data(), leaf->size(), out) != 0) {
             snprintf(reason, reason_len, "oom cert leaf");
-            rc = -1;
+            rc = kInternalError;
         } else if (rest && !rest->empty()) {
             if (append_cert_concat(*rest, out) != 0) {
                 snprintf(reason, reason_len, "invalid certificateChain DER");
-                rc = -1;
+                rc = kInternalError;
             }
         }
     }

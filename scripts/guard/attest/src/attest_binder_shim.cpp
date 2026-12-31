@@ -10,6 +10,7 @@
 #include <android/binder_status.h>
 #include <dlfcn.h>
 
+#include <atomic>
 #include <cstddef>
 #include <mutex>
 
@@ -17,27 +18,50 @@
  * __cxa_guard 依赖问题；这里用 pthread_mutex_t 静态初始化避免额外
  * libc++ 符号（也方便无异常构建）。 */
 static pthread_mutex_t nc_binder_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t nc_lib_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* 成功加载后缓存句柄（dlopen 每次调用会递增引用计数，不能反复 dlopen）；
+ * 失败不缓存：Android<10 无 libbinder_ndk.so 时首调失败，运行期加载顺序
+ * 变化后仍可重试成功。用独立锁，避免与符号解析锁形成锁序死锁。 */
+static std::atomic<void *> nc_binder_lib_handle{nullptr};
+
+static void *nc_binder_lib() {
+    void *lib = nc_binder_lib_handle.load(std::memory_order_acquire);
+    if (lib) return lib;
+    pthread_mutex_lock(&nc_lib_lock);
+    lib = nc_binder_lib_handle.load(std::memory_order_relaxed);
+    if (!lib) {
+        lib = dlopen("libbinder_ndk.so", RTLD_NOW | RTLD_LOCAL);
+        if (lib) nc_binder_lib_handle.store(lib, std::memory_order_release);
+    }
+    pthread_mutex_unlock(&nc_lib_lock);
+    return lib;
+}
 
 static void *nc_binder_sym(const char *name) {
-    /* 每次查找都重新 dlopen/dlsym（不缓存失败结果）：静态初始化阶段
-     * dlopen 失败（如 Android<10 无 libbinder_ndk.so）后，运行期加载
-     * 顺序变化或后续调用仍能重试成功。 */
-    void *lib = dlopen("libbinder_ndk.so", RTLD_NOW | RTLD_LOCAL);
+    void *lib = nc_binder_lib();
     if (!lib) return nullptr;
     return dlsym(lib, name);
 }
 
+/* 用 std::atomic 做无锁快路径：原实现 `static Fn fn` 在锁外读、锁内写，
+ * 属数据竞争（C++ 未定义行为），并发首次调用可能读到撕裂值。 */
 #define NC_WRAP(ret, name, args, call, fail)                              \
     extern "C" ret name args {                                           \
         using Fn = ret (*) args;                                         \
-        static Fn fn = nullptr;                                          \
-        if (!fn) {                                                       \
+        static std::atomic<Fn> fn{nullptr};                              \
+        Fn f = fn.load(std::memory_order_acquire);                       \
+        if (!f) {                                                        \
             pthread_mutex_lock(&nc_binder_lock);                         \
-            if (!fn) fn = reinterpret_cast<Fn>(nc_binder_sym(#name));    \
+            f = fn.load(std::memory_order_relaxed);                      \
+            if (!f) {                                                    \
+                f = reinterpret_cast<Fn>(nc_binder_sym(#name));          \
+                fn.store(f, std::memory_order_release);                  \
+            }                                                            \
             pthread_mutex_unlock(&nc_binder_lock);                       \
         }                                                                \
-        if (!fn) return fail;                                            \
-        return fn call;                                                  \
+        if (!f) return fail;                                             \
+        return f call;                                                   \
     }
 
 NC_WRAP(AIBinder_Class *, AIBinder_Class_define,

@@ -35,13 +35,22 @@ libnc.so constructor
   （否则 `prepareTransaction` 报 `binder error -129`）。
 - 判定/入口函数在 `.ncx`；`nc_attest_run_once` 带 `+vm_virtualize` 注解；
   `nc_attest_kill` 也在 `.ncx` 且 `noreturn/noinline`。
-- 2026-12-31 第二轮修复（未推送前先本地验证）：ARMv7 内联 svc 物理寄存器绑定、
-  kill 进 `.ncx`+`noreturn`、包名改 so 路径反推 + cmdline 候选、v3 多签名
-  摘要集合、keystore2 生成后台线程+8s 超时、`gr<0` fail-closed 杀、未知
-  根/不支持算法/时间错误归 ERR 不杀、SecurityLevel 严格校验（len==1 且∈{1,2}、
-  KeyDescription 恰好 8 字段无尾随）、fromBinder 检查 associateClass 返回值+
-  pthread_once、binder shim 不缓存失败 + pthread_mutex、staging 缺 aidl/mbedtls
-  fail-fast、`--no-attest` 开关、宿主测试 4 例。
+- 2026-12-31 第二轮修复（最终形态，真机验证 `verify vr=0`、无白屏/ANR）：
+  ARMv7 内联 svc 物理寄存器绑定、kill 进 `.ncx`+`noreturn`、`gr<0` fail-closed 杀、
+  challenge>=6、未知根/不支持算法/时间错误归 ERR 不杀、SecurityLevel 严格校验
+  （len==1 且∈{1,2}、KeyDescription 恰好 8 字段无尾随）、v3 多签名摘要集合、
+  fromBinder 检查 associateClass 返回值 + pthread_once、binder shim 不缓存失败 +
+  原子化句柄/函数指针（std::atomic）、`AServiceManager_checkService` 非阻塞探测、
+  staging 缺 aidl/mbedtls fail-fast、`--no-attest` 开关、宿主测试 4 例。
+- **启动路径（最终）**：`constructor` 只 `pthread_create` + `detach` 立即返回，
+  主线程不被 `System.load` 阻塞；完整 attestation 在后台线程执行，TAMPER 由线程
+  `tgkill` 杀进程。**已删除 fix3 的「主线程 nanosleep 等 8s 超时」写法**——真机
+  实测该写法把主线程堵在 `nativeLoad` 里 → `APP_SCOUT_HANG`/ANR/白屏（Step 6 复现）。
+  线程创建失败（OOM）退回同步，不静默跳过。
+- 兼容性：`APP_PLATFORM=android-21`、无 `DT_NEEDED libbinder_ndk.so`（`dlopen` 运行时
+  解析）；Android<10 无 libbinder_ndk → NA；Android<12 无 keystore2 → `checkService`
+  返回 null → NA（不阻塞、不误杀）；arm64-v8a + armeabi-v7a 双编；PQC/未知根 →
+  ERR 不杀（不误杀合法新设备）。
 
 ## 关键文件
 
