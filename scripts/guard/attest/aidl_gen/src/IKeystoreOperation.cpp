@@ -297,6 +297,7 @@ binder_status_t IKeystoreOperation::readFromParcel(const AParcel* parcel, std::s
   binder_status_t status = AParcel_readStrongBinder(parcel, binder.getR());
   if (status != STATUS_OK) return status;
   *instance = IKeystoreOperation::fromBinder(binder);
+  if (!*instance) return STATUS_UNEXPECTED_NULL;
   return STATUS_OK;
 }
 bool IKeystoreOperation::setDefaultImpl(const std::shared_ptr<IKeystoreOperation>& impl) {

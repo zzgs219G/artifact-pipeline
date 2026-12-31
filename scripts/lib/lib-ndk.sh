@@ -59,6 +59,11 @@ APP_STL := c++_static
 #   libnc.so 此前没加，导致 libc++abi 的异常表和 RTTI 全被链进来。
 # ⚠️ 代价：壳内不能再写 try/catch（现在没有）；dex2c 产物用 EX_LandingPad +
 #    显式 goto 分发，不依赖 .eh_frame，所以安全。
+# ⚠️ 2026-12-31：-fno-asynchronous-unwind-tables（C/C++ 都加）——即使开了
+#    -fno-unwind-tables，C 编译单元在 aarch64 上默认仍生成 .eh_frame
+#    （实测 libnc.so 的 .eh_frame 40KB + .eh_frame_hdr 11KB ≈ 51KB 纯元数据）。
+#    它只用于崩溃 tombstone 的自然回溯（调试体验），不参与任何运行逻辑，
+#    去掉无功能/兼容性风险。这是唯一"直接砍无风险"的体积项。
 APP_CPPFLAGS += -fvisibility=hidden -fno-ident -Oz -ffunction-sections -fdata-sections \
                 -fno-exceptions -fno-rtti -fno-unwind-tables \
                 -fno-asynchronous-unwind-tables

@@ -231,6 +231,11 @@ int nc_attest_check_cert(const uint8_t *cert_der, size_t cert_len,
                          int *out_attestation_level,
                          int *out_keymaster_level,
                          char *reason, size_t reason_len) {
+    if (!reason) reason_len = 0;
+    if (!cert_der || cert_len == 0) {
+        snprintf(reason, reason_len, "empty cert");
+        return NC_ATTEST_ERR;
+    }
     const uint8_t *ext = NULL;
     size_t ext_len = 0;
     int found = find_cert_attestation_ext(cert_der, cert_len, &ext, &ext_len);
@@ -245,7 +250,7 @@ int nc_attest_check_cert(const uint8_t *cert_der, size_t cert_len,
     Der kd;
     if (der_read(ext, ext_len, &p, &kd) != 0 || !der_expect(&kd, 0, 1, 16)) {
         snprintf(reason, reason_len, "invalid KeyDescription DER");
-        return NC_ATTEST_TAMPER;
+        return NC_ATTEST_ERR;
     }
     /* KeyDescription ::= SEQUENCE { 8 fields exactly:
      *   attestationVersion INTEGER,
@@ -264,23 +269,23 @@ int nc_attest_check_cert(const uint8_t *cert_der, size_t cert_len,
     while (q < kd.len) {
         if (nf >= 8) {
             snprintf(reason, reason_len, "KeyDescription trailing bytes");
-            return NC_ATTEST_TAMPER;
+            return NC_ATTEST_ERR;
         }
         if (der_read(kd.val, kd.len, &q, &f[nf]) != 0) {
             snprintf(reason, reason_len, "truncated KeyDescription");
-            return NC_ATTEST_TAMPER;
+            return NC_ATTEST_ERR;
         }
         nf++;
     }
     if (nf != 8) {
         snprintf(reason, reason_len, "KeyDescription field count %d", nf);
-        return NC_ATTEST_TAMPER;
+        return NC_ATTEST_ERR;
     }
     /* 0/2 INTEGER (version), 5 OCTET STRING (uniqueId) */
     if (!der_expect(&f[0], 0, 0, 2) || !der_expect(&f[2], 0, 0, 2)
         || !der_expect(&f[5], 0, 0, 4)) {
         snprintf(reason, reason_len, "invalid KeyDescription field type");
-        return NC_ATTEST_TAMPER;
+        return NC_ATTEST_ERR;
     }
 
     /* 1 attestationSecurityLevel, 3 keymasterSecurityLevel:
@@ -289,15 +294,22 @@ int nc_attest_check_cert(const uint8_t *cert_der, size_t cert_len,
     if (!der_expect(&f[1], 0, 0, 10) || f[1].len != 1
         || !der_expect(&f[3], 0, 0, 10) || f[3].len != 1) {
         snprintf(reason, reason_len, "invalid securityLevel enum encoding");
-        return NC_ATTEST_TAMPER;
+        return NC_ATTEST_ERR;
     }
     int attest_level = f[1].val[0];
     int keymint_level = f[3].val[0];
     if (out_attestation_level) *out_attestation_level = attest_level;
     if (out_keymaster_level) *out_keymaster_level = keymint_level;
+    /* Software(0)：设备无硬件 TEE/模拟器/软件 KeyMint —— 平台不具备硬件
+     * 证明能力，按 NA 降级（不能当篡改证据误杀）；1/2 之外的值才视为异常。 */
+    if (attest_level == 0 || keymint_level == 0) {
+        snprintf(reason, reason_len, "software security level (%d/%d)",
+                 attest_level, keymint_level);
+        return NC_ATTEST_NA;
+    }
     if ((attest_level != 1 && attest_level != 2)
         || (keymint_level != 1 && keymint_level != 2)) {
-        snprintf(reason, reason_len, "non-hardware security level (%d/%d)",
+        snprintf(reason, reason_len, "invalid security level (%d/%d)",
                  attest_level, keymint_level);
         return NC_ATTEST_TAMPER;
     }
@@ -342,6 +354,7 @@ int nc_attest_check_cert(const uint8_t *cert_der, size_t cert_len,
 ATTEST_VERIFY_SEC
 int nc_attest_verify_chain(const nc_attest_input *in,
                            char *reason, size_t reason_len) {
+    if (!reason) reason_len = 0;
     if (!in || in->cert_count == 0 || !in->certs || !in->cert_lens) {
         snprintf(reason, reason_len, "empty certificate chain");
         return NC_ATTEST_ERR;
@@ -352,11 +365,17 @@ int nc_attest_verify_chain(const nc_attest_input *in,
     mbedtls_x509_crt_init(&roots);
     int ret = NC_ATTEST_ERR;
 
-    if (mbedtls_x509_crt_parse(&roots, (const unsigned char *) ATTEST_ROOTS_PEM,
-                               sizeof(ATTEST_ROOTS_PEM)) != 0) {
-        snprintf(reason, reason_len, "parse embedded roots failed");
-        ret = NC_ATTEST_TAMPER; /* 内嵌根损坏=fail-closed */
-        goto out;
+    {
+        int rpr = mbedtls_x509_crt_parse(&roots,
+                (const unsigned char *) ATTEST_ROOTS_PEM,
+                sizeof(ATTEST_ROOTS_PEM));
+        /* mbedtls 返回 >0 表示「部分根解析失败，其余成功」；只有负值或
+         * 一张根都没解析出来才算失败（否则追加 PQC/新根会全量误杀）。 */
+        if (rpr < 0 || roots.version == 0) {
+            snprintf(reason, reason_len, "parse embedded roots failed (%d)", rpr);
+            ret = NC_ATTEST_TAMPER; /* 内嵌根损坏=fail-closed */
+            goto out;
+        }
     }
     for (size_t i = 0; i < in->cert_count; i++) {
         if (in->certs[i] == NULL || in->cert_lens[i] == 0) {

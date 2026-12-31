@@ -523,6 +523,7 @@ binder_status_t IKeystoreSecurityLevel::readFromParcel(const AParcel* parcel, st
   binder_status_t status = AParcel_readStrongBinder(parcel, binder.getR());
   if (status != STATUS_OK) return status;
   *instance = IKeystoreSecurityLevel::fromBinder(binder);
+  if (!*instance) return STATUS_UNEXPECTED_NULL;
   return STATUS_OK;
 }
 bool IKeystoreSecurityLevel::setDefaultImpl(const std::shared_ptr<IKeystoreSecurityLevel>& impl) {

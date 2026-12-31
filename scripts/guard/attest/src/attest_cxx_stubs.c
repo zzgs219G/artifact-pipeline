@@ -33,10 +33,10 @@ static long nc_stub_raw6(long n, long a0, long a1, long a2,
     register long r5 __asm__("r5") = a5;
     register long nr __asm__("r6") = n;
     __asm__ volatile(
-        "push {r7}\n\t"
+        "push {r6, r7}\n\t"
         "mov  r7, %[nr]\n\t"
         "svc  #0\n\t"
-        "pop  {r7}"
+        "pop  {r6, r7}"
         : "+r"(r0), "+r"(r1), "+r"(r2), "+r"(r3), "+r"(r4), "+r"(r5)
         : [nr] "r"(nr)
         : "memory", "cc");

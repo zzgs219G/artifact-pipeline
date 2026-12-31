@@ -6,6 +6,7 @@
 #include <dlfcn.h>
 
 extern "C" __attribute__((visibility("hidden"))) void AParcel_markSensitive(const AParcel* parcel) {
+    if (!parcel) return;  /* prepareTransaction 失败时生成的 AIDL 仍会传 null */
     using Fn = void (*)(const AParcel*);
     static Fn real = []() -> Fn {
         void* lib = dlopen("libbinder_ndk.so", RTLD_NOW | RTLD_LOCAL);

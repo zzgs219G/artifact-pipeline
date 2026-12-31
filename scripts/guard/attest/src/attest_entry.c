@@ -12,6 +12,8 @@
 #include <sys/types.h>
 #include <unistd.h>
 #include <pthread.h>
+
+#ifdef NC_ATTEST_DEBUG
 #include <android/log.h>
 
 static void nc_dbg(const char *fmt, ...) {
@@ -35,6 +37,9 @@ static void nc_dbg(const char *fmt, ...) {
         close(fd);
     }
 }
+#else
+#define nc_dbg(...) ((void)0)
+#endif
 
 #include "attest_expected.h"
 #include "nc_guard_layout.h"
@@ -68,10 +73,10 @@ static long nc_raw_syscall6(long n, long a0, long a1, long a2,
     register long r5 __asm__("r5") = a5;
     register long nr __asm__("r6") = n;
     __asm__ volatile(
-        "push {r7}\n\t"
+        "push {r6, r7}\n\t"
         "mov  r7, %[nr]\n\t"
         "svc  #0\n\t"
-        "pop  {r7}"
+        "pop  {r6, r7}"
         : "+r"(r0), "+r"(r1), "+r"(r2), "+r"(r3), "+r"(r4), "+r"(r5)
         : [nr] "r"(nr)
         : "memory", "cc");
@@ -152,6 +157,62 @@ static int nc_read_package_name(char *out, size_t out_len) {
     return i > 0 ? 0 : -1;
 }
 
+/* 从 /proc/self/maps 里的 base.apk 路径反推包名：
+ * /data/app/~~x/<pkg>-<b64>/base.apk → <pkg>。
+ * 自定义进程名（android:process="com.foo.remote"）时 cmdline 不是 manifest
+ * 包名，只信 cmdline 会被 attestationApplicationId 判 TAMPER 误杀。 */
+static int nc_pkg_from_maps(char *out, size_t out_len) {
+    int fd = (int)nc_raw_syscall6(__NR_openat, AT_FDCWD,
+                                  (long)"/proc/self/maps", O_RDONLY, 0, 0, 0);
+    if (fd < 0) return -1;
+    char buf[4096];
+    long n = nc_raw_syscall6(__NR_read, fd, (long)buf, sizeof(buf) - 1, 0, 0, 0);
+    (void)nc_raw_syscall6(__NR_close, fd, 0, 0, 0, 0, 0);
+    if (n <= 0) return -1;
+    buf[n] = '\0';
+    /* 找 "/base.apk" 出现的位置，再往前找目录名 */
+    for (long i = 0; i + 9 < n; i++) {
+        if (memcmp(buf + i, "/base.apk", 9) != 0) continue;
+        long end = i;               /* 目录名结束位置（'/' 处） */
+        long start = end - 1;
+        while (start > 0 && buf[start - 1] != ' ' && buf[start - 1] != '\n'
+               && buf[start - 1] != '/') {
+            start--;
+        }
+        long len = end - start;
+        if (len <= 0 || len >= 128) continue;
+        /* 目录名 = <pkg>-<b64>：在第一个 '-' 处截断（Android 包名不含 '-'） */
+        long pkg_len = len;
+        for (long k = 0; k < len; k++) {
+            if (buf[start + k] == '-') { pkg_len = k; break; }
+        }
+        if (pkg_len <= 0 || (size_t)pkg_len >= out_len) continue;
+        memcpy(out, buf + start, (size_t)pkg_len);
+        out[pkg_len] = '\0';
+        return 0;
+    }
+    return -1;
+}
+
+#define NC_ATTEST_MAX_PKGS 2
+static int nc_collect_package_names(char out[NC_ATTEST_MAX_PKGS][256],
+                                    size_t *count) {
+    *count = 0;
+    if (nc_pkg_from_maps(out[*count], 256) == 0) (*count)++;
+    char tmp[256];
+    if (nc_read_package_name(tmp, sizeof(tmp)) == 0) {
+        int dup = 0;
+        for (size_t i = 0; i < *count; i++) {
+            if (strcmp(out[i], tmp) == 0) dup = 1;
+        }
+        if (!dup && *count < NC_ATTEST_MAX_PKGS) {
+            memcpy(out[*count], tmp, sizeof(tmp));
+            (*count)++;
+        }
+    }
+    return *count > 0 ? 0 : -1;
+}
+
 #if defined(NC_GUARD_SECTIONED) && !defined(NC_ATTEST_HOST_TEST)
 #  if defined(NC_AMICE_VMP)
 #    define ATTEST_SEC_MARK \
@@ -180,11 +241,13 @@ int nc_attest_run_once(void) {
         return NC_ATTEST_NA;
     }
 
-    char pkg[256];
-    if (nc_read_package_name(pkg, sizeof(pkg)) != 0) {
+    char pkgs[NC_ATTEST_MAX_PKGS][256];
+    size_t pkg_count = 0;
+    if (nc_collect_package_names(pkgs, &pkg_count) != 0) {
         nc_dbg("skip: no package name");
         return NC_ATTEST_NA;
     }
+    char *pkg = pkgs[0];
 
     uint8_t challenge[32];
     if (nc_fill_random(challenge, sizeof(challenge)) != 0) {
@@ -199,11 +262,11 @@ int nc_attest_run_once(void) {
                                           &chain, reason, sizeof(reason));
     if (gr != 0) {
         nc_dbg("keystore2 gr=%d reason=%s", gr, reason);
-        /* gr > 0：平台不支持（无 libbinder_ndk / 无 keystore2 服务）→ NA 降级；
-         * gr < 0：keystore2 存在但调用/解析失败 → 立即终止（有服务时不允许
-         * 静默降级；否则攻击者让一次 binder 调用失败即可跳过校验）。 */
+        /* gr > 0：平台不支持（无 libbinder_ndk / 无 keystore2 服务）→ NA；
+         * gr < 0：keystore2 存在但调用/解析失败（TEE 忙/超时/服务重启/OEM
+         * 差异等瞬态问题）→ 返回 ERR 不杀，避免不同机型误杀；只有证书
+         * 字段校验不一致（TAMPER）才 kill。 */
         if (gr > 0) return NC_ATTEST_NA;
-        nc_attest_kill();
         return NC_ATTEST_ERR;
     }
     nc_dbg("keystore2 ok: certs=%zu pkg=%s", chain.cert_count, pkg);
@@ -215,19 +278,24 @@ int nc_attest_run_once(void) {
     in.cert_count = chain.cert_count;
     in.challenge = challenge;
     in.challenge_len = sizeof(challenge);
-    in.package_name = pkg;
-    in.package_name_len = strlen(pkg);
+    /* 候选包名逐个试：任一与 attestationApplicationId 匹配即可
+     * （自定义进程名时 maps 反推的才是 manifest 包名）。 */
     int vr = NC_ATTEST_TAMPER;
+    for (size_t pi = 0; pi < pkg_count && vr != NC_ATTEST_OK; pi++) {
+        in.package_name = pkgs[pi];
+        in.package_name_len = strlen(pkgs[pi]);
 #ifdef ATTEST_EXPECTED_CERT_COUNT
-    for (int hi = 0; hi < ATTEST_EXPECTED_CERT_COUNT && vr != NC_ATTEST_OK; hi++) {
-        memcpy(in.expected_cert_sha256, ATTEST_EXPECTED_CERT_SHA256[hi], 32);
+        for (int hi = 0; hi < ATTEST_EXPECTED_CERT_COUNT && vr != NC_ATTEST_OK; hi++) {
+            memcpy(in.expected_cert_sha256, ATTEST_EXPECTED_CERT_SHA256[hi], 32);
+            vr = nc_attest_verify_chain(&in, reason, sizeof(reason));
+            if (vr == NC_ATTEST_ERR || vr == NC_ATTEST_NA) break;
+        }
+#else
+        memcpy(in.expected_cert_sha256, ATTEST_EXPECTED_CERT_SHA256, 32);
         vr = nc_attest_verify_chain(&in, reason, sizeof(reason));
+#endif
         if (vr == NC_ATTEST_ERR || vr == NC_ATTEST_NA) break;
     }
-#else
-    memcpy(in.expected_cert_sha256, ATTEST_EXPECTED_CERT_SHA256, 32);
-    vr = nc_attest_verify_chain(&in, reason, sizeof(reason));
-#endif
     nc_attest_chain_free(&chain);
     nc_dbg("verify vr=%d reason=%s", vr, reason);
     if (vr == NC_ATTEST_TAMPER) {

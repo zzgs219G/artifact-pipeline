@@ -152,7 +152,11 @@ static WaitForServiceFn get_wait_for_service() {
         if (lib) {
             f = reinterpret_cast<WaitForServiceFn>(
                     dlsym(lib, "AServiceManager_checkService"));
-            if (f) fn.store(f, std::memory_order_release);
+            if (f) {
+                fn.store(f, std::memory_order_release);
+            } else {
+                dlclose(lib);  /* 符号缺失：释放句柄，避免重复 dlopen 泄漏 */
+            }
         }
     }
     pthread_mutex_unlock(&lock);
@@ -248,7 +252,9 @@ int nc_attest_keystore2_generate(const char* package_name,
 
     std::optional<std::vector<uint8_t>> leaf = md.certificate;
     std::optional<std::vector<uint8_t>> rest = md.certificateChain;
-    if (!leaf || leaf->empty()) {
+    /* 某些 OEM 的 generateKey 响应只带 leaf（或缺链），需 getKeyEntry 补全；
+     * 只要 leaf 或 rest 任一缺失就回退一次。 */
+    if (!leaf || leaf->empty() || !rest || rest->empty()) {
         ks2::KeyEntryResponse entry;
         ndk::ScopedAStatus est = ks->getKeyEntry(key, &entry);
         if (!est.isOk()) fmt_status(est, "getKeyEntry", reason, reason_len);
