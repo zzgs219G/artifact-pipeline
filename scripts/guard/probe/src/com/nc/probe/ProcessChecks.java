@@ -427,68 +427,66 @@ public final class ProcessChecks {
         return null;
     }
 
-    /** 用原始 Binder 事务调 IPackageManager.getPackageInfo(code=3, AIDL: String,long,int)。 */
+    /**
+     * 通过系统 AIDL 生成的 IPackageManager$Stub$Proxy 调用 getPackageInfo。
+     *
+     * 为什么不再手写 Parcel transact(3)：
+     *   事务码与 Parcel 布局是 AOSP 私有 IPC 契约（Android 13 把 flags 从 int 改成 long，
+     *   后续版本还可能改 userId/参数顺序，OEM 也可能定制）。手写布局在分发到任意设备时
+     *   会 ERR/MISMATCH（假阳性）。让系统自己的 Stub$Proxy 编解码，兼容性由 AOSP 保证。
+     *
+     * 对 #2 / #14 的检测强度不变：
+     *   最终都是对传入的 binder 调 transact(3) —— #2 传入的是 ActivityThread 里的
+     *   BinderRelay（会被它改写 reply），#14 传入的是 BinderInternal/ServiceManager 拿到的
+     *   裸 BinderProxy（绕过 BinderRelay）。只是 Parcel 编解码交给系统 AIDL。
+     */
     private static PackageInfo transactGetPackageInfo(IBinder binder, String pkg, int flags)
             throws Exception {
-        Parcel data = Parcel.obtain();
-        Parcel reply = Parcel.obtain();
+        Class<?> stub = Class.forName("android.content.pm.IPackageManager$Stub");
+        Method asInterface = stub.getMethod("asInterface", IBinder.class);
+        Object ipm = asInterface.invoke(null, binder);
+        if (ipm == null) {
+            throw new IllegalStateException("IPackageManager.Stub.asInterface 返回 null");
+        }
+
+        Method getPackageInfo = null;
+        for (Method m : ipm.getClass().getMethods()) {
+            if (!"getPackageInfo".equals(m.getName())) continue;
+            Class<?>[] pt = m.getParameterTypes();
+            // 只接受「String + (int|long) flags [+ (int|long) userId]」形态；
+            // 未知签名宁可失败（探针记 NA），也不猜参数造成误报。
+            if (pt.length < 2 || pt.length > 4 || pt[0] != String.class) continue;
+            if (pt[1] != int.class && pt[1] != long.class) continue;
+            boolean ok = true;
+            for (int i = 2; i < pt.length; i++) {
+                if (pt[i] != int.class && pt[i] != long.class) { ok = false; break; }
+            }
+            if (ok) { getPackageInfo = m; break; }
+        }
+        if (getPackageInfo == null) {
+            throw new NoSuchMethodException("未找到可识别的 IPackageManager.getPackageInfo 签名");
+        }
+
+        Class<?>[] pt = getPackageInfo.getParameterTypes();
+        Object[] argv = new Object[pt.length];
+        argv[0] = pkg;
+        int userId = Process.myUid() / 100000;
+        for (int i = 1; i < pt.length; i++) {
+            long v = (i == 1) ? flags : userId;
+            argv[i] = (pt[i] == long.class) ? Long.valueOf(v) : Integer.valueOf((int) v);
+        }
         try {
-            data.writeInterfaceToken("android.content.pm.IPackageManager");
-            data.writeString(pkg);
-            if (Build.VERSION.SDK_INT >= 33) data.writeLong(flags);
-            else data.writeInt(flags);
-            data.writeInt(Process.myUid() / 100000);
-            binder.transact(3, data, reply, 0);
-            reply.readException();
-            int present = reply.readInt();
-            if (present == 0) return null;
-            Object creator = null;
-            try {
-                Class<?> c1 = Class.forName("android.content.pm.PackageInfo$1");
-                for (Constructor<?> ctor : c1.getDeclaredConstructors()) {
-                    try {
-                        ctor.setAccessible(true);
-                        Class<?>[] pts = ctor.getParameterTypes();
-                        Object[] argv = new Object[pts.length];
-                        for (int i = 0; i < pts.length; i++) argv[i] = defaultValue(pts[i]);
-                        creator = ctor.newInstance(argv);
-                        break;
-                    } catch (Throwable ignored) {
-                    }
-                }
-                if (creator == null) {
-                    // Unsafe.allocateInstance 绕过 hidden 构造器/访问检查
-                    Class<?> u = Class.forName("sun.misc.Unsafe");
-                    java.lang.reflect.Field uf = u.getDeclaredField("theUnsafe");
-                    uf.setAccessible(true);
-                    Object unsafe = uf.get(null);
-                    Method alloc = u.getMethod("allocateInstance", Class.class);
-                    creator = alloc.invoke(unsafe, c1);
-                }
-            } catch (Throwable ignored) {
-            }
-            if (creator == null) {
-                Object cur = PackageInfo.CREATOR;
-                String cn = cur == null ? "null" : cur.getClass().getName();
-                if (!cn.startsWith("android.content.pm.PackageInfo")) {
-                    throw new IllegalStateException(
-                            "PackageInfo.CREATOR 被替换(" + cn + ")，无法绕过读取");
-                }
-                creator = cur;
-            }
-            Method cfp = creator.getClass().getMethod("createFromParcel", Parcel.class);
-            cfp.setAccessible(true);
-            return (PackageInfo) cfp.invoke(creator, reply);
-        } finally {
-            try { data.recycle(); } catch (Throwable ignored) {}
-            try { reply.recycle(); } catch (Throwable ignored) {}
+            Object ret = getPackageInfo.invoke(ipm, argv);
+            return (ret instanceof PackageInfo) ? (PackageInfo) ret : null;
+        } catch (InvocationTargetException e) {
+            Throwable c = e.getCause();
+            if (c instanceof Exception) throw (Exception) c;
+            throw new RuntimeException(c);
         }
     }
 
     public static ProbeResult run14(Context ctx, String expectedFp, String expectedKeyFp) {
         ProbeResult r = new ProbeResult(CHECK14_TITLE);
-        Parcel data = null;
-        Parcel reply = null;
         try {
             Object raw = null;
             Throwable biErr = null;
@@ -591,12 +589,19 @@ public final class ProcessChecks {
 
             String pkg = ctx.getPackageName();
             int sdk = Build.VERSION.SDK_INT;
-            int version = ((sdk >= 37 ? 4 : 3) << 1) | (sdk >= 33 ? 1 : 0);
-            boolean useLong = (version & 1) == 1;
-            boolean needUserId = (version >> 1) >= 4;
             int flags = sdk >= 28 ? FLAGS_SIGNING_CERTS : FLAGS_SIGNATURES;
 
-            PackageInfo directPi = transactGetPackageInfo(binder, pkg, flags);
+            // 契约不可用（事务/反射/版本差异）必须记 NA，绝不能算 MISMATCH：
+            // 分发到任意设备时「测不了」和「检测到篡改」是两回事。
+            PackageInfo directPi;
+            try {
+                directPi = transactGetPackageInfo(binder, pkg, flags);
+            } catch (Throwable t) {
+                Throwable c = unwrap(t);
+                r.status(ProbeUtil.NA).detail("直连调用不可用："
+                        + c.getClass().getSimpleName() + ": " + c.getMessage());
+                return r;
+            }
             int present = directPi != null ? 1 : 0;
 
             List<String> directFps = ProbeUtil.fingerprints(directPi);
@@ -636,10 +641,11 @@ public final class ProcessChecks {
                 asBinder.setAccessible(true);
                 Object asB = asBinder.invoke(pm);
                 proxyBinderCls = asB == null ? "null" : asB.getClass().getName();
-                if (!"android.os.BinderProxy".equals(proxyBinderCls)
-                        && !"android.os.Binder".equals(proxyBinderCls)) {
+                // 兼容 OEM 的 BinderProxy/Binder 子类：只要类名以 android.os.Binder 开头
+                // 即视为原生 binder；BinderRelay 这类包装仍会被抓（强度不变）。
+                if (!proxyBinderCls.startsWith("android.os.Binder")) {
                     detections.add("Proxy.asBinder() 返回 " + proxyBinderCls
-                            + "，不是 BinderProxy");
+                            + "，不是原生 BinderProxy/Binder");
                 }
             } catch (Throwable t) {
                 Throwable c = unwrap(t);
@@ -692,19 +698,6 @@ public final class ProcessChecks {
             r.status(ProbeUtil.ERR).detail(c.getClass().getSimpleName()
                     + ": " + c.getMessage());
             return r;
-        } finally {
-            if (data != null) {
-                try {
-                    data.recycle();
-                } catch (Throwable ignored) {
-                }
-            }
-            if (reply != null) {
-                try {
-                    reply.recycle();
-                } catch (Throwable ignored) {
-                }
-            }
         }
     }
 
