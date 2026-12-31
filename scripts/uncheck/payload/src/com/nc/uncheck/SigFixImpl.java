@@ -349,7 +349,7 @@ public final class SigFixImpl {
                 throw (cause != null) ? cause : e;
             }
             try {
-                patchPackageInfos(ret, mFake, mTargetPkg);
+                patchPackageInfos(ret, mFake, mTargetPkg, mOriginalApp);
                 patchApplicationInfos(ret, mTargetPkg, mOriginalApp);
             } catch (Throwable t) {
                 Log.e(TAG, "[patchResult] 抛异常", t);
@@ -393,54 +393,58 @@ public final class SigFixImpl {
             Parcel tmp = Parcel.obtain();
             Parcel out = Parcel.obtain();
             try {
-                boolean ok = mReal.transact(code, data, tmp, flags);
+                // 底层 Binder 调用异常必须原样抛出，不能吞成 true + 空 reply
+                // （调用方 readException 会拿到残段/空段，抛 RuntimeException）。
+                final boolean ok = mReal.transact(code, data, tmp, flags);
                 if (!ok) {
                     copyParcel(tmp, reply);
                     return false;
                 }
-                tmp.setDataPosition(0);
-                if (tmp.dataAvail() < 8) {
-                    copyParcel(tmp, reply);
-                    return ok;
-                }
-                int ex = tmp.readInt();
-                if (ex != 0) {
-                    copyParcel(tmp, reply);
-                    return ok;
-                }
-                int present = tmp.readInt();
-                if (present == 0) {
-                    copyParcel(tmp, reply);
-                    return ok;
-                }
-                if (handlePkg) {
-                    PackageInfo pi = PackageInfo.CREATOR.createFromParcel(tmp);
-                    patchOne(pi, mFake, mPkg);
-                    out.writeNoException();
-                    out.writeInt(1);
-                    pi.writeToParcel(out, 0);
-                } else {
-                    android.content.pm.ApplicationInfo ai =
-                            android.content.pm.ApplicationInfo.CREATOR.createFromParcel(tmp);
-                    if (ai != null && mPkg.equals(ai.packageName)) {
-                        String want = (mOriginalApp == null || mOriginalApp.isEmpty())
-                                ? "android.app.Application" : mOriginalApp;
-                        ai.className = want;
-                        ai.name = want;
-                    }
-                    out.writeNoException();
-                    out.writeInt(1);
-                    ai.writeToParcel(out, 0);
-                }
-                copyParcel(out, reply);
-                return ok;
-            } catch (Throwable t) {
-                Log.w(TAG, "BinderRelay transact 改写失败，回退原始 reply", t);
                 try {
-                    copyParcel(tmp, reply);
-                } catch (Throwable ignored) {
+                    tmp.setDataPosition(0);
+                    if (tmp.dataAvail() < 8) {
+                        copyParcel(tmp, reply);
+                        return true;
+                    }
+                    int ex = tmp.readInt();
+                    if (ex != 0) {
+                        copyParcel(tmp, reply);
+                        return true;
+                    }
+                    int present = tmp.readInt();
+                    if (present == 0) {
+                        copyParcel(tmp, reply);
+                        return true;
+                    }
+                    if (handlePkg) {
+                        PackageInfo pi = PackageInfo.CREATOR.createFromParcel(tmp);
+                        patchOne(pi, mFake, mPkg, mOriginalApp);
+                        out.writeNoException();
+                        out.writeInt(1);
+                        pi.writeToParcel(out, 0);
+                    } else {
+                        android.content.pm.ApplicationInfo ai =
+                                android.content.pm.ApplicationInfo.CREATOR.createFromParcel(tmp);
+                        if (ai != null && mPkg.equals(ai.packageName)) {
+                            String want = (mOriginalApp == null || mOriginalApp.isEmpty())
+                                    ? "android.app.Application" : mOriginalApp;
+                            ai.className = want;
+                            ai.name = want;
+                        }
+                        out.writeNoException();
+                        out.writeInt(1);
+                        ai.writeToParcel(out, 0);
+                    }
+                    copyParcel(out, reply);
+                    return true;
+                } catch (Throwable t) {
+                    Log.w(TAG, "BinderRelay transact 改写失败，回退原始 reply", t);
+                    try {
+                        copyParcel(tmp, reply);
+                    } catch (Throwable ignored) {
+                    }
+                    return true;
                 }
-                return true;
             } finally {
                 tmp.recycle();
                 out.recycle();
@@ -511,18 +515,19 @@ public final class SigFixImpl {
     }
 
 
-    private static void patchPackageInfos(Object ret, Signature[] fake, String targetPkg) {
+    private static void patchPackageInfos(Object ret, Signature[] fake,
+                                          String targetPkg, String originalApp) {
         if (ret == null || fake == null || targetPkg == null) {
             return;
         }
         if (ret instanceof PackageInfo) {
-            patchOne((PackageInfo) ret, fake, targetPkg);
+            patchOne((PackageInfo) ret, fake, targetPkg, originalApp);
             return;
         }
         if (ret instanceof PackageInfo[]) {
             PackageInfo[] arr = (PackageInfo[]) ret;
             for (int i = 0; i < arr.length; i++) {
-                patchOne(arr[i], fake, targetPkg);
+                patchOne(arr[i], fake, targetPkg, originalApp);
             }
             return;
         }
@@ -531,7 +536,7 @@ public final class SigFixImpl {
         for (int i = 0; i < list.size(); i++) {
             Object o = list.get(i);
             if (o instanceof PackageInfo) {
-                patchOne((PackageInfo) o, fake, targetPkg);
+                patchOne((PackageInfo) o, fake, targetPkg, originalApp);
             }
         }
     }
@@ -561,8 +566,9 @@ public final class SigFixImpl {
         return null;
     }
 
-    /** 改一个 PackageInfo：signatures + signingInfo 两条路都改。 */
-    private static void patchOne(PackageInfo pi, Signature[] fake, String targetPkg) {
+    /** 改一个 PackageInfo：signatures + signingInfo + applicationInfo.className 都改。 */
+    private static void patchOne(PackageInfo pi, Signature[] fake,
+                                 String targetPkg, String originalApp) {
         if (pi == null) {
             return;
         }
@@ -576,6 +582,15 @@ public final class SigFixImpl {
         }
         try {
             patchSigningInfoOf(pi, fake);
+        } catch (Throwable ignored) {
+        }
+        // BinderRelay 改的是 PackageInfo；其中 applicationInfo.className 仍是
+        // Manifest 里被改成的 com.nc.uncheck.SigFixApp，需一并恢复为原类名，
+        // 否则 App 读 pm.getPackageInfo(own).applicationInfo.className 会穿帮。
+        try {
+            String want = (originalApp == null || originalApp.isEmpty())
+                    ? "android.app.Application" : originalApp;
+            patchAppInfo(pi.applicationInfo, targetPkg, want);
         } catch (Throwable ignored) {
         }
     }
@@ -623,7 +638,8 @@ public final class SigFixImpl {
             Method m = info.getClass().getMethod("getApkContentsSigners");
             Signature[] arr = (Signature[]) m.invoke(info);
             if (arr != null && arr.length > 0) {
-                arr[0] = fake[0];
+                // 多签名者时 arr[1..] 也必须换成原证书，不能只改 arr[0]。
+                for (int i = 0; i < arr.length; i++) arr[i] = fake[0];
                 any = true;
                 if (!sLoggedOnce) {
                     sLoggedOnce = true;
@@ -639,7 +655,7 @@ public final class SigFixImpl {
             Method m = info.getClass().getMethod("getSigningCertificateHistory");
             Signature[] arr = (Signature[]) m.invoke(info);
             if (arr != null && arr.length > 0) {
-                arr[0] = fake[0];
+                for (int i = 0; i < arr.length; i++) arr[i] = fake[0];
                 any = true;
             }
         } catch (Throwable t) {
