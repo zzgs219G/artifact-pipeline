@@ -2288,10 +2288,12 @@ if [[ $WANT_SIGCHECK -eq 1 ]]; then
   # 自动收进 libnc.so。
   if [[ -d "$ROOT/scripts/guard/attest/src" ]]; then
     cp "$ROOT/scripts/guard/attest/src/"*.c "$ROOT/scripts/guard/attest/src/"*.cpp \
-       "$ROOT/scripts/guard/attest/src/"*.h "$SIG_DST/" 2>/dev/null || true
-    if [[ -f "$WORK/attest_expected.h" ]]; then
-      cp "$WORK/attest_expected.h" "$SIG_DST/attest_expected.h"
+       "$ROOT/scripts/guard/attest/src/"*.h "$SIG_DST/"
+    if [[ ! -f "$WORK/attest_expected.h" ]]; then
+      echo "❌ attest_expected.h 未生成 —— Key Attestation 模块拒绝 fail-open" >&2
+      exit 1
     fi
+    cp "$WORK/attest_expected.h" "$SIG_DST/attest_expected.h"
     if [[ -d "$ROOT/scripts/guard/attest/aidl_gen" ]]; then
       mkdir -p "$WORK/project/jni/attest_aidl"
       # 生成头在 include/{aidl,android}/...，加 -I attest_aidl 后 <aidl/...> 可解析

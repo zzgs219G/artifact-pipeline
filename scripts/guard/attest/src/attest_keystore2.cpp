@@ -112,8 +112,10 @@ static WaitForServiceFn get_wait_for_service() {
     if (!fn) {
         void* lib = dlopen("libbinder_ndk.so", RTLD_NOW | RTLD_LOCAL);
         if (lib) {
+            /* 非阻塞：Android < 12 没有 keystore2，waitForService 会挂住启动；
+             * checkService 不存在服务时立即返回 null → NA 降级。 */
             fn = reinterpret_cast<WaitForServiceFn>(
-                    dlsym(lib, "AServiceManager_waitForService"));
+                    dlsym(lib, "AServiceManager_checkService"));
         }
     }
     return fn;

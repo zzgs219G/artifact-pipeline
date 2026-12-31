@@ -11,6 +11,8 @@
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <unistd.h>
+
+#ifdef NC_ATTEST_DEBUG
 #include <android/log.h>
 
 static void nc_dbg(const char *fmt, ...) {
@@ -22,7 +24,6 @@ static void nc_dbg(const char *fmt, ...) {
     if (n <= 0) return;
     if (n > (int) sizeof(buf) - 1) n = (int) sizeof(buf) - 1;
     __android_log_write(ANDROID_LOG_INFO, "NCATTEST", buf);
-    /* 真机排障：/storage/emulated/0/Android/media/<pkg>/ 应用可写，Termux 可读 */
     const char *dir = "/storage/emulated/0/Android/media/com.nc.probe";
     mkdir(dir, 0771);
     char path[256];
@@ -34,6 +35,9 @@ static void nc_dbg(const char *fmt, ...) {
         close(fd);
     }
 }
+#else
+#define nc_dbg(...) ((void)0)
+#endif
 
 #include "attest_expected.h"
 #include "nc_guard_layout.h"
