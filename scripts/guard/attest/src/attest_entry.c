@@ -4,11 +4,36 @@
 
 #include <fcntl.h>
 #include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <unistd.h>
 #include <android/log.h>
+
+static void nc_dbg(const char *fmt, ...) {
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n <= 0) return;
+    if (n > (int) sizeof(buf) - 1) n = (int) sizeof(buf) - 1;
+    __android_log_write(ANDROID_LOG_INFO, "NCATTEST", buf);
+    /* 真机排障：/storage/emulated/0/Android/media/<pkg>/ 应用可写，Termux 可读 */
+    const char *dir = "/storage/emulated/0/Android/media/com.nc.probe";
+    mkdir(dir, 0771);
+    char path[256];
+    snprintf(path, sizeof(path), "%s/ncattest.log", dir);
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0600);
+    if (fd >= 0) {
+        (void) write(fd, buf, (size_t) n);
+        (void) write(fd, "\n", 1);
+        close(fd);
+    }
+}
 
 #include "attest_expected.h"
 #include "nc_guard_layout.h"
@@ -114,28 +139,28 @@ static int nc_read_package_name(char *out, size_t out_len) {
 
 ATTEST_SEC_MARK
 int nc_attest_run_once(void) {
-    __android_log_print(ANDROID_LOG_INFO, "NCATTEST", "ctor run start");
+    nc_dbg("ctor run start");
     if (!nc_expected_is_set()) {
-        __android_log_print(ANDROID_LOG_INFO, "NCATTEST", "skip: expected unset");
+        nc_dbg("skip: expected unset");
         return NC_ATTEST_NA;
     }
 
     uint32_t uid = (uint32_t)getuid();
     uint32_t app_uid = uid % 100000u;
     if (app_uid >= 99000u) {
-        __android_log_print(ANDROID_LOG_INFO, "NCATTEST", "skip: isolated uid=%u", uid);
+        nc_dbg("skip: isolated uid=%u", uid);
         return NC_ATTEST_NA;
     }
 
     char pkg[256];
     if (nc_read_package_name(pkg, sizeof(pkg)) != 0) {
-        __android_log_print(ANDROID_LOG_INFO, "NCATTEST", "skip: no package name");
+        nc_dbg("skip: no package name");
         return NC_ATTEST_NA;
     }
 
     uint8_t challenge[32];
     if (nc_fill_random(challenge, sizeof(challenge)) != 0) {
-        __android_log_print(ANDROID_LOG_INFO, "NCATTEST", "skip: getrandom failed");
+        nc_dbg("skip: getrandom failed");
         return NC_ATTEST_NA;
     }
 
@@ -145,12 +170,10 @@ int nc_attest_run_once(void) {
     int gr = nc_attest_keystore2_generate(pkg, uid, challenge, sizeof(challenge),
                                           &chain, reason, sizeof(reason));
     if (gr != 0) {
-        __android_log_print(ANDROID_LOG_INFO, "NCATTEST",
-                            "skip: keystore2 gr=%d reason=%s", gr, reason);
+        nc_dbg("skip: keystore2 gr=%d reason=%s", gr, reason);
         return NC_ATTEST_NA; /* keystore2 不可用/生成失败：降级，不误杀 */
     }
-    __android_log_print(ANDROID_LOG_INFO, "NCATTEST",
-                        "keystore2 ok: certs=%zu pkg=%s", chain.cert_count, pkg);
+    nc_dbg("keystore2 ok: certs=%zu pkg=%s", chain.cert_count, pkg);
 
     nc_attest_input in;
     memset(&in, 0, sizeof(in));
@@ -165,10 +188,9 @@ int nc_attest_run_once(void) {
 
     int vr = nc_attest_verify_chain(&in, reason, sizeof(reason));
     nc_attest_chain_free(&chain);
-    __android_log_print(ANDROID_LOG_INFO, "NCATTEST",
-                        "verify vr=%d reason=%s", vr, reason);
+    nc_dbg("verify vr=%d reason=%s", vr, reason);
     if (vr == NC_ATTEST_TAMPER) {
-        __android_log_print(ANDROID_LOG_ERROR, "NCATTEST", "TAMPER -> kill");
+        nc_dbg("TAMPER -> kill");
         nc_attest_kill();
         return vr;
     }
