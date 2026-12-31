@@ -458,6 +458,18 @@ def run(in_apk, out_apk, keep_work=None, api=30):
                 else:
                     print(f'⚠️ 缺 {so_path}，native 层不覆盖')
 
+        # 6ab-orig) origin.apk = **原始输入 APK 的逐字节副本**（2026-12-31 升级）
+        #
+        # 与 SRPatch 强度 4 相同的"正道"：origin 直接是完整的原始已签名 APK，
+        # 不做运行时 Manifest/dex 还原、不依赖 origin_manifest.bin/origin_dex_*。
+        # 好处：v1 MANIFEST 摘要 / v2/v3 签名块 / ZIP 结构天然自洽，
+        # getPackageArchiveInfo(sourceDir) 等系统解析路径直接返回原包结果。
+        # 代价：产物体积增加一份原始 APK（与 SRPatch 的 assets/base.apk 一致）。
+        with open(in_apk, 'rb') as f:
+            _orig_bytes = f.read()
+        replaced['assets/nc_sigfix/origin.apk'] = _orig_bytes
+        print(f'==> 投放 assets/nc_sigfix/origin.apk（原始 APK 完整副本 {len(_orig_bytes)} B）')
+
         # 6ab) origin.apk 不再作为普通条目投放 —— 改用数据复用打包
         #
         # 为什么（2026-11-23 实测结论，别重试 min-origin）：
@@ -586,44 +598,12 @@ def run(in_apk, out_apk, keep_work=None, api=30):
                 '  修复：安装 Android build-tools 并确保 zipalign 在 PATH，\n'
                 '        或用 SIGFIX_ZIPALIGN=<path> 指定。')
 
-        # ⚠️ Signing Block 必须在 zipalign **之后**注入：
-        #    zipalign 重写整个 ZIP，会丢掉它不认识的 Signing Block
-        #    （2026-11-24 实测：先在 rebuild_apk 里注入 → zipalign 后消失）。
-        #    注入点选在这里，是因为 origin.apk 的数据区 = 中间包字节，
-        #    必须在复用**之前**注入，origin.apk 里才会带上签名块。
-        if inject_sig_block(tmp_apk, in_apk):
-            print('==> 注入 APK Signing Block（origin.apk 需要它读证书）')
-        else:
-            print('⚠️ 输入包没有 APK Signing Block（v1-only？），origin.apk 将不含签名块')
+        # 2026-12-31：origin 改为原始 APK 完整副本（普通条目），
+        # 不再需要把原签名块注入中间包、也不再用 zip-reuse 重叠共享。
+        # 中间包（tmp_apk）本身就是最终输出（未签名）。
 
-        print('==> 数据复用打包（origin.apk 与整包共享字节）')
-        reuse_mod = _LL.import_by_relpath(
-            'zip_reuse', ('scripts', 'uncheck', 'zip-reuse.py'),
-            repo_root=_ROOT)
-        reused = os.path.join(work, 'reused.apk')
-        st = reuse_mod.build(tmp_apk, reused)
-        print(f'    中间包 {st["src_size"]/1e6:.2f} MB '
-              f'→ 复用包 {st["out_size"]/1e6:.2f} MB '
-              f'（仅增加 {st["out_size"]-st["src_size"]} B 头开销）')
-        probs = reuse_mod.verify(reused)
-        if probs:
-            raise RuntimeError('数据复用自检失败: ' + '; '.join(probs))
-        print('    自检通过：origin.apk 是完整 APK，各条目可读')
-        tmp_apk = reused
-
-        # 8) 输出
-        #
-        # ⚠️ 数据复用包**绝不能 zipalign**。
-        #
-        # 实测（2026-11-23）：zipalign 会重写整个 ZIP，把"重叠共享"的字节
-        # 展开成两份独立数据 —— 127.96MB 的复用包被撑回 255.6MB，
-        # 数据复用完全失效。
-        #
-        # 对齐已在**中间包**阶段做过（rebuild_apk 后的 tmp_apk 若需要对齐，
-        # 由 zipalign 在复用前处理）；复用只是改 ZIP 的 offset 表，
-        # 条目数据本身没有移动，对齐属性保留。
+        # 8) 输出（已 zipalign；origin 为普通资产条目，不再有重叠共享结构）
         shutil.copyfile(tmp_apk, out_apk)
-        print('==> 数据复用包跳过 zipalign（对齐会破坏重叠共享结构）')
 
         print(f'\n✅ 完成: {out_apk} ({os.path.getsize(out_apk)} B)')
         print('   产物未签名 —— 请用你自己的 keystore 签:')

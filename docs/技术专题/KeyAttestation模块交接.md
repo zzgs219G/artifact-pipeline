@@ -171,3 +171,178 @@ libnc.so constructor
 - PQC ML-DSA 链、未知根、设备时间错误目前降级 ERR（不杀）——即暂时不提供认证保护。
 - 宿主测试只覆盖 `attest_verify.c`；未加 `attest_entry`/`attest_keystore2` 宿主测试，未接 CI。
 - 第三方 NOTICE、mbedTLS 体积裁剪、`syscall()` 变参 stub 未处理。
+
+## C++ 稳定性审查记录（2026-12-31，只读子代理审查）
+
+> 审查对象：`scripts/guard/attest/src/*.c|*.cpp|*.h` + `aidl_gen/src/IKeystore*.cpp` 的
+> fromBinder 补丁（当前 HEAD：`01b7cbe`）。只读审查，未改代码。以下为原样记录。
+
+### 结论（最严重 5 条）
+
+1. **P0｜`attest_entry.c:138-153, 183-187, 218-219`** — 包名只从 `/proc/self/cmdline`
+   首段截取，遇到非 `:` 的自定义进程名（如 `android:process="com.foo.remote"`、
+   instrumentation、共享 uid 场景）会与 attestationApplicationId 中的 manifest 包名不一致，
+   `check_app_id` 返回 `TAMPER`，`nc_attest_run_once` 直接 kill 进程。
+   **合法 App 在 Android 12+ 启动即闪退（误杀）。**
+2. **P0｜`attest_keystore2.cpp:201-207, 240-247, 252-259` + `attest_entry.c:200-207`** —
+   `getSecurityLevel` / `generateKey` / `getKeyEntry` 任一失败都返回 `kServiceFailed(-2)`
+   或 `kInternalError(-1)`，调用方一律 kill。keystore2/TEE 忙、超时、服务重启、
+   `OUT_OF_KEYS`、无 TEE 设备等瞬态/环境问题都会杀掉正常 App（误杀/启动崩溃）。
+3. **P1｜`attest_entry.c:252-261` + `aidl_gen/src/IKeystoreService.cpp:238`（及
+   `IKeystoreSecurityLevel.cpp:189`、`IKeystoreOperation.cpp:90`）** — constructor 立即
+   `pthread_create` 启动异步线程，但 AIDL 的 `_g_clazz` 仍是文件级静态初始化，在
+   `.init_array` 中按链接顺序晚于 `attest_entry.o`；后台线程可能先跑 `fromBinder`
+   并与主线程的静态初始化并发写 `_g_clazz`，造成数据竞争/重复 `defineClass` 泄漏；
+   同时加载期就在主线程 `dlopen("libbinder_ndk.so")`。
+4. **P1｜`attest_entry.c:176, 139-143, 82-90, 183-193`** — `getuid()`、
+   `open/read("/proc/self/cmdline")` 走 libc PLT，且失败统一返回 `NC_ATTEST_NA` 降级；
+   hook `getuid` 返回 99000+ 或让 `/proc/self/cmdline` 读失败即可跳过校验；
+   `getrandom` 的 `-EINTR`/失败也降级 NA。**fail-open 绕过。**
+5. **P1｜`attest_verify.c:288-303`** — `attestationSecurityLevel`/`keymasterSecurityLevel`
+   只接受 1/2，遇到 Software=0（无 TEE 设备、模拟器、部分 OEM 软件 KeyMint）返回
+   `TAMPER` 并 kill，属于**兼容性误杀**；应作为平台不支持降级 `NA` 或明确策略。
+
+### 完整清单
+
+#### P0
+
+- **P0-1 `attest_entry.c:138-153, 183-187, 218-219`**：包名只取 `/proc/self/cmdline`
+  第一个 `:` 之前的部分，未从 APK 路径/`dladdr` 反推，也未把 cmdline 作为候选之一。
+  触发：自定义进程名（`android:process="com.example.remote"`）、instrumentation、
+  测试进程等；后果：`TAMPER` → `tgkill(SIGABRT)`，合法 App 启动闪退。修复：优先用
+  `dladdr` 从 `libnc.so`/APK 路径反推包名，或收集 `[so路径推导包名, cmdline首段]`
+  多候选逐个匹配，不要只信 cmdline。
+- **P0-2 `attest_keystore2.cpp:201-207, 240-247, 252-259` + `attest_entry.c:200-207`**：
+  有 keystore2 服务时任何 `getSecurityLevel`/`generateKey`/`getKeyEntry`/证书解析错误
+  都按 fail-closed 直接 kill，未区分瞬态服务错误与篡改证据。触发：TEE/keystore2 忙、
+  超时、`BACKEND_BUSY`、`OUT_OF_KEYS`、服务重启、无 TEE/仅软件实现、OOM。后果：正常
+  设备偶发或特定机型启动即崩溃。修复：对 `KEYSTORE_BUSY`/`BACKEND_BUSY`/`TIMEOUT`/
+  服务不可用等做有限重试或降级 `NA`；只有明确的证书/扩展字段不一致才 kill，对
+  `HARDWARE_TYPE_UNAVAILABLE`/Software 安全级降级处理。
+
+#### P1
+
+- **P1-1 `attest_entry.c:252-261` + `aidl_gen/...`（`IKeystoreService.cpp:238,678-699`、
+  `IKeystoreSecurityLevel.cpp:189,495-516`、`IKeystoreOperation.cpp:90,269-290`）**：
+  AIDL 文件级 `static AIBinder_Class* ... = defineClass(...)` 仍在，`fromBinder` 里的
+  `pthread_once` 惰性初始化没有真正延迟 `defineClass`；静态初始化在加载期执行，且与
+  constructor 启动的异步线程存在初始化顺序竞争。修复：把三个文件级 `_g_clazz` 改为
+  `= nullptr` 零初始化，只在 `pthread_once`/互斥保护下 `defineClass`；失败时不要用
+  一次性 `pthread_once` 永久缓存 null，改用可重试的 atomic+mutex 状态。
+- **P1-2 `attest_entry.c:176, 139-143, 82-90, 183-193`**：`getuid()`、
+  `open/read("/proc/self/cmdline")` 走 libc PLT，失败统一返回 `NC_ATTEST_NA`；
+  `getrandom` 把 `-EINTR` 或任何 `r<=0` 当致命并降级 NA。修复：uid/cmdline 改内联 raw
+  syscall（或 `__NR_openat/read`），失败不降级为 NA 而按有服务 fail-closed 处理；
+  `getrandom` 对 `-EINTR` 重试，仅明确 `ENOSYS` 才考虑兼容降级。
+- **P1-3 `attest_verify.c:288-303`**：SecurityLevel 严格只接受 1/2，Software=0 归为
+  `TAMPER`。触发：无硬件 TEE 的设备/模拟器/仅软件 KeyMint。后果：合法设备启动崩溃。
+  修复：Software 安全级返回 `NC_ATTEST_NA` 而不是 `TAMPER`；仅 TEE/StrongBox 算通过。
+- **P1-4 `attest_verify.c:380-401`**：`compat_bits` 包含 `MBEDTLS_X509_BADCERT_NOT_TRUSTED`，
+  而 mbedTLS 链验中签名错误/未知根都置该位；当前链验失败标志几乎全部落入 `compat_bits`
+  → 返回 `NC_ATTEST_ERR` 不杀，`else ret = NC_ATTEST_TAMPER` 对链验基本不可达。触发：
+  替换为自签/伪造根链，或篡改链上签名。后果：链签名篡改/伪造根不触发 kill（fail-open
+  漏判）。修复：用 verify callback 或显式信任锚匹配区分「未知根/不支持算法」与「已找到
+  父证书但签名验证失败」，后者应归 `TAMPER`；时间错误单独归 `ERR/NA`。
+- **P1-5 `attest_verify.c:355-360`**：`mbedtls_x509_crt_parse` 对多张 PEM 根，若有部分
+  失败会返回正数 `total_failed`；代码用 `!= 0` 当作全部失败，返回 `TAMPER`。触发：往
+  `ATTEST_ROOTS_PEM` 追加 mbedTLS 3.6.8 无法解析的根（如 ML-DSA/PQC 根）或某张根格式
+  异常。后果：`TAMPER` → 所有设备启动即被杀（全量误杀）。修复：仅当没有任何根解析成功
+  （返回负值或 roots 链为空）才失败；正数 `total_failed` 应记录/忽略坏根。
+- **P1-6 `attest_verify.c:261-284`（KeyDescription 严格解析）**：要求恰好 8 个字段、
+  无尾随字节，并对类型/长度严格校验。触发：未来/OEM 在 KeyDescription 增加字段或使用
+  等价但不同编码的扩展结构。后果：解析失败返回 `TAMPER` → kill 合法设备。修复：对
+  「字段数多于 8/尾随字节」按 `ERR` 或 `NA` 处理而不是 `TAMPER`，仅对关键字段值
+  （challenge/securityLevel/appId）不符才 `TAMPER`。
+- **P1-7 `attest_verify.c:342-348, 234-239` + `attest_keystore2.cpp:58-68, 175-180`**：
+  `snprintf(reason, reason_len, ...)` 未判断 `reason == NULL`（仅入口判断
+  `if (reason && reason_len)`），`nc_attest_check_cert` 未判断
+  `cert_der == NULL && cert_len > 0`；`nc_attest_keystore2_generate` 对非空 `out` 直接
+  `memset`。触发：公共 API 以 `reason=NULL, reason_len>0`、空证书指针或已有 chain 的
+  `out` 调用。后果：空指针解引用崩溃；已有 `out` 证书指针泄漏。修复：统一用
+  `if (reason && reason_len)` 包裹所有 `snprintf`，入口校验指针/长度，`memset(out)` 前
+  先确保 `out` 为空或先释放。
+
+#### P2
+
+- **P2-1 `attest_entry.c:17-37`**：`nc_dbg` 没有 `NC_ATTEST_DEBUG` 编译期开关，release 也
+  始终写 logcat（tag `NCATTEST`）并尝试写
+  `/storage/emulated/0/Android/media/com.nc.probe/ncattest.log`；Android 11+ 跨包路径
+  必然 EACCES。后果：release 泄露模块/日志字符串，后台线程做无用 FUSE I/O；文档声称
+  “默认关闭”与代码不符。修复：用编译期宏整体包住日志实现和调用，release 完全移除文件
+  日志与固定包名路径。
+- **P2-2 `attest_entry.c:246-261`**：异步线程 `pthread_detach` 后不等待；
+  `pthread_create` 失败时回退为 constructor 内同步 `nc_attest_run_once()`。触发：短命
+  进程/子进程在后台线程完成前退出、fork 场景；或线程创建失败（OOM）。后果：短命进程
+  可能未完成校验即退出（漏判）；fork 时继承线程持有的锁；回退同步路径会阻塞主线程。
+  修复：明确启动/退出同步策略（至少用 atomic 完成标志并避免 constructor 主线程同步
+  跑 binder）；对 fork/短命进程场景评估 `pthread_atfork` 或同步兜底策略。
+- **P2-3 `attest_entry.c:169`**：`nc_attest_run_once` 无 `pthread_once`/atomic 重入保护
+  （当前唯一调用点是 constructor 的线程或同步二选一，未发现 double-run，但函数非
+  static）。触发：后续任何 JNI/其他模块直接调用，或构造路径被重复触发。后果：重复生成
+  临时 key、重复校验、重复 kill/资源泄漏。修复：加 atomic 状态或 `pthread_once` 保证
+  单次执行，并把入口符号限制为内部可见。
+- **P2-4 `attest_entry.c:82-90`**：`nc_fill_random` 只调用一次 `getrandom` 序列，
+  `r <= 0` 直接返回 -1（`-EINTR` 未重试）；flags=0 可能阻塞。触发：信号中断、早期启动
+  熵未就绪、seccomp/内核兼容问题。后果：校验降级 NA（漏判），或后台线程长时间阻塞。
+  修复：对 `-EINTR` 重试，必要时 `GRND_NONBLOCK` + `/dev/urandom` 兜底并记录原因。
+- **P2-5 `attest_cxx_stubs.c:57-69`**：`syscall(long, ...)` 无条件 `va_arg` 读 6 个
+  `long`，调用方实际传参不足时是 UB（armv7 越界读调用方栈参数区）；且不模拟 libc 的
+  `-1 + errno` 语义。修复：按实际调用点提供固定参数个数的内联/包装函数，或至少补齐
+  `errno`/`-1` 语义。
+- **P2-6 `attest_cxx_stubs.c:11-45` / `attest_entry.c:43-80`（armv7 内联 svc）**：
+  armv7 分支用 `register long nr asm("r6")` 存 syscall 号，r7 显式 push/pop，但 r6 是
+  callee-saved 且未显式保存/恢复，依赖编译器为局部 register 变量生成保存代码；同时
+  `push {r7}` 期间 SP 为 4 字节对齐。触发：编译器优化/版本变化未保存 r6；或 svc 期间
+  收到信号/异常。后果：可能破坏调用方 r6（ABI 违规）；信号栈对齐边界风险。修复：asm 中
+  同时 `push {r6, r7}`/`pop {r6, r7}`，保持 SP 8 字节对齐。
+- **P2-7 `ndk_shims.cpp:8-16`**：`AParcel_markSensitive` 静态 lambda 初始化本身 C++11
+  线程安全，但 ① 失败（dlopen/dlsym 返回 null）永久缓存且不重试，dlopen 句柄未
+  `dlclose`；② 转发时未判 `parcel == NULL`，生成的 AIDL 代码在 `AIBinder_prepareTransaction`
+  失败后仍会先调用 `AParcel_markSensitive(_aidl_in.get())`。后果：空指针解引用 SIGSEGV；
+  后续调用永久 no-op。修复：入口加 `if (!parcel) return;`；失败不缓存或可重试，并保存/
+  释放 dlopen 句柄。
+- **P2-8 `attest_keystore2.cpp:140-160`**：`get_wait_for_service` 中 `dlopen` 成功但
+  `dlsym("AServiceManager_checkService")` 失败时局部 `lib` 句柄未保存也未 `dlclose`；
+  每次调用重复 `dlopen` 泄漏引用。触发：Android 10/11（有 libbinder_ndk 但无
+  `AServiceManager_checkService`）或符号缺失。修复：`dlsym` 失败时 `dlclose(lib)`；
+  成功时按句柄缓存或明确保持进程级单例。
+- **P2-9 `attest_keystore2.cpp:277-278`**：`ks->deleteKey(key)` 返回值完全忽略。触发：
+  deleteKey 失败。后果：临时 alias 残留，反复启动/异常退出累积占用 TEE key 槽，最终
+  `OUT_OF_KEYS` → `kServiceFailed` → kill（与 P0-2 联动）。修复：检查 deleteKey 状态
+  并记录；失败时在下次启动尝试清理旧 alias，或生成前检测/覆盖旧 alias。
+- **P2-10 `attest_keystore2.cpp:249-259`**：只有 `leaf` 为空时才调用 `getKeyEntry` 取
+  metadata；若 `md.certificate` 有值但 `md.certificateChain` 为空/缺失，不会回退
+  `getKeyEntry`。后果：链验 `NOT_TRUSTED` → `ERR` 不杀，但 attestation 实际被静默跳过。
+  修复：`leaf` 或 `rest` 任一缺失时都调用 `getKeyEntry` 补全证书链。
+- **P2-11 `aidl_gen/src/IKeystoreService.cpp:704-710`（及 `IKeystoreSecurityLevel.cpp:521-527`、
+  `IKeystoreOperation.cpp:295-301`）**：`readFromParcel` 在 `fromBinder` 返回 `nullptr`
+  时仍返回 `STATUS_OK`，`*instance` 为 null。后果：嵌套 parcelable 或未来调用方可能
+  拿到“status OK + null 对象”后解引用崩溃。修复：`readFromParcel` 中
+  `if (!*instance) return STATUS_UNEXPECTED_NULL;`（或返回明确 binder 错误）。
+- **P2-12 `attest_verify.c:31-66` / `130-155`（DER 解析器边界）**：`der_read` 高标签号
+  5 字节左移可能溢出 `uint32_t d.tag`；`find_ext_in_extensions`/`find_cert_attestation_ext`
+  对非法内部结构直接返回 -1 → 上层归 `TAMPER`。后果：潜在解析歧义/误判 TAMPER。修复：
+  高标签号累加前检查 `d.tag > (UINT32_MAX >> 7)` 溢出；对「证书结构非法」和
+  「attestation 字段篡改」区分错误码。
+- **P2-13 `attest_keystore2.cpp:88-115`（`append_cert` 复核）**：当前实现先
+  `realloc(certs)` 再 `realloc(cert_lens)`，第二个失败时 `cert_count` 未增、`certs` 指针
+  已更新但旧条目仍有效，未发现 UAF/泄漏；仅 `n * sizeof(...)` 无溢出保护（当前
+  `cert_count` 来自 keystore2 响应，实际不可达），低优先级加固。
+- **P2-14 `attest_keystore2.cpp:162-181`（`out` 预存内容）**：函数入口直接
+  `memset(out, 0, sizeof(*out))`，若调用方传入已有证书链的 `out`，原指针被清零泄漏。
+  触发：公共 API 被复用 `out` 调用。修复：入口要求 `out` 为空或先调用
+  `nc_attest_chain_free(out)` 再清零。
+
+### 已检查未发现问题的项
+
+- `attest_binder_shim.cpp:20-65`：`nc_binder_lock` → `nc_lib_lock` 锁序无反向路径，未
+  发现死锁；`nc_binder_lib_handle`/`NC_WRAP` 的 acquire/release 原子发布正确，`dlopen`
+  失败不缓存、成功缓存符合注释。
+- `attest_keystore2.cpp:88-136`：`append_cert`/`append_cert_concat`/`nc_attest_chain_free`
+  的失败清理路径在 `nc_attest_keystore2_generate` 的 `rc != 0` 分支下完整，未发现越界
+  或重复释放。
+- `attest_verify.c:361-424`：mbedTLS `crt_parse_der`/`crt_verify`/`crt_free` 的
+  `goto out` 释放完整，无泄漏；`cert_count` 倒序遍历边界正确。
+- `attest_entry.c:169-239`：当前未发现 double-run（constructor 成功线程/失败同步二选一）；
+  `nc_attest_kill` 的 raw syscall + `__builtin_trap` 兜底路径完整（除 P1-2/P2-6 的
+  入口与汇编健壮性问题）。

@@ -64,6 +64,7 @@ static volatile int s_installed = 0;
 static int s_meta_ok = 0;
 static dev_t s_apk_dev, s_rep_dev;
 static ino_t s_apk_ino, s_rep_ino;
+static time_t s_apk_mtime;
 static volatile int s_in_harden = 0;
 static int s_rep_is_memfd = 0;
 static int s_memfd_fd = -1;
@@ -274,13 +275,19 @@ static void apply_real_apk_identity(struct stat *st) {
     if (st->st_dev == s_rep_dev && st->st_ino == s_rep_ino) {
         st->st_dev = s_apk_dev;
         st->st_ino = s_apk_ino;
+        /* 主进程(origin 文件) 与隔离进程(memfd) 的 mtime 必须一致（探针 #17
+         * 比对 File.length/lastModified）；统一用真实 base.apk 的 mtime。 */
+        if (s_apk_mtime > 0) {
+            st->st_mtim.tv_sec = s_apk_mtime;
+            st->st_mtim.tv_nsec = 0;
+        }
     }
 }
 
 static int proxy_fstat(int fd, struct stat *buf) {
     if (orig_fstat == NULL) { errno = ENOSYS; return -1; }
     int r = orig_fstat(fd, buf);
-    if (r == 0 && !s_rep_is_memfd) apply_real_apk_identity(buf);
+    if (r == 0) apply_real_apk_identity(buf);
     return r;
 }
 
@@ -289,7 +296,7 @@ static int proxy_stat(const char *path, struct stat *buf) {
      * 不存在，或 hook 半成功）。退化为不重定向，而不是空指针崩溃。 */
     if (orig_stat == NULL) { errno = ENOSYS; return -1; }
 
-    if (!s_rep_is_memfd && is_target_apk(path)) {
+    if (is_target_apk(path)) {
         int r = orig_stat(s_rep_path, buf);
         if (r == 0) apply_real_apk_identity(buf);
         return r;
@@ -302,7 +309,7 @@ static int proxy_lstat(const char *path, struct stat *buf) {
      * 不存在，或 hook 半成功）。退化为不重定向，而不是空指针崩溃。 */
     if (orig_lstat == NULL) { errno = ENOSYS; return -1; }
 
-    if (!s_rep_is_memfd && is_target_apk(path)) {
+    if (is_target_apk(path)) {
         int r = orig_lstat(s_rep_path, buf);
         if (r == 0) apply_real_apk_identity(buf);
         return r;
@@ -319,12 +326,29 @@ static int is_origin_link(const char *buf, ssize_t r) {
     if (r <= 0) return 0;
     if (s_apk_len == 0) return 0;
     size_t n = (size_t) r;
+    /* /proc/self/fd/N 指向 memfd 时内核返回 "/memfd:name (deleted)"；
+     * 普通文件被删除/替换后也可能带 " (deleted)" 后缀 —— 先剥掉再比。 */
+    static const char del[] = " (deleted)";
+    size_t dl = sizeof(del) - 1;
+    if (n > dl && memcmp(buf + n - dl, del, dl) == 0) n -= dl;
     size_t rep_len = strlen(s_rep_path);
     if (n == rep_len && strncmp(buf, s_rep_path, n) == 0) return 1;
     /* /data/user/0 与 /data/data 可能在 /proc/self/fd 里被 canonicalize，按后缀兜底 */
     static const char suffix[] = "/sigfix-origin.apk";
     size_t sl = sizeof(suffix) - 1;
-    return n >= sl && strncmp(buf + n - sl, suffix, sl) == 0;
+    if (n >= sl && strncmp(buf + n - sl, suffix, sl) == 0) return 1;
+    /* memfd 命名空间："/memfd:sigfix-origin.apk" 或 "/memfd:/sigfix-origin.apk" */
+    static const char mempfx[] = "/memfd:";
+    size_t ml = sizeof(mempfx) - 1;
+    if (n >= ml && strncmp(buf, mempfx, ml) == 0) {
+        const char *name = buf + ml;
+        size_t nl = n - ml;
+        static const char mname[] = "sigfix-origin.apk";
+        size_t mnl = sizeof(mname) - 1;
+        if (nl == mnl && strncmp(name, mname, nl) == 0) return 1;
+        if (nl == mnl + 1 && name[0] == '/' && strncmp(name + 1, mname, mnl) == 0) return 1;
+    }
+    return 0;
 }
 
 static ssize_t proxy_readlink(const char *path, char *buf, size_t bufsiz) {
@@ -373,7 +397,7 @@ static int proxy_statx(int dirfd, const char *path, int flags,
      * 不存在，或 hook 半成功）。退化为不重定向，而不是空指针崩溃。 */
     if (orig_statx == NULL) { errno = ENOSYS; return -1; }
 
-    if (!s_rep_is_memfd && dirfd == AT_FDCWD && is_target_apk(path)) {
+    if (dirfd == AT_FDCWD && is_target_apk(path)) {
         int r = orig_statx(dirfd, s_rep_path, flags, mask, buf);
         if (r == 0 && s_meta_ok && buf != NULL
                 && buf->stx_ino == (uint64_t) s_rep_ino
@@ -382,6 +406,10 @@ static int proxy_statx(int dirfd, const char *path, int flags,
             buf->stx_dev_major = (uint32_t) major(s_apk_dev);
             buf->stx_dev_minor = (uint32_t) minor(s_apk_dev);
             buf->stx_ino = (uint64_t) s_apk_ino;
+            if (s_apk_mtime > 0) {
+                buf->stx_mtime.tv_sec = s_apk_mtime;
+                buf->stx_mtime.tv_nsec = 0;
+            }
         }
         return r;
     }
@@ -438,10 +466,46 @@ static char *const *rewrite_argv(char *const argv[]) {
     return buf;
 }
 
+/* 环境变量里的 base.apk 路径也改写成 origin（探针用 env 传路径给子进程
+ * `sh -c 'cat "$NC_SRC"'` 读取真实安装包，只改 argv 拦不住）。 */
+static char *const *rewrite_envp(char *const envp[]) {
+    if (envp == NULL || s_apk_len == 0) return NULL;
+    int n = 0, changed = 0;
+    while (envp[n] != NULL) {
+        const char *e = envp[n];
+        const char *eq = strchr(e, '=');
+        if (eq != NULL && strcmp(eq + 1, s_apk_path) == 0) changed = 1;
+        n++;
+        if (n >= 128) return NULL;
+    }
+    if (!changed) return NULL;
+    static _Thread_local char *buf[128];
+    static _Thread_local char store[128][300];
+    for (int i = 0; i < n; i++) {
+        const char *e = envp[i];
+        const char *eq = strchr(e, '=');
+        if (eq != NULL && strcmp(eq + 1, s_apk_path) == 0) {
+            size_t nl = (size_t)(eq - e) + 1;  /* "NAME=" */
+            if (nl + strlen(s_rep_path) + 1 <= sizeof(store[i])) {
+                memcpy(store[i], e, nl);
+                strcpy(store[i] + nl, s_rep_path);
+                buf[i] = store[i];
+                continue;
+            }
+        }
+        buf[i] = (char *) envp[i];
+    }
+    buf[n] = NULL;
+    return buf;
+}
+
 static int proxy_execve(const char *path, char *const argv[], char *const envp[]) {
     if (orig_execve == NULL) { errno = ENOSYS; return -1; }
     char *const *na = rewrite_argv(argv);
-    return orig_execve(path, na ? (char *const *)na : argv, envp);
+    char *const *ne = rewrite_envp(envp);
+    return orig_execve(path,
+                       na ? (char *const *)na : argv,
+                       ne ? (char *const *)ne : envp);
 }
 static int proxy_execv(const char *path, char *const argv[]) {
     if (orig_execv == NULL) { errno = ENOSYS; return -1; }
@@ -651,6 +715,15 @@ Java_com_nc_uncheck_SigFix_nativeHookApkPathMemfd(JNIEnv *env, jclass clazz,
     s_memfd_fd = fd;
     s_rep_is_memfd = 1;
     snprintf(s_rep_path, sizeof(s_rep_path), "/proc/self/fd/%d", fd);
+    {
+        struct stat sa, sr;
+        if (stat(s_apk_path, &sa) == 0 && stat(s_rep_path, &sr) == 0) {
+            s_apk_dev = sa.st_dev; s_apk_ino = sa.st_ino;
+            s_apk_mtime = sa.st_mtime;
+            s_rep_dev = sr.st_dev; s_rep_ino = sr.st_ino;
+            s_meta_ok = 1;
+        }
+    }
 
     LOGI("hookApkPath(memfd): apk=%s rep=%s size=%d", s_apk_path, s_rep_path, (int) len);
     patch_all();
@@ -690,6 +763,7 @@ Java_com_nc_uncheck_SigFix_nativeHookApkPath(JNIEnv *env, jclass clazz,
         struct stat sa, sr;
         if (stat(s_apk_path, &sa) == 0 && stat(s_rep_path, &sr) == 0) {
             s_apk_dev = sa.st_dev; s_apk_ino = sa.st_ino;
+            s_apk_mtime = sa.st_mtime;
             s_rep_dev = sr.st_dev; s_rep_ino = sr.st_ino;
             s_meta_ok = 1;
         }
