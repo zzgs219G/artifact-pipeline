@@ -19,7 +19,7 @@ static unsigned char *readf(const char *p, size_t *n) {
 
 int main(int argc, char **argv) {
     const char *dir = argc > 1 ? argv[1] : "fixtures";
-    int mode = argc > 2 ? atoi(argv[2]) : 0; /* 0=ok 1=bad challenge 2=bad digest */
+    int mode = argc > 2 ? atoi(argv[2]) : 0; /* 0=ok 1=bad challenge 2=bad digest 3=time-tampered cert */
     char path[512];
     size_t ll, rl, cl, dl;
     snprintf(path, sizeof(path), "%s/leaf.der", dir);
@@ -34,6 +34,8 @@ int main(int argc, char **argv) {
 
     if (mode == 1) ch[0] ^= 0xff;
     if (mode == 2) dg[0] ^= 0xff;
+    /* mode 3: 把 leaf 的最后一个字节（签名值）翻转 → 链验应失败 */
+    if (mode == 3) leaf[ll - 1] ^= 0xff;
 
     nc_attest_input in;
     memset(&in, 0, sizeof(in));
@@ -53,5 +55,10 @@ int main(int argc, char **argv) {
     printf("mode=%d result=%d reason=%s\n", mode, r, reason);
     free(leaf); free(root); free(ch); free(dg);
     if (mode == 0) return r == NC_ATTEST_OK ? 0 : 1;
+    if (mode == 3) {
+        /* 签名被翻转 → mbedTLS 报 NOT_TRUSTED 类失败，新策略归为 ERR（不误杀），
+         * 但绝不能是 OK / NA。 */
+        return (r == NC_ATTEST_ERR || r == NC_ATTEST_TAMPER) ? 0 : 1;
+    }
     return r == NC_ATTEST_TAMPER ? 0 : 1;
 }

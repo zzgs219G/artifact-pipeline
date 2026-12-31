@@ -11,8 +11,8 @@ extern "C" {
 enum {
     NC_ATTEST_OK = 0,
     NC_ATTEST_NA = 1,       /* 平台不支持/无 attestation 扩展，调用方降级 */
-    NC_ATTEST_TAMPER = -1,  /* 证书链/challenge/appId/安全等级异常 */
-    NC_ATTEST_ERR = -2      /* 库/输入异常 */
+    NC_ATTEST_TAMPER = -1,  /* 证书链/challenge/appId/安全等级异常（字段篡改） */
+    NC_ATTEST_ERR = -2      /* 库/输入异常、未知根/不支持算法/时间错误等非篡改失败 */
 };
 
 typedef struct {
@@ -25,7 +25,7 @@ typedef struct {
     const uint8_t *challenge;
     size_t challenge_len;
 
-    /* 期望包名（不含 NUL 结尾） */
+    /* 期望包名（不含 NUL 结尾）；候选之一匹配即可（多候选由调用方逐个调用） */
     const char *package_name;
     size_t package_name_len;
 

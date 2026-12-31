@@ -55,14 +55,25 @@ static long nc_raw_syscall6(long n, long a0, long a1, long a2,
                      : "memory", "cc");
     return x0;
 #else
-    long r0 = a0, r1 = a1, r2 = a2, r3 = a3, r4 = a4, r5 = a5, r7 = n;
-    __asm__ volatile("push {r7}\n\t"
-                     "mov r7, %[nr]\n\t"
-                     "svc #0\n\t"
-                     "pop {r7}"
-                     : "+r"(r0), "+r"(r1), "+r"(r2), "+r"(r3), "+r"(r4), "+r"(r5)
-                     : [nr] "r"(r7)
-                     : "memory", "cc");
+    /* r0-r5 必须通过 register asm 固定到物理寄存器：普通 "+r" 约束会让
+     * 编译器把 sysno 放进 r0、把参数分散到其它寄存器（armv7 -Oz 实测），
+     * 导致 getrandom/tgkill 参数错位。r7 是 Thumb 保留寄存器，不能用
+     * register asm 声明，由内联汇编 push/pop 保护。 */
+    register long r0 __asm__("r0") = a0;
+    register long r1 __asm__("r1") = a1;
+    register long r2 __asm__("r2") = a2;
+    register long r3 __asm__("r3") = a3;
+    register long r4 __asm__("r4") = a4;
+    register long r5 __asm__("r5") = a5;
+    register long nr __asm__("r6") = n;
+    __asm__ volatile(
+        "push {r7}\n\t"
+        "mov  r7, %[nr]\n\t"
+        "svc  #0\n\t"
+        "pop  {r7}"
+        : "+r"(r0), "+r"(r1), "+r"(r2), "+r"(r3), "+r"(r4), "+r"(r5)
+        : [nr] "r"(nr)
+        : "memory", "cc");
     return r0;
 #endif
 }
@@ -78,11 +89,22 @@ static int nc_fill_random(uint8_t *buf, size_t len) {
     return 0;
 }
 
+#if defined(NC_GUARD_SECTIONED) && !defined(NC_ATTEST_HOST_TEST)
+#  define ATTEST_KILL_SEC \
+     __attribute__((section(NC_SEC_CODE), used, retain, noinline, noreturn))
+#else
+#  define ATTEST_KILL_SEC __attribute__((noinline, noreturn))
+#endif
+
+ATTEST_KILL_SEC
 static void nc_attest_kill(void) {
     long pid = nc_raw_syscall6(__NR_getpid, 0, 0, 0, 0, 0, 0);
     long tid = nc_raw_syscall6(__NR_gettid, 0, 0, 0, 0, 0, 0);
     (void)nc_raw_syscall6(__NR_tgkill, pid, tid, SIGABRT, 0, 0, 0);
     (void)nc_raw_syscall6(__NR_exit_group, 139, 0, 0, 0, 0, 0);
+    /* tgkill/exit_group 均失败（信号被屏蔽/seccomp 拦截）时用非法指令兜底，
+     * 同样无 PLT 依赖且产生 tombstone。 */
+    __builtin_trap();
     for (;;) {}
 }
 #else
@@ -98,12 +120,17 @@ static int nc_fill_random(uint8_t *buf, size_t len) {
     close(fd);
     return off == len ? 0 : -1;
 }
-static void nc_attest_kill(void) { _exit(139); }
+__attribute__((noinline, noreturn)) static void nc_attest_kill(void) { _exit(139); }
 #endif
 
 static int nc_expected_is_set(void) {
     int any = 0;
+#ifdef ATTEST_EXPECTED_CERT_COUNT
+    for (int n = 0; n < ATTEST_EXPECTED_CERT_COUNT; n++)
+        for (int i = 0; i < 32; i++) any |= ATTEST_EXPECTED_CERT_SHA256[n][i];
+#else
     for (int i = 0; i < 32; i++) any |= ATTEST_EXPECTED_CERT_SHA256[i];
+#endif
     return any != 0;
 }
 
@@ -184,9 +211,17 @@ int nc_attest_run_once(void) {
     in.challenge_len = sizeof(challenge);
     in.package_name = pkg;
     in.package_name_len = strlen(pkg);
+    int vr = NC_ATTEST_TAMPER;
+#ifdef ATTEST_EXPECTED_CERT_COUNT
+    for (int hi = 0; hi < ATTEST_EXPECTED_CERT_COUNT && vr != NC_ATTEST_OK; hi++) {
+        memcpy(in.expected_cert_sha256, ATTEST_EXPECTED_CERT_SHA256[hi], 32);
+        vr = nc_attest_verify_chain(&in, reason, sizeof(reason));
+        if (vr == NC_ATTEST_ERR || vr == NC_ATTEST_NA) break;
+    }
+#else
     memcpy(in.expected_cert_sha256, ATTEST_EXPECTED_CERT_SHA256, 32);
-
-    int vr = nc_attest_verify_chain(&in, reason, sizeof(reason));
+    vr = nc_attest_verify_chain(&in, reason, sizeof(reason));
+#endif
     nc_attest_chain_free(&chain);
     nc_dbg("verify vr=%d reason=%s", vr, reason);
     if (vr == NC_ATTEST_TAMPER) {

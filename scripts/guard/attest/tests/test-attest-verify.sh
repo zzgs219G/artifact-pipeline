@@ -10,15 +10,24 @@ T="$(mktemp -d "${TMPDIR:-/tmp}/tatt.XXXXXX" 2>/dev/null || mktemp -d "$HOME/.ta
 trap 'rm -rf "$T"' EXIT
 
 source "$ROOT/scripts/lib/host-cc.sh"
-CC="$(nc_pick_host_cc || echo clang)"
-command -v "$CC" >/dev/null || { echo "skip: no host cc"; exit 0; }
+CC="$(nc_pick_host_cc || true)"
+if [[ -z "$CC" ]]; then
+  echo "✗ 找不到可执行的 host 编译器" >&2
+  exit 1
+fi
+if [[ ! -f "$ROOT/tools/nox/so-guard/nc_guard_layout.h" ]]; then
+  echo "✗ 缺少 tools/nox/so-guard/nc_guard_layout.h（先解压 nox 或跑 setup-toolchain）" >&2
+  exit 1
+fi
 
 # mbedTLS 需要的源文件（与 third_party/mbedtls 里放入的 24 个一致）
-SRCS=(
-  asn1parse.c asn1write.c oid.c bignum.c bignum_core.c rsa.c ecp.c ecp_curves.c
-  ecdsa.c pk.c pk_wrap.c pkparse.c x509.c x509_crt.c sha256.c sha1.c md.c
-  platform_util.c constant_time.c pk_ecc.c rsa_alt_helpers.c sha512.c base64.c pem.c
-)
+# mbedTLS 需要的源文件：直接从 library/*.c 派生（与构建期 wildcard 同源，
+# 避免清单漂移）；断言与预期数量一致，少了会编译/链接失败。
+mapfile -t SRCS < <(cd "$TP/library" && ls *.c | sort)
+if [[ ${#SRCS[@]} -ne 24 ]]; then
+  echo "✗ third_party/mbedtls/library 源文件数 ${#SRCS[@]} != 24（清单漂移？）" >&2
+  exit 1
+fi
 
 cp "$SRC/attest_verify.c" "$SRC/attest_verify.h" "$T/"
 cmd=("$CC" -O1 -I"$HERE/tests/fixtures" -I"$T" \
@@ -32,4 +41,5 @@ cmd+=(-o "$T/verify")
 "$T/verify" "$HERE/tests/fixtures" 0
 "$T/verify" "$HERE/tests/fixtures" 1
 "$T/verify" "$HERE/tests/fixtures" 2
+"$T/verify" "$HERE/tests/fixtures" 3
 echo "✅ test-attest-verify.sh 全部通过"
