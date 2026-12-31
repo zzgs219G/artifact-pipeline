@@ -11,6 +11,7 @@
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <pthread.h>
 #include <android/log.h>
 
 static void nc_dbg(const char *fmt, ...) {
@@ -238,8 +239,24 @@ int nc_attest_run_once(void) {
 }
 
 #if !defined(NC_ATTEST_HOST_TEST)
+/* 异步执行：constructor 只拉起线程、立即返回（System.load 不阻塞；keystore2
+ * 生成/验链走 binder，可能几十 ms~数秒，同步做会把 App 启动主线程堵住——
+ * 真机实测可触发 APP_SCOUT_HANG/ANR）。线程内跑完整 nc_attest_run_once()，
+ * 判定 TAMPER 时由线程自己 nc_attest_kill()（tgkill SIGABRT，进程级终止）。 */
+static void *nc_attest_thread_fn(void *arg) {
+    (void) arg;
+    (void) nc_attest_run_once();
+    return NULL;
+}
+
 __attribute__((constructor))
 static void nc_attest_entry(void) {
-    (void)nc_attest_run_once();
+    pthread_t th;
+    if (pthread_create(&th, NULL, nc_attest_thread_fn, NULL) == 0) {
+        pthread_detach(th);
+        return;
+    }
+    /* 线程创建失败（罕见 OOM）：退回同步，保证判定不被静默跳过。 */
+    (void) nc_attest_run_once();
 }
 #endif
