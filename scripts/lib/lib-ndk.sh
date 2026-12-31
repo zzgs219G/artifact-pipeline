@@ -60,7 +60,8 @@ APP_STL := c++_static
 # ⚠️ 代价：壳内不能再写 try/catch（现在没有）；dex2c 产物用 EX_LandingPad +
 #    显式 goto 分发，不依赖 .eh_frame，所以安全。
 APP_CPPFLAGS += -fvisibility=hidden -fno-ident -Oz -ffunction-sections -fdata-sections \
-                -fno-exceptions -fno-rtti -fno-unwind-tables
+                -fno-exceptions -fno-rtti -fno-unwind-tables \
+                -fno-asynchronous-unwind-tables
 # ── Java→Native 心跳:默认关闭(2026-12-09) ─────────────────────────────
 # 与 inject-javacheck.py 的 NC_ENABLE_HEARTBEAT 是同一个开关的两侧,
 # 必须同时开关(只关一侧 = 协议失配)。
@@ -81,6 +82,7 @@ APP_CPPFLAGS += -fvisibility=hidden -fno-ident -Oz -ffunction-sections -fdata-se
 #     实测编入 54 条 paciasp/bti 指令，解锁链全通过。
 APP_CFLAGS   := -fvisibility=hidden -fno-ident -Oz -ffunction-sections -fdata-sections \
                 -fstack-protector-strong \
+                -fno-asynchronous-unwind-tables -fno-unwind-tables \
                 -DNC_GUARD_SECTIONED -DNCG_PATH_STRICT \
                 -DMBEDTLS_CONFIG_FILE=\"nc_mbedtls_config.h\"
 APP_CFLAGS.arm64 += -mbranch-protection=standard
