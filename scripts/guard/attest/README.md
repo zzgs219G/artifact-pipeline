@@ -12,8 +12,10 @@ Android Key Attestation：
    - `attestationChallenge` == 本次 challenge；
    - `attestationSecurityLevel` / `keymasterSecurityLevel` >= TEE；
    - `attestationApplicationId`：包名 + 原始证书 SHA-256 匹配；
-5. 判定函数标记 `.ncx` + Amice VMP，失败走 fail-closed；无 TEE/无
-   keystore2（Android < 12）返回 NA 降级。
+5. 判定函数标记 `.ncx` + Amice VMP；**只有 verify 判 TAMPER（如签名摘要
+   不含原证书）才杀进程；`gr<0` / NA / ERR 降级不杀**（防误杀底线，详见
+   `docs/技术专题/AI接手文档-2027-01-01.md`）。无 TEE/无 keystore2
+   （Android < 12）返回 NA 降级。
 
 ## 目录
 
@@ -24,3 +26,36 @@ Android Key Attestation：
 - `third_party/mbedtls/` — 裁剪 mbedTLS
 - `roots/` — 内嵌 Google Attestation Root 证书
 - `tests/` — 宿主解析/验链测试 + 真机对拍说明
+
+## aidl_gen 手工补丁清单（重新生成 AIDL 会覆盖，必须重新打上）
+
+`aidl --lang=ndk` 重新生成 `aidl_gen/src/*.cpp` 后，下面 3 个文件的补丁会丢失；
+丢失后表现为 `fromBinder` 在 `APP_PLATFORM=android-21` 下全部返回 null →
+attest 静默失效（不杀也不报错）。改动或重生成后请核对：
+
+文件：`aidl_gen/src/IKeystoreOperation.cpp`、`IKeystoreSecurityLevel.cpp`、
+`IKeystoreService.cpp`，每个文件三处：
+
+1. 顶部 `#include <pthread.h>`（手加，生成代码默认没有）。
+2. `_g_aidl_android_system_keystore2_<接口>_clazz`：
+   - 文件级定义改为 `static AIBinder_Class* ..._clazz = nullptr;`（不要生成期
+     `defineClass` 初始化，失败会静默固化 null）。
+   - `fromBinder()` 用 `pthread_mutex_t` + 非空缓存惰性 `defineClass`（**不用
+     `pthread_once`**：首次失败会永久固化）；`AIBinder_associateClass` 失败返回
+     `nullptr`。
+3. `readFromParcel(const AParcel*, std::shared_ptr<I>* instance)`：
+   `AParcel_readStrongBinder` 后若 `binder.get() == nullptr`，置 `*instance =
+   nullptr` 并返回 `STATUS_OK`（wire null 是合法 nullable 值）；其余情况
+   `fromBinder` 失败仍返回 `STATUS_UNEXPECTED_NULL`。
+
+校验命令（宿主编译全部 AIDL cpp 必须通过）：
+
+```bash
+A=scripts/guard/attest
+NDKC=$HOME/android-sdk/ndk/29.0.0/toolchains/llvm/prebuilt/linux-aarch64/bin/clang
+$NDKC --target=aarch64-linux-android21 -std=c++17 -fno-exceptions -fno-rtti -c \
+  -I $A/aidl_gen/include $A/aidl_gen/src/IKeystoreOperation.cpp -o /tmp/iop.o
+```
+
+（同一补丁在前两个接口文件里逐字出现，搜索 `手工补丁：AIDL 重新生成会覆盖`
+可快速定位。）

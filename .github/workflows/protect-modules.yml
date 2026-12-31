@@ -912,6 +912,7 @@ jobs:
           bash scripts/guard/attest/tests/test-attest-verify.sh
           python3 scripts/guard/attest/tests/test-attest-falsekill.py
           python3 scripts/guard/attest/tests/test-attest-entry-host.py
+          python3 scripts/guard/attest/tests/test-aidl-manual-patches.py
 
       # 2026-12-17 加：被引用的 `AGENTS.md §N` 必须真的存在。
       # 起因：§3.3 被 11 处注释引用（protect.sh 8 处），但文档里从来没有

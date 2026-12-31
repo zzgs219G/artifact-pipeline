@@ -210,16 +210,21 @@ int nc_attest_keystore2_generate(const char* package_name,
         return kServiceFailed;
     }
 
+    /* 小池固定 alias（8 槽，按 pid 选槽）：原先按 challenge 随机 6 字节生成，
+     * 进程若在 generateKey 后、deleteKey 前退出会持久残留孤儿 key（Domain::APP
+     * 持久化）。改成小池 + 生成前先删同槽，残留名字有限且下次自动清掉。 */
     char alias[80];
-    snprintf(alias, sizeof(alias), "nc_att_%02x%02x%02x%02x%02x%02x",
-             challenge[0], challenge[1], challenge[2],
-             challenge[3], challenge[4], challenge[5]);
+    unsigned slot = (unsigned) (getpid() & 7);
+    snprintf(alias, sizeof(alias), "nc_att_slot_%u", slot);
 
     ks2::KeyDescriptor key;
     key.domain = ks2::Domain::APP;
     key.nspace = static_cast<int64_t>(uid);
     key.alias = std::string(alias);
     key.blob = std::nullopt;
+
+    /* 先清同槽旧 key（上次异常退出残留 / 重试），失败忽略 */
+    (void) ks->deleteKey(key);
 
     std::vector<uint8_t> chal(challenge, challenge + challenge_len);
     std::vector<km::KeyParameter> params;
@@ -259,8 +264,15 @@ int nc_attest_keystore2_generate(const char* package_name,
         ndk::ScopedAStatus est = ks->getKeyEntry(key, &entry);
         if (!est.isOk()) fmt_status(est, "getKeyEntry", reason, reason_len);
         if (est.isOk()) {
-            leaf = entry.metadata.certificate;
-            rest = entry.metadata.certificateChain;
+            /* 只补缺失字段，不用回退结果无条件覆盖 generateKey 已给的好链 */
+            if ((!leaf || leaf->empty())
+                && entry.metadata.certificate && !entry.metadata.certificate->empty()) {
+                leaf = entry.metadata.certificate;
+            }
+            if ((!rest || rest->empty())
+                && entry.metadata.certificateChain && !entry.metadata.certificateChain->empty()) {
+                rest = entry.metadata.certificateChain;
+            }
         }
     }
 

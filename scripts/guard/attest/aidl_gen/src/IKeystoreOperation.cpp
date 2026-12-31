@@ -87,7 +87,7 @@ static binder_status_t _aidl_android_system_keystore2_IKeystoreOperation_onTrans
   return _aidl_ret_status;
 }
 
-static AIBinder_Class* _g_aidl_android_system_keystore2_IKeystoreOperation_clazz = ::ndk::ICInterface::defineClass(IKeystoreOperation::descriptor, _aidl_android_system_keystore2_IKeystoreOperation_onTransact);
+static AIBinder_Class* _g_aidl_android_system_keystore2_IKeystoreOperation_clazz = nullptr;
 
 BpKeystoreOperation::BpKeystoreOperation(const ::ndk::SpAIBinder& binder) : BpCInterface(binder) {}
 BpKeystoreOperation::~BpKeystoreOperation() {}
@@ -269,21 +269,22 @@ IKeystoreOperation::~IKeystoreOperation() {}
 std::shared_ptr<IKeystoreOperation> IKeystoreOperation::fromBinder(const ::ndk::SpAIBinder& binder) {
   if (binder.get() == nullptr) return nullptr;
   /* 手工补丁：AIDL 重新生成会覆盖，见 attest/README.md。
-   * 1) 惰性 defineClass 加 std::call_once，避免并发 fromBinder 竞争泄漏；
+   * 1) 惰性 defineClass + 互斥锁 + 非空缓存：不用 pthread_once（首次
+   *    defineClass 失败会把 once 固化，之后永远 nullptr，无法重试）；
    * 2) AIBinder_associateClass 失败时 binder 未关联 class，
    *    prepareTransaction 会返回 INVALID_OPERATION(-129)，直接返回 nullptr
    *    （上层按“有服务但绑定失败”处理，不再静默继续）。 */
-  /* pthread_once 静态初始化，避免 std::call_once/cxa_guard 额外符号 */
-  static pthread_once_t once = PTHREAD_ONCE_INIT;
-  pthread_once(&once, []() {
-    if (_g_aidl_android_system_keystore2_IKeystoreOperation_clazz == nullptr) {
-      _g_aidl_android_system_keystore2_IKeystoreOperation_clazz =
-          ::ndk::ICInterface::defineClass(descriptor, _aidl_android_system_keystore2_IKeystoreOperation_onTransact);
-    }
-  });
-  if (_g_aidl_android_system_keystore2_IKeystoreOperation_clazz == nullptr) return nullptr;
+  static pthread_mutex_t clazz_mu = PTHREAD_MUTEX_INITIALIZER;
+  pthread_mutex_lock(&clazz_mu);
+  if (_g_aidl_android_system_keystore2_IKeystoreOperation_clazz == nullptr) {
+    _g_aidl_android_system_keystore2_IKeystoreOperation_clazz =
+        ::ndk::ICInterface::defineClass(descriptor, _aidl_android_system_keystore2_IKeystoreOperation_onTransact);
+  }
+  AIBinder_Class* clazz = _g_aidl_android_system_keystore2_IKeystoreOperation_clazz;
+  pthread_mutex_unlock(&clazz_mu);
+  if (clazz == nullptr) return nullptr;
 
-  if (!AIBinder_associateClass(binder.get(), _g_aidl_android_system_keystore2_IKeystoreOperation_clazz)) {
+  if (!AIBinder_associateClass(binder.get(), clazz)) {
     return nullptr;
   }
   return ::ndk::SharedRefBase::make<BpKeystoreOperation>(binder);
@@ -296,6 +297,11 @@ binder_status_t IKeystoreOperation::readFromParcel(const AParcel* parcel, std::s
   ::ndk::SpAIBinder binder;
   binder_status_t status = AParcel_readStrongBinder(parcel, binder.getR());
   if (status != STATUS_OK) return status;
+  if (binder.get() == nullptr) {
+    /* 手工补丁：wire null 是合法 nullable 值，不是错误 */
+    *instance = nullptr;
+    return STATUS_OK;
+  }
   *instance = IKeystoreOperation::fromBinder(binder);
   if (!*instance) return STATUS_UNEXPECTED_NULL;
   return STATUS_OK;
