@@ -136,6 +136,10 @@ jobs:
     # 第一批（秒级检查）+ 第二批（stringenc/anti-diff/packer，本地实测约 4 分钟）
     # 留 2 倍余量：CI runner 比本地 Termux 慢，首次还要下载依赖。
     timeout-minutes: 20
+    # workflow_dispatch（手动出包）跳过回归测试：test 与 protect 并行且挂钟由
+    # test 决定（实测 156s vs 45s），dispatch 时白等 ~110s。回归测试由
+    # push/PR 触发照旧跑（改代码时跑，公共仓库 Actions 免费）；dispatch 要的是快。
+    if: github.event_name != 'workflow_dispatch'
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
