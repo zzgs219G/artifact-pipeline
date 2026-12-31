@@ -679,13 +679,15 @@ jobs:
       #   test-payload-sync               → 改 Java 忘重跑 build.sh（JNI 签名不匹配）
       #   test-usign-hook-level           → hookLevel 分档与 orig NULL 兜底
       #   test-resolve                    → v2 卡片的 layer 选项
-      - name: uncheck 载荷与配置回归（4 套）
+      #   test-usign-abi-filter           → 纯 32 位包被硬塞 arm64 库导致启动崩（按原包 ABI 投放）
+      - name: uncheck 载荷与配置回归（5 套）
         if: steps.scope.outputs.code == 'true'
         run: |
           python3 scripts/uncheck/tests/test-uncheck-extract-nativelibs.py
           python3 scripts/uncheck/tests/test-payload-sync.py
           python3 scripts/uncheck/tests/test-usign-hook-level.py
           python3 scripts/uncheck/tests/test-resolve.py
+          python3 scripts/uncheck/tests/test-usign-abi-filter.py
 
       - name: anti-diff 冒烟（含报错三十一~四十一回归）
         if: steps.scope.outputs.code == 'true'

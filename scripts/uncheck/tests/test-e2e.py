@@ -256,6 +256,16 @@ def main():
         else:
             ok(f"origin.apk 保留 Signing Block（{len(blk)} B，与原包一致）")
 
+    # ── T7 libusign.so 按原包 ABI 投放（样本含双 ABI → 双投、不多投）──
+    with zipfile.ZipFile(out_apk) as z:
+        usign_libs = sorted(n for n in z.namelist()
+                            if n.startswith("lib/") and n.endswith("/libusign.so"))
+    want_libs = ["lib/arm64-v8a/libusign.so", "lib/armeabi-v7a/libusign.so"]
+    if usign_libs == want_libs:
+        ok(f"libusign.so 按 ABI 投放正确（{', '.join(usign_libs)}）")
+    else:
+        bad(f"libusign.so 投放异常: {usign_libs}（应 {want_libs}）")
+
     print(f"=== 结果: {PASS} 通过, {FAIL} 失败, {SKIP} 跳过 ===")
     return 1 if FAIL else 0
 

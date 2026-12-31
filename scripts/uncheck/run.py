@@ -147,6 +147,36 @@ _apk_common = _LL.import_by_path(
     'apk_common', os.path.join(_ROOT, 'scripts/lib/apk-common.py'))
 SMALI_DIR_RE = _apk_common.SMALI_DIR_RE
 
+# libusign.so 支持投放的 ABI（与 payload/lib 下产物一致）
+_LIBUSIGN_SOS = (('arm64-v8a', 'libusign_arm64.so'),
+                 ('armeabi-v7a', 'libusign_armv7.so'))
+
+
+def pick_libusign_abis(names):
+    """根据原包条目名决定投放哪些 ABI 的 libusign.so。
+
+    为什么不能无条件塞双 ABI（2026-12-31 审查 P0）：
+      纯 32 位 App（仅 lib/armeabi-v7a/*.so）被硬塞 lib/arm64-v8a/libusign.so 后，
+      系统安装时选 64 位为主 ABI，业务 .so 在 arm64 目录下不存在 →
+      启动即 UnsatisfiedLinkError 崩。
+    规则：
+      · 原包已有 native .so → 只向已有 ABI 投放（原包支持哪个投哪个，
+        既有 ABI 里没有我们不支持的 x86 时则不投，保持原 ABI 集合不变）；
+      · 原包完全没有 native .so（纯 Java/Kotlin 包）→ 双 ABI 都投，
+        没有业务 .so 可冲突，32/64 位设备都能加载。
+    返回 [(abi, so_name), ...]。
+    """
+    present = set()
+    for n in names:
+        if not n.startswith('lib/') or not n.endswith('.so'):
+            continue
+        parts = n.split('/')
+        if len(parts) >= 3 and parts[1]:
+            present.add(parts[1])
+    if not present:
+        return list(_LIBUSIGN_SOS)
+    return [(abi, so) for abi, so in _LIBUSIGN_SOS if abi in present]
+
 
 def _extract_sig_block(apk_path):
     """取出 APK 的 APK Signing Block（v2/v3 签名块）原始字节。
@@ -445,15 +475,23 @@ def run(in_apk, out_apk, keep_work=None, api=30):
         # 这里用 shadowhook 把 open/open64/openat/openat64 等 base.apk 路径
         # 重定向到 origin.apk（= 原签名 APK 完整副本）。
         lib_dir = os.path.join(_HERE, 'payload', 'lib')
+        native_so_added = False
+        target_abis = pick_libusign_abis(src_names)
         if os.environ.get('USIGN_NO_NATIVE') == '1':
             print('==> USIGN_NO_NATIVE=1：跳过 libusign.so 投放（诊断用）')
+        elif not target_abis:
+            print('==> 原包无 arm64-v8a / armeabi-v7a native ABI，'
+                  '跳过 libusign.so 投放（避免改变原包 ABI 集合）')
         else:
-            for abi, so_name in (('arm64-v8a', 'libusign_arm64.so'),
-                                 ('armeabi-v7a', 'libusign_armv7.so')):
+            if target_abis != list(_LIBUSIGN_SOS):
+                print(f'==> 按原包 ABI 投放 libusign.so: '
+                      f'{[abi for abi, _ in target_abis]}（不塞原包没有的 ABI）')
+            for abi, so_name in target_abis:
                 so_path = os.path.join(lib_dir, so_name)
                 if os.path.isfile(so_path):
                     with open(so_path, 'rb') as f:
                         replaced[f'lib/{abi}/libusign.so'] = f.read()
+                    native_so_added = True
                     print(f'==> 投放 lib/{abi}/libusign.so（{os.path.getsize(so_path)} B）')
                 else:
                     print(f'⚠️ 缺 {so_path}，native 层不覆盖')
@@ -527,7 +565,7 @@ def run(in_apk, out_apk, keep_work=None, api=30):
         # BOOLEAN 属性的 data（false=0 → true=0xFFFFFFFF），文件大小与所有
         # 偏移不变，不碰字符串池。属性不存在时它 exit 1 —— 那种包很少见
         # （Android 6+ aapt 会显式写出 false），真遇到就明确失败，不静默放过。
-        if os.environ.get('USIGN_NO_NATIVE') != '1':
+        if native_so_added:
             import subprocess as _sp
             _mf = os.path.join(decompiled, 'AndroidManifest.xml')
             _r = _sp.run(
