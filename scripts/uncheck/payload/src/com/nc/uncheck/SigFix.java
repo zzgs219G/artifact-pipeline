@@ -113,10 +113,15 @@ public final class SigFix {
             } catch (Throwable ignored) {
             }
             try {
-                installNativeRedirectMemfd(ctx);
-                sDone = true;
+                // 只有 memfd native 重定向真成功才标记完成（原实现无论成败都置
+                // sDone，半生效后永不重试）。
+                if (installNativeRedirectMemfd(ctx)) {
+                    sDone = true;
+                } else {
+                    Log.e(TAG, "隔离进程 native 重定向失败，等待下次重试");
+                }
             } catch (Throwable t) {
-                Log.e(TAG, "隔离进程 native 重定向失败", t);
+                Log.e(TAG, "隔离进程 native 重定向异常", t);
             }
             return;
         }
@@ -149,8 +154,12 @@ public final class SigFix {
         }
 
         try {
-            boot(ctx);
-            sDone = true;
+            if (boot(ctx)) {
+                sDone = true;
+                Log.i(TAG, "去校验引导完成（native + Java PM hook 均生效）");
+            } else {
+                Log.e(TAG, "去校验未完整生效（不置完成，等待下一个注入点重试）");
+            }
         } catch (Throwable t) {
             // 引导失败：只记日志。校验没绕过是"没生效"，不能让 App 崩；
             // 不置 sDone，下一个注入点还能重试。
@@ -158,7 +167,7 @@ public final class SigFix {
         }
     }
 
-    private static void boot(Context ctx) throws Throwable {
+    private static boolean boot(Context ctx) throws Throwable {
         // 0) native 层：APK 路径重定向（让 so 读到 origin.apk 的签名块）
         //
         // ⚠️ 必须在**这里**（app 域）做，不能在 SigFixImpl（boot 域）里做：
@@ -171,7 +180,10 @@ public final class SigFix {
         // 不同目标 so 的导入符号不同（有的不含 openat，有的 fopen 走 PLT），
         // 所以 native 侧用 shadowhook 的 inline hook，覆盖路径类函数全集：
         // open/open64/__open_2/openat/openat64/fopen/fopen64/access/faccessat/stat/lstat/readlink/opendir。
-        installNativeRedirect(ctx);
+        if (!installNativeRedirect(ctx)) {
+            Log.e(TAG, "native 重定向未生效（不继续装 Java，避免 PM 与文件读取跨源不一致）");
+            return false;
+        }
 
         // 1) 投放 payload dex 到私有目录（已存在且大小一致则跳过）
         java.io.File dexOut = new java.io.File(ctx.getCodeCacheDir(), PAYLOAD_DEX);
@@ -230,15 +242,19 @@ public final class SigFix {
             setPath.setAccessible(true);
             setPath.invoke(null, dexOut.getAbsolutePath());
         } catch (Throwable t) {
-            Log.w(TAG, "setPayloadPath 失败（Proxy 可能因此建不出来）", t);
+            Log.e(TAG, "setPayloadPath 失败（Proxy 无法构建）", t);
+            throw new IllegalStateException("setPayloadPath 失败", t);
         }
 
-        // 4) 反射调用真正的 install
+        // 4) 反射调用真正的 install；返回 false 表示 Java hook 未完整生效，
+        //    由 install() 保持 sDone=false 在下一注入点重试。
         java.lang.reflect.Method install =
                 impl.getDeclaredMethod("install", Context.class, String.class, String.class);
         install.setAccessible(true);
-        install.invoke(null, ctx, CERT_B64, sOriginalApp);
-        Log.i(TAG, "payload install() 调用完成");
+        Object ret = install.invoke(null, ctx, CERT_B64, sOriginalApp);
+        boolean javaOk = Boolean.TRUE.equals(ret);
+        Log.i(TAG, "payload install() 调用完成: javaOk=" + javaOk);
+        return javaOk;
     }
 
     /** 从 assets/nc_sigfix/sigfix.json 读 cert 字段。失败返回空串。 */
@@ -455,35 +471,37 @@ public final class SigFix {
      * 任何一步失败都只记日志：App 照常启动，只是这条路径没绕过。
      * 绝不能让 native 层的问题把 App 搞崩。
      */
-    /** 隔离进程用：把 origin.apk 放进 memfd，native hook 重定向到 /proc/self/fd/N。 */
-    private static void installNativeRedirectMemfd(Context ctx) {
+    /** 隔离进程用：把 origin.apk 放进 memfd，native hook 重定向到 /proc/self/fd/N。
+     *  返回 true 仅当 native hook 真成功（调用方据此决定是否置 sDone）。 */
+    private static boolean installNativeRedirectMemfd(Context ctx) {
         String apkPath = resolveApkPath(ctx);
         if (apkPath == null) {
             Log.w(TAG, "隔离进程拿不到 APK 路径，跳过");
-            return;
+            return false;
         }
         byte[] origin;
         try {
             origin = readAssetBytes(ctx, ORIGIN_ASSET);
         } catch (Throwable t) {
             Log.w(TAG, "隔离进程读取 origin 资产失败", t);
-            return;
+            return false;
         }
-        if (origin == null || origin.length == 0) return;
+        if (origin == null || origin.length == 0) return false;
         try {
             String libDir = ctx.getApplicationInfo() == null ? null
                     : ctx.getApplicationInfo().nativeLibraryDir;
             if (libDir == null) {
                 Log.w(TAG, "隔离进程 nativeLibraryDir 为空");
-                return;
+                return false;
             }
             System.load(new java.io.File(libDir, "libusign.so").getAbsolutePath());
         } catch (Throwable t) {
             Log.w(TAG, "隔离进程加载 libusign.so 失败", t);
-            return;
+            return false;
         }
         boolean ok = nativeHookApkPathMemfd(apkPath, origin, sHookLevel);
         Log.i(TAG, "隔离进程 native 重定向(memfd) " + (ok ? "成功" : "失败"));
+        return ok;
     }
 
     private static byte[] readAssetBytes(Context ctx, String name) throws Throwable {
@@ -499,10 +517,12 @@ public final class SigFix {
         }
     }
 
-    private static void installNativeRedirect(Context ctx) {
+    /** 返回 true 表示 native 层已就绪（已安装 / 本次成功 / 包未投放 libusign.so
+     *  的 java-only 场景无需 native）；返回 false 表示本次失败，需要重试。 */
+    private static boolean installNativeRedirect(Context ctx) {
         if (sNativeDone) {
             Log.i(TAG, "native hook 已安装，跳过");
-            return;
+            return true;
         }
         java.io.File rep = null;
         try {
@@ -510,7 +530,7 @@ public final class SigFix {
             String apkPath = resolveApkPath(ctx);
             if (apkPath == null) {
                 Log.w(TAG, "拿不到自身 APK 路径，跳过 native 重定向");
-                return;
+                return false;
             }
 
             // ② 释放 origin.apk 到私有目录（已存在且大小一致则复用）
@@ -541,9 +561,11 @@ public final class SigFix {
             String libDir = ctx.getApplicationInfo().nativeLibraryDir;
             java.io.File so = new java.io.File(libDir, "lib" + NATIVE_LIB + ".so");
             if (!so.isFile()) {
+                // 未投放 libusign.so（--java-only 或原包 ABI 不支持）：没有
+                // native 层可装，属于预期形态，允许 Java 层单独完成。
                 Log.w(TAG, "找不到 native 库: " + so.getAbsolutePath()
-                        + "（该 ABI 未投放？），跳过 native 重定向");
-                return;
+                        + "（该 ABI 未投放？），按 java-only 继续");
+                return true;
             }
             System.load(so.getAbsolutePath());
             Log.i(TAG, "native 库已加载: " + so.getAbsolutePath());
@@ -556,11 +578,13 @@ public final class SigFix {
             if (ok) {
                 sNativeDone = true;
                 Log.i(TAG, "native 重定向已生效: " + apkPath + " -> " + rep.getAbsolutePath());
-            } else {
-                Log.e(TAG, "native 重定向返回失败（去校验仅剩 Java 层生效）");
+                return true;
             }
+            Log.e(TAG, "native 重定向返回失败（不继续装 Java，避免跨源不一致）");
+            return false;
         } catch (Throwable t) {
-            Log.e(TAG, "native 重定向安装失败（仅 Java 层生效）", t);
+            Log.e(TAG, "native 重定向安装失败（不继续装 Java，避免跨源不一致）", t);
+            return false;
         }
     }
 

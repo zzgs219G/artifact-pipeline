@@ -68,7 +68,7 @@ public final class SigFixImpl {
      * @param ctx     目标 App 的 Context
      * @param certB64 原版证书 DER 的 Base64
      */
-    public static void install(Context ctx, String certB64, String originalApp) {
+    public static boolean install(Context ctx, String certB64, String originalApp) {
         Log.i(TAG, "install() 进入（BootClassLoader 域）");
 
         if (!sFakeReady) {
@@ -79,7 +79,7 @@ public final class SigFixImpl {
                 Log.i(TAG, "伪造证书就绪，DER " + der.length + " 字节");
             } catch (Throwable t) {
                 Log.e(TAG, "构造 Signature 失败", t);
-                return;
+                return false;
             }
         }
 
@@ -88,7 +88,7 @@ public final class SigFixImpl {
                 sTargetPkg = ctx.getPackageName();
             } catch (Throwable t) {
                 Log.e(TAG, "取包名失败", t);
-                return;
+                return false;
             }
             Log.i(TAG, "目标包名: " + sTargetPkg);
         }
@@ -102,7 +102,7 @@ public final class SigFixImpl {
             Log.i(TAG, "隐藏 API 可访问 ✓ currentActivityThread=" + (at != null));
         } catch (Throwable t) {
             Log.e(TAG, "隐藏 API 仍不可访问 ✗ BootClassLoader 绕法在本机无效", t);
-            return;
+            return false;
         }
 
         // 注意：必须在 hook 之前赋值，IpmHandler 构造时会读取它。
@@ -112,13 +112,21 @@ public final class SigFixImpl {
         // 不替换 PackageInfo.CREATOR（探针 #8/#18/#23 会直接抓 CREATOR 代理）；
         // 改为在 IPackageManager 代理返回时直接改 PackageInfo/ApplicationInfo 对象。
         // 局限：绕过 PackageManager、直接反序列化 Parcel 的路径不在覆盖范围内。
-        hookActivityThread();
-        hookExistingPackageManager(ctx);
+        boolean okAt = hookActivityThread();
+        boolean okPm = hookExistingPackageManager(ctx);
+        boolean ok = okAt && okPm;
+        if (!ok) {
+            // 半生效不得当成完成：返回 false，让 SigFix 不置 sDone，在下一个
+            // 注入点重试（避免 PM 报真实新签名、文件却读 origin 的跨源矛盾）。
+            Log.e(TAG, "Java PM hook 未完整生效（ActivityThread=" + okAt
+                    + ", 已有PM=" + okPm + "），等待重试");
+        }
+        return ok;
     }
 
     // ───────────────────────── 主 hook ─────────────────────────
 
-    private static void hookActivityThread() {
+    private static boolean hookActivityThread() {
         try {
             Class<?> clsAt = Class.forName("android.app.ActivityThread");
             Class<?> clsIpm = Class.forName("android.content.pm.IPackageManager");
@@ -133,7 +141,7 @@ public final class SigFixImpl {
             Field field = findFieldByType(clsAt, clsIpm);
             if (field == null) {
                 Log.w(TAG, "ActivityThread 里找不到 IPackageManager 类型字段");
-                return;
+                return false;
             }
             field.setAccessible(true);
 
@@ -141,13 +149,13 @@ public final class SigFixImpl {
             Object holder = isStatic ? null : currentActivityThread(clsAt);
             if (!isStatic && holder == null) {
                 Log.w(TAG, "ActivityThread 实例为 null，跳过");
-                return;
+                return false;
             }
 
             Object real = field.get(holder);
             if (real == null) {
                 Log.w(TAG, "字段当前为 null（static=" + isStatic + "），跳过");
-                return;
+                return false;
             }
 
             // 参考 SRPatch：不替换 IPackageManager 本身（避免 #22 detect Proxy），
@@ -156,8 +164,10 @@ public final class SigFixImpl {
             Log.i(TAG, "ActivityThread." + field.getName()
                     + "（" + (isStatic ? "STATIC" : "实例") + "）底层 IBinder 包装"
                     + (ok ? "成功" : "失败（保留原对象）"));
+            return ok;
         } catch (Throwable t) {
             Log.e(TAG, "hook ActivityThread 失败", t);
+            return false;
         }
     }
 
@@ -178,17 +188,17 @@ public final class SigFixImpl {
      * 存进了自己的字段。install() 执行时框架很可能已经创建过 PM 实例，
      * 那些实例仍指向旧对象 —— 只改 ActivityThread 覆盖不到它们。
      */
-    private static void hookExistingPackageManager(Context ctx) {
+    private static boolean hookExistingPackageManager(Context ctx) {
         try {
             Object pm = ctx.getPackageManager();
             if (pm == null) {
-                return;
+                return false;
             }
             Class<?> clsIpm = Class.forName("android.content.pm.IPackageManager");
             Field field = findFieldByType(pm.getClass(), clsIpm);
             if (field == null) {
                 Log.w(TAG, pm.getClass().getName() + " 里找不到 IPackageManager 类型字段");
-                return;
+                return false;
             }
             field.setAccessible(true);
             boolean isStatic = java.lang.reflect.Modifier.isStatic(field.getModifiers());
@@ -197,13 +207,15 @@ public final class SigFixImpl {
             if (real == null) {
                 Log.w(TAG, pm.getClass().getName() + "." + field.getName()
                         + " 为 null（static=" + isStatic + "），跳过");
-                return;
+                return false;
             }
             boolean ok = wrapIpmBinder(clsIpm, real);
             Log.i(TAG, pm.getClass().getSimpleName() + "." + field.getName()
                     + " 底层 IBinder 包装" + (ok ? "成功" : "失败（保留原对象）"));
+            return ok;
         } catch (Throwable t) {
             Log.e(TAG, "hook 已存在的 PackageManager 失败", t);
+            return false;
         }
     }
 

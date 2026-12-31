@@ -64,9 +64,10 @@ if _calls:
 chk("改写点在投放 .so 的同一函数内（都在 replace_entries 流程里）",
     "extractNativeLibs" in r)
 
-# 必须在 USIGN_NO_NATIVE=1（不投 so）时跳过，投 so 时必须做
-m = re.search(r"if os\.environ\.get\('USIGN_NO_NATIVE'\) != '1':\s*\n\s*import subprocess as _sp", r)
-chk("跳过条件与「是否投 so」一致（USIGN_NO_NATIVE!=1 才改）", m is not None)
+# 必须在「真的投了 libusign.so」时才改，不投 so（--java-only / 无可用 ABI）时跳过
+# （2026-12-31：由 USIGN_NO_NATIVE!=1 改为 native_so_added，覆盖 ABI 过滤）
+m = re.search(r"if native_so_added:\s*\n\s*import subprocess as _sp", r)
+chk("跳过条件与「是否投 so」一致（仅 native_so_added 才改）", m is not None)
 
 print("\n[② 失败必须抛错，不能静默]")
 seg = r[r.find("patch-extractnativelibs.py"):]
