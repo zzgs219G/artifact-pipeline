@@ -16,8 +16,6 @@
 #include <aidl/android/system/keystore2/KeyMetadata.h>
 #include <android/binder_manager.h>
 #include <dlfcn.h>
-#include <pthread.h>
-#include <time.h>
 #include <unistd.h>
 
 #include <cstdio>
@@ -123,12 +121,12 @@ static WaitForServiceFn get_wait_for_service() {
     return fn;
 }
 
-static int nc_attest_keystore2_generate_impl(const char* package_name,
-                                             uint32_t uid,
-                                             const uint8_t* challenge,
-                                             size_t challenge_len,
-                                             nc_attest_chain_t* out,
-                                             char* reason, size_t reason_len) {
+int nc_attest_keystore2_generate(const char* package_name,
+                                 uint32_t uid,
+                                 const uint8_t* challenge,
+                                 size_t challenge_len,
+                                 nc_attest_chain_t* out,
+                                 char* reason, size_t reason_len) {
     (void) package_name;
     if (reason && reason_len) reason[0] = '\0';
     if (!out) return -1;
@@ -240,118 +238,5 @@ static int nc_attest_keystore2_generate_impl(const char* package_name,
     if (rc != 0) {
         nc_attest_chain_free(out);
     }
-    return rc;
-}
-
-struct nc_gen_thread_arg {
-    uint32_t uid;
-    uint8_t challenge[128];
-    size_t challenge_len;
-    nc_attest_chain_t out;     /* 工作线程私有；调用方拷贝后才释放 */
-    char reason[256];
-    size_t reason_len;
-    int rc;
-    volatile int done;
-};
-
-static void* nc_gen_thread_fn(void* p) {
-    struct nc_gen_thread_arg* a = (struct nc_gen_thread_arg*) p;
-    a->rc = nc_attest_keystore2_generate_impl(nullptr, a->uid,
-                                             a->challenge, a->challenge_len,
-                                             &a->out, a->reason, sizeof(a->reason));
-    __atomic_store_n(&a->done, 1, __ATOMIC_RELEASE);
-    return nullptr;
-}
-
-int nc_attest_keystore2_generate(const char* package_name,
-                                 uint32_t uid,
-                                 const uint8_t* challenge,
-                                 size_t challenge_len,
-                                 nc_attest_chain_t* out,
-                                 char* reason, size_t reason_len) {
-    if (reason && reason_len) reason[0] = '\0';
-    if (!out) return -1;
-    memset(out, 0, sizeof(*out));
-    if (!challenge || challenge_len < 6 || challenge_len > 128) {
-        snprintf(reason, reason_len, "invalid challenge");
-        return -2;
-    }
-
-    /* 平台探测（同步、非阻塞、开销极小）：无 libbinder_ndk.so 或无
-     * keystore2 服务（Android<12）直接返回 1=NA，不启动后台线程。
-     * checkService 只做一次 binder 查询，不会像 waitForService 那样挂起。 */
-    WaitForServiceFn waitForService = get_wait_for_service();
-    if (!waitForService) {
-        snprintf(reason, reason_len, "libbinder_ndk unavailable");
-        return 1;
-    }
-    ndk::SpAIBinder probe(
-            waitForService("android.system.keystore2.IKeystoreService/default"));
-    if (probe.get() == nullptr) {
-        snprintf(reason, reason_len, "keystore2 service unavailable");
-        return 1;
-    }
-    if (!package_name || !package_name[0]) {
-        snprintf(reason, reason_len, "empty package name");
-        return -2;
-    }
-
-    struct nc_gen_thread_arg* arg =
-            (struct nc_gen_thread_arg*) calloc(1, sizeof(*arg));
-    if (!arg) {
-        snprintf(reason, reason_len, "oom thread arg");
-        return -2;
-    }
-    (void) package_name;
-    arg->uid = uid;
-    memcpy(arg->challenge, challenge, challenge_len);
-    arg->challenge_len = challenge_len;
-    arg->done = 0;
-
-    pthread_t th;
-    if (pthread_create(&th, nullptr, nc_gen_thread_fn, arg) != 0) {
-        /* 线程创建失败：退回同步执行（保守，不因 OOM 直接放行） */
-        arg->rc = nc_attest_keystore2_generate_impl(package_name, uid, challenge,
-                                                    challenge_len, out, reason,
-                                                    reason_len);
-        int rc = arg->rc;
-        free(arg);
-        return rc;
-    }
-
-    /* 最多等 8 秒；正常路径 ~100ms。超时 detach 并返回 -2。
-     * 用 nanosleep 轮询 done（不用 clock_nanosleep 的相对时间，避免
-     * bionic 下 API 差异）。 */
-    const int max_wait_ms = 8000;
-    const int step_ms = 50;
-    int waited = 0;
-    while (waited < max_wait_ms) {
-        if (__atomic_load_n(&arg->done, __ATOMIC_ACQUIRE)) break;
-        struct timespec ts;
-        ts.tv_sec = 0;
-        ts.tv_nsec = (long) step_ms * 1000000L;
-        nanosleep(&ts, nullptr);
-        waited += step_ms;
-    }
-
-    if (!__atomic_load_n(&arg->done, __ATOMIC_ACQUIRE)) {
-        /* 超时：工作线程 detach 后继续持有 arg 直到写完（其私有缓冲，不碰
-         * 调用方内存）；调用方拿到 -2 即丢弃，不读 out/reason 里的半成品。 */
-        pthread_detach(th);
-        snprintf(reason, reason_len, "keystore2 generate timeout");
-        return -2;
-    }
-    int rc = arg->rc;
-    if (reason && reason_len) {
-        snprintf(reason, reason_len, "%s", arg->reason);
-    }
-    if (rc == 0) {
-        *out = arg->out;   /* 所有权转移给调用方 */
-        arg->out.certs = nullptr;
-        arg->out.cert_lens = nullptr;
-        arg->out.cert_count = 0;
-    }
-    nc_attest_chain_free(&arg->out);
-    free(arg);
     return rc;
 }
