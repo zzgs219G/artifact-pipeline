@@ -247,32 +247,56 @@ int nc_attest_check_cert(const uint8_t *cert_der, size_t cert_len,
         snprintf(reason, reason_len, "invalid KeyDescription DER");
         return NC_ATTEST_TAMPER;
     }
-    Der f[9];
+    /* KeyDescription ::= SEQUENCE { 8 fields exactly:
+     *   attestationVersion INTEGER,
+     *   attestationSecurityLevel SECURITY_LEVEL,
+     *   keymasterVersion INTEGER,
+     *   keymasterSecurityLevel SECURITY_LEVEL,
+     *   attestationChallenge OCTET STRING,
+     *   uniqueId OCTET STRING,
+     *   softwareEnforced AuthorizationList,
+     *   teeEnforced AuthorizationList }
+     * 必须恰好 8 个字段、无尾随字节、类型/长度严格。
+     */
+    Der f[8];
     int nf = 0;
     size_t q = 0;
-    while (q < kd.len && nf < 9) {
+    while (q < kd.len) {
+        if (nf >= 8) {
+            snprintf(reason, reason_len, "KeyDescription trailing bytes");
+            return NC_ATTEST_TAMPER;
+        }
         if (der_read(kd.val, kd.len, &q, &f[nf]) != 0) {
             snprintf(reason, reason_len, "truncated KeyDescription");
             return NC_ATTEST_TAMPER;
         }
         nf++;
     }
-    if (nf < 8) {
+    if (nf != 8) {
         snprintf(reason, reason_len, "KeyDescription field count %d", nf);
         return NC_ATTEST_TAMPER;
     }
+    /* 0/2 INTEGER (version), 5 OCTET STRING (uniqueId) */
+    if (!der_expect(&f[0], 0, 0, 2) || !der_expect(&f[2], 0, 0, 2)
+        || !der_expect(&f[5], 0, 0, 4)) {
+        snprintf(reason, reason_len, "invalid KeyDescription field type");
+        return NC_ATTEST_TAMPER;
+    }
 
-    /* 1 attestationSecurityLevel, 3 keymasterSecurityLevel */
-    if (!der_expect(&f[1], 0, 0, 10) || f[1].len < 1
-        || !der_expect(&f[3], 0, 0, 10) || f[3].len < 1) {
-        snprintf(reason, reason_len, "invalid securityLevel enum");
+    /* 1 attestationSecurityLevel, 3 keymasterSecurityLevel:
+     * ENUMERATED len 必须为 1，值只能是 Software=0 / TEE=1 / StrongBox=2，
+     * 且要求 >= TEE（即 1 或 2）。 */
+    if (!der_expect(&f[1], 0, 0, 10) || f[1].len != 1
+        || !der_expect(&f[3], 0, 0, 10) || f[3].len != 1) {
+        snprintf(reason, reason_len, "invalid securityLevel enum encoding");
         return NC_ATTEST_TAMPER;
     }
     int attest_level = f[1].val[0];
     int keymint_level = f[3].val[0];
     if (out_attestation_level) *out_attestation_level = attest_level;
     if (out_keymaster_level) *out_keymaster_level = keymint_level;
-    if (attest_level < 1 || keymint_level < 1) {
+    if ((attest_level != 1 && attest_level != 2)
+        || (keymint_level != 1 && keymint_level != 2)) {
         snprintf(reason, reason_len, "non-hardware security level (%d/%d)",
                  attest_level, keymint_level);
         return NC_ATTEST_TAMPER;
@@ -331,11 +355,23 @@ int nc_attest_verify_chain(const nc_attest_input *in,
     if (mbedtls_x509_crt_parse(&roots, (const unsigned char *) ATTEST_ROOTS_PEM,
                                sizeof(ATTEST_ROOTS_PEM)) != 0) {
         snprintf(reason, reason_len, "parse embedded roots failed");
+        ret = NC_ATTEST_TAMPER; /* 内嵌根损坏=fail-closed */
         goto out;
     }
     for (size_t i = 0; i < in->cert_count; i++) {
-        if (mbedtls_x509_crt_parse_der(&chain, in->certs[i], in->cert_lens[i]) != 0) {
-            snprintf(reason, reason_len, "parse cert[%zu] failed", i);
+        if (in->certs[i] == NULL || in->cert_lens[i] == 0) {
+            snprintf(reason, reason_len, "empty cert[%zu]", i);
+            ret = NC_ATTEST_TAMPER;
+            goto out;
+        }
+        int pr = mbedtls_x509_crt_parse_der(&chain, in->certs[i], in->cert_lens[i]);
+        if (pr != 0) {
+            /* 证书 DER 解析失败（含不支持的算法如 ML-DSA/PQC）：
+             * 不能当作平台不支持降级（那是 fail-open），也不应误杀
+             * 新型根链；返回 NC_ATTEST_ERR 由调用方按策略处理。 */
+            snprintf(reason, reason_len, "parse cert[%zu] failed (pr=-0x%04x)",
+                     i, (unsigned) -pr);
+            ret = NC_ATTEST_ERR;
             goto out;
         }
     }
@@ -345,7 +381,23 @@ int nc_attest_verify_chain(const nc_attest_input *in,
     if (vr != 0 || flags != 0) {
         snprintf(reason, reason_len, "certificate chain verify failed (vr=%d flags=0x%x)",
                  vr, (unsigned) flags);
-        ret = NC_ATTEST_TAMPER;
+        /* 区分：链签名/字段篡改类 flags → TAMPER；未知根/不支持算法/时间错误
+         * 不属于篡改证据，返回 ERR 让调用方决定（当前策略 ERR=不杀，待兼容链补齐）。 */
+        /* 区分：链签名/字段篡改类 flags → TAMPER；未知根/不支持算法/时间错误
+         * 不属于篡改证据，返回 ERR（调用方不杀，避免误杀合法设备；
+         * PQC 根支持补齐后这些链会转为 OK）。 */
+        const uint32_t compat_bits =
+                MBEDTLS_X509_BADCERT_NOT_TRUSTED
+                | MBEDTLS_X509_BADCERT_BAD_KEY
+                | MBEDTLS_X509_BADCERT_BAD_PK
+                | MBEDTLS_X509_BADCERT_BAD_MD
+                | MBEDTLS_X509_BADCERT_EXPIRED
+                | MBEDTLS_X509_BADCERT_FUTURE;
+        if ((flags & compat_bits) != 0) {
+            ret = NC_ATTEST_ERR;
+        } else {
+            ret = NC_ATTEST_TAMPER;
+        }
         goto out;
     }
 

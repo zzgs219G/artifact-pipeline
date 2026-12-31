@@ -33,7 +33,15 @@ libnc.so constructor
 - `APP_PLATFORM=android-21`；AIDL NDK 生成头去掉 `__INTRODUCED_IN`；
   `fromBinder` 手工补丁：惰性 `defineClass` + `associateClass` + 直接构造 Bp
   （否则 `prepareTransaction` 报 `binder error -129`）。
-- 判定/入口函数在 `.ncx`；`nc_attest_run_once` 带 `+vm_virtualize` 注解。
+- 判定/入口函数在 `.ncx`；`nc_attest_run_once` 带 `+vm_virtualize` 注解；
+  `nc_attest_kill` 也在 `.ncx` 且 `noreturn/noinline`。
+- 2026-12-31 第二轮修复（未推送前先本地验证）：ARMv7 内联 svc 物理寄存器绑定、
+  kill 进 `.ncx`+`noreturn`、包名改 so 路径反推 + cmdline 候选、v3 多签名
+  摘要集合、keystore2 生成后台线程+8s 超时、`gr<0` fail-closed 杀、未知
+  根/不支持算法/时间错误归 ERR 不杀、SecurityLevel 严格校验（len==1 且∈{1,2}、
+  KeyDescription 恰好 8 字段无尾随）、fromBinder 检查 associateClass 返回值+
+  pthread_once、binder shim 不缓存失败 + pthread_mutex、staging 缺 aidl/mbedtls
+  fail-fast、`--no-attest` 开关、宿主测试 4 例。
 
 ## 关键文件
 
@@ -86,6 +94,7 @@ libnc.so constructor
 ## 运行时代码审查结果（2026-12-31，待修）
 
 > 只读审查 `7a89b06`；宿主测试通过；AIDL/shim 符号覆盖通过。以下为未修问题，按优先级：
+> **2026-12-31 第二轮已修 14 条 + 新增项，详见本节末尾“修复状态”。**
 
 ### P0（可能绕过/设备兼容问题）
 1. **几乎全部运行时错误都 fail-open 成 NA**：`dlopen/dlsym/checkService/getSecurityLevel/generateKey/getKeyEntry/getrandom/cmdline` 任一失败都 `NA` 不杀；攻击者可 hook `dlsym/dlopen/getuid/open(cmdline)` 或让一次 binder 调用失败跳过校验。需区分“真正平台不支持（无 keystore2）”与“有服务但失败（fail-closed）”；`getuid`/cmdline 读也应改 raw syscall；`NC_ATTEST_ERR` 未处理。
@@ -110,3 +119,46 @@ libnc.so constructor
 16. 删除 `attest_expected.h` 占位后，任何独立/严格编译 `attest_entry.c` 都会缺头；需测试专用生成头或明确占位。
 17. 临时 alias 只有 6 字节随机（48-bit）；deleteKey 失败忽略，异常退出可能累积占 TEE key 槽。
 18. 通过项：binder 符号覆盖完整；`AServiceManager_checkService` 非阻塞；fromBinder class 关联必要且已补；host verify 测试通过；shim hidden。
+
+### 第二轮修复状态（2026-12-31，工作区改动，待网关构建+真机复测）
+
+| # | 状态 | 改法 |
+|---|---|---|
+| 1 fail-open NA | ✅ | `gr>0`（无 libbinder_ndk/无 keystore2）→ NA；`gr<0`（有服务但 fromBinder/getSecurityLevel/generateKey/getKeyEntry/解析失败/超时）→ 立即 kill；getuid/cmdline 改 raw svc；getrandom/包名读取失败也 kill；shim 不缓存 dlopen/dlsym 失败 |
+| 2 roots/PQC | ✅ 兼容性 | 链验失败区分：NOT_TRUSTED/BAD_KEY/BAD_PK/BAD_MD/EXPIRED/FUTURE → ERR（不杀）；其余 → TAMPER；PQC 根仍不支持，PQC-only 链降级 ERR（暂不提供认证保护） |
+| 3 cmdline 包名 | ✅ | 优先 so 路径反推（dladdr + `/lib/` 前 `pkg-`），cmdline 作第二候选，verify 逐个匹配 |
+| 4 constructor 阻塞 | ✅ | keystore2 生成移入后台线程（私有缓冲，超时 detach），主线程最多等 8s；平台探测（checkService）仍同步但非阻塞 |
+| 5 ARMv7 svc | ✅ | r0-r5 用 `register asm` 固定物理寄存器，r7 push/pop；objdump 实测 getrandom/tgkill 参数正确 |
+| 6 短 challenge | ✅ | 要求 `challenge_len >= 6` |
+| 7 kill 明文 | ✅ | `nc_attest_kill` 进 `NC_SEC_CODE`（.ncx）+ `noreturn/noinline` + `__builtin_trap()` |
+| 8 v3 轮换摘要 | ✅ | `attest_expected.h` 改为 `ATTEST_EXPECTED_CERT_SHA256[][32]` + COUNT；make-sig-hash 收集全部 signer SHA-256（apksigner 全部行 / python 全部 v2/v3 signer）；verify 逐个试 |
+| 9 功能开关 | ✅ | `protect.sh --no-attest/--without-attest`（默认启用）；关闭时跳过 attest_expected 生成与 staging |
+| 10 fail-open/closed | ✅ | verify ERR 不再混淆：空链/根解析失败 → TAMPER（内嵌根损坏 fail-closed）；证书 DER parse 失败 → ERR；链验按 flags 分流（见 #2） |
+| 11 SecurityLevel 校验 | ✅ | KeyDescription 必须恰好 8 字段无尾随；0/2 必须 INTEGER、5 必须 OCTET STRING；ENUMERATED len==1 且值 ∈{1,2} |
+| 12 链顺序 | 不成立 | 实测 mbedTLS 不依赖数组顺序（root-first/重复都验链通过）；保持原选择顺序（离根最近带扩展证书） |
+| 13 fromBinder | ✅ | `pthread_once` 惰性 defineClass；`AIBinder_associateClass` 返回 false → 返回 nullptr（上层按失败处理）；shim 用 pthread_mutex 不缓存失败 |
+| 14 DEBUG | ✅ 已默认关闭 | release 产物 strings 无 NCATTEST（未加构建期断言） |
+| 15 syscall stub | ✅ 部分 | abort exit_group 131→134 + `__builtin_trap`；armv7 寄存器同 #5；`syscall()` 变参仍读 6 个（保留，当前调用方参数为常量折叠） |
+| 16 expected.h 占位 | 保持 fail-fast | 独立编译需自备头；protect 构建路径已 fail-fast |
+| 17 alias/deleteKey | 未改 | 48-bit alias 可忽略；deleteKey 失败仍忽略 |
+| 18 通过项 | 保持 | 符号覆盖/checkService 非阻塞/fromBinder 关联/host test/shim hidden |
+| 漏报 L2/L3 | ✅ | chain 解析失败 → gr<0 → kill；时间错误 flags → ERR 不杀 |
+| 漏报 L4 | ✅ | 尾随字节/字段数严格校验 |
+| 漏报 L5 | 不成立 | release 下 `nc_dbg(...)` 空宏不吞参数（无副作用） |
+| 构建 staging | ✅ | aidl_gen/mbedtls 缺失 fail-fast；`--no-attest` 可跳过 |
+| 兼容性复查 | ✅ | aidl_gen 17 头必须保留（12 个 sysroot 无 + 5 个去 `__INTRODUCED_IN`）；README 计数更正；T6b 根因改文档（Termux shebang，非 SIGPIPE） |
+
+**本地验证（第二轮）**：
+- `bash scripts/guard/attest/tests/test-attest-verify.sh` → 4 例通过（mode3 链篡改 → ERR，非 OK/NA）。
+- 独立 ndk-build（NDK r29，arm64-v8a + armeabi-v7a，`APP_PLATFORM=android-21`，`-fno-exceptions -fno-rtti`）编译通过；`nm -D -u` 无 `abort/_exit/raise/syscall`；`NEEDED` 仅 liblog/libdl/libc/libm；`.ncx` 段存在。
+- ARMv7 objdump 实测：getrandom 序列 r0=buf, r1=len, r2=0, r6=0x180→r7；abort 的 tgkill r0=pid r1=tid r2=6；`nc_attest_kill` 位于 `.ncx`。
+- `test-stage-functions.sh`：Termux 下 29/30 是假 readelf shebang 问题，修 shebang 后 30/30（文档已更正）。
+
+**仍未做/未验证**：
+- 网关构建 + 真机复测（原签名 `verify vr=0` 不杀；SRPatch 强度 4 `signature digest mismatch` → kill；主线程 8s 超时后 `gr=-2` → kill 的行为未真机验证）。
+- **安全/验证注意**：`attest_expected.h` 的证书 SHA-256 是明文常量（不在 `.ncxr`
+  加密段）；构建期未加 `NC_ATTEST_DEBUG` 产物断言（靠默认不传宏）。
+- 第二轮改动未提交/未推送；`attest_expected.h` 的 32 字节摘要仍是明文常量（不在加密段）。
+- PQC ML-DSA 链、未知根、设备时间错误目前降级 ERR（不杀）——即暂时不提供认证保护。
+- 宿主测试只覆盖 `attest_verify.c`；未加 `attest_entry`/`attest_keystore2` 宿主测试，未接 CI。
+- 第三方 NOTICE、mbedTLS 体积裁剪、`syscall()` 变参 stub 未处理。

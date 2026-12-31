@@ -125,22 +125,50 @@ APK：108,473 B → 299,688 B（未签名 293,585 B）。
 - `APP_PLATFORM=android-21`；`libbinder_ndk.so` 用 `dlopen` 运行期解析，Android<10/无
   keystore2 时返回 NA 降级；`AServiceManager_checkService` 非阻塞（fix2 之前用
   `waitForService`，旧设备可能挂启动，已改）。
+- **功能开关**：默认随 `--sigcheck` 启用；`protect.sh --no-attest` / `--without-attest`
+  可关闭（不 staging attest 源码/AIDL/mbedTLS，不生成 `attest_expected.h`）。
+- **失败策略**：
+  - `gr > 0`（无 `libbinder_ndk.so` / 无 keystore2 服务）→ NA 降级；
+  - `gr < 0`（有 keystore2 服务但 `fromBinder`/`getSecurityLevel`/`generateKey`/
+    `getKeyEntry`/chain 解析失败或 8s 超时）→ **立即 kill**（fail-closed；防止攻击者
+    让一次 binder 调用失败跳过校验）；
+  - 验链结果：`TAMPER`（challenge/appId/包名/签名摘要/安全等级不符）→ kill；
+    `ERR`（未知根、PQC 链不支持、设备时间错误、证书解析失败）→ 不杀（避免误杀，
+    见下方“PQC/根”）；`NA`（链里没有 attestation 扩展）→ 不杀。
+- **包名**：优先从本 so 路径反推（`/data/app/.../<pkg>-<b64>/lib/...`），cmdline 首段
+  作为第二候选（raw syscall 读取）；候选逐个与 appId 匹配。避免 remote 进程 /
+  长包名误杀。
+- **签名摘要（v3 轮换）**：`attest_expected.h` 含 `ATTEST_EXPECTED_CERT_SHA256[][]`
+  与 `ATTEST_EXPECTED_CERT_COUNT`——make-sig-hash 收集 APK 所有 signer 证书 SHA-256
+  （apksigner 输出全部 `SHA-256 digest` 行，或 python 解析 v2/v3 全部 signer），
+  verify 逐个尝试，任一匹配即可。v1-only 包仍取首个证书。
+- **超时**：keystore2 生成在后台线程执行（工作线程私有缓冲，超时 detach 丢弃结果），
+  最多等 8 秒；主线程仍会等待（binder 调用本身在后台，构造器不再无限阻塞）。
+- **ARMv7**：内联 svc 的 r0-r5 用 `register asm` 固定物理寄存器（r7 push/pop 保护），
+  `-Oz` 生成 `movs r0,#0..`、`mov r7,r6`、`svc`；getrandom/tgkill/exit_group 参数
+  正确（实测 objdump）。
+- **kill 函数**：`nc_attest_kill` 在 `NC_SEC_CODE`（`.ncx`）段 + `noreturn/noinline`；
+  tgkill/exit_group 后 `__builtin_trap()` 兜底；不再 `.text` 明文。
 - **调试日志**：`NC_ATTEST_DEBUG` 宏默认未定义（`nc_dbg` 编译为空）；定义后会写
   logcat tag `NCATTEST` + `/storage/emulated/0/Android/media/com.nc.probe/ncattest.log`
   （仅探针排障用，路径硬编码 com.nc.probe，正式版不要开）。
 - Google Root：内嵌 RSA + ECDSA 两张；**PQC ML-DSA-87 root 被 mbedTLS 3.6.8 拒绝解析，
-  已从 roots PEM 删除**；若未来设备链根在 PQC root，验链会失败。
+  已从 roots PEM 删除**；若未来设备链根在 PQC root，验链失败归 `ERR` → 目前不杀
+  （兼容性保护；代价是 PQC-only 链暂时不提供认证保护）。
 - 吊销列表未检查（离线无网络；可按需内嵌快照）。
-- `mbedtls_x509_crt_verify` 会检查有效期（设备时间错误可能误报）。
 - `attest_verify.c` 判定函数在 `.ncx`（无 VMP）；`attest_entry.c` 的 `nc_attest_run_once`
   有 `+vm_virtualize` 注解（是否被 Amice VMP 生效需看构建日志）。
 - 审查遗留（未修）：
-  - `aidl_gen/include/android/*` 覆盖 NDK sysroot binder 头，NDK 升级需复核；
-  - 生成文件注释残留本地 Termux SDK 绝对路径；
+  - `aidl_gen/include/android/*` 是 NDK sysroot 缺的 12 个头 + 5 个去 `__INTRODUCED_IN`
+    的 sysroot 头的拷贝（17 个），NDK 升级需复核；生成文件注释残留本地 Termux SDK 绝对路径；
   - `third_party/mbedtls` 4.7 MB/188 文件，每构建 `cp -r`；可裁剪头/改预编译静态库；
   - 缺第三方 NOTICE（mbedTLS 3.6.8 Apache-2.0、AOSP AIDL/binder 头 Apache-2.0）；
-  - `test-so-lock.sh` T9 未覆盖新 C++/AIDL/mbedtls 符号；现有 `sig_guard2.c` 自身仍有
-    `_exit/raise` 未定义符号（旧问题，非本模块引入）；
-  - 宿主测试未接 CI，仅测 `attest_verify.c`，未覆盖 keystore2/entry/构建。
-- 现有回归：`test-attest-verify.sh` 全绿；`test-stage-functions.sh` 29 通过/1 失败
-  （T6b 为既有 `pipefail` + `readelf | grep -q` SIGPIPE 问题，与 attest 无关）。
+  - `test-so-lock.sh` T9 未覆盖新 C++/AIDL/mbedtls 符号（已用独立 ndk-build 验证产物
+    `nm -D -u` 无 abort/_exit/raise/syscall）；
+  - 宿主测试未接 CI，仅测 `attest_verify.c` 四例（OK / challenge / digest / 链篡改），
+    未覆盖 keystore2/entry/构建；
+  - `attest_expected.h` 的证书 SHA-256 是明文常量（不在 `.ncxr` 加密段）；构建期
+    没有 `NC_ATTEST_DEBUG` 产物断言。
+- 回归：`test-attest-verify.sh` 4 例全绿（mode3 链篡改 → ERR）；`test-stage-functions.sh`
+  在 Termux 上 T6b 失败是假 `readelf` 的 `#!/usr/bin/env bash` shebang 问题（非 pipefail
+  SIGPIPE），修 shebang 后 30/30；CI 路径不受影响。

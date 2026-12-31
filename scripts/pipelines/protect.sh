@@ -1436,7 +1436,7 @@ _stage_mark_dex2c() {
 
 
 
-WANT_SIGCHECK=0; WANT_DEX2C=0; WANT_PACKER=0; WANT_ENVCHECK=0; DEX2C_RULES=""
+WANT_SIGCHECK=0; WANT_DEX2C=0; WANT_PACKER=0; WANT_ENVCHECK=0; WANT_ATTEST=1; DEX2C_RULES=""
 # NC_HIDE_LOAD（2026-12-10）：**额外**给业务 so 挂 DT_NEEDED libnc.so。
 #
 # ⚠️ 语义（2026-12-10 用户拍板改为「叠加」而非「替代」）：
@@ -1633,6 +1633,7 @@ NC_VMP_CSTUB=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --sigcheck) WANT_SIGCHECK=1; shift ;;
+    --no-attest|--without-attest) WANT_ATTEST=0; shift ;;   # 关闭 Key Attestation（默认 --sigcheck 自动启用）
     --dex2c)    WANT_DEX2C=1; shift
                 # 规则文件可选(联合勾选 sigcheck 时可省略 → 自动抽主类)
                 if [[ $# -ge 1 && "$1" != --* ]]; then
@@ -1840,7 +1841,18 @@ fi
 if [[ $WANT_SIGCHECK -eq 1 ]]; then
   log_step 1 6 "提取证书指纹"
   "$ROOT/scripts/guard/hash/make-sig-hash.sh" "$IN_APK" \
-      "$WORK/sig_hash.h" "$WORK/sig_guard2.h" "$WORK/attest_expected.h"
+      "$WORK/sig_hash.h" "$WORK/sig_guard2.h"
+  if [[ $WANT_ATTEST -eq 1 ]]; then
+    # 复用同一个 apksigner 提取结果：make-sig-hash.sh 每次都重算全部
+    # 指纹（含随机 salt），这里只补生成 attest_expected.h，避免重复
+    # 执行导致 sig_hash.h / sig_guard2.h 的 salt 被二次覆盖。
+    cp "$WORK/sig_hash.h" "$WORK/.sig_hash.keep" 2>/dev/null || true
+    cp "$WORK/sig_guard2.h" "$WORK/.sig_guard2.keep" 2>/dev/null || true
+    "$ROOT/scripts/guard/hash/make-sig-hash.sh" "$IN_APK" \
+        "$WORK/sig_hash.h" "$WORK/sig_guard2.h" "$WORK/attest_expected.h" >/dev/null
+    [[ -f "$WORK/.sig_hash.keep" ]] && mv "$WORK/.sig_hash.keep" "$WORK/sig_hash.h"
+    [[ -f "$WORK/.sig_guard2.keep" ]] && mv "$WORK/.sig_guard2.keep" "$WORK/sig_guard2.h"
+  fi
 fi
 
 # ── STEP 2: dex2c 转译（--dex2c 勾选时；--no-build 只产出工程包） ─────────
@@ -2285,8 +2297,8 @@ if [[ $WANT_SIGCHECK -eq 1 ]]; then
 
   # ── Key Attestation 新模块（scripts/guard/attest，不改冻结 guard/src）──
   # C/C++ 直连 keystore2 + mbedTLS 验链；源文件拷到 SIG_DST 由两级 wildcard
-  # 自动收进 libnc.so。
-  if [[ -d "$ROOT/scripts/guard/attest/src" ]]; then
+  # 自动收进 libnc.so。默认随 --sigcheck 启用；--no-attest 可关闭。
+  if [[ $WANT_ATTEST -eq 1 && -d "$ROOT/scripts/guard/attest/src" ]]; then
     cp "$ROOT/scripts/guard/attest/src/"*.c "$ROOT/scripts/guard/attest/src/"*.cpp \
        "$ROOT/scripts/guard/attest/src/"*.h "$SIG_DST/"
     if [[ ! -f "$WORK/attest_expected.h" ]]; then
@@ -2294,21 +2306,28 @@ if [[ $WANT_SIGCHECK -eq 1 ]]; then
       exit 1
     fi
     cp "$WORK/attest_expected.h" "$SIG_DST/attest_expected.h"
-    if [[ -d "$ROOT/scripts/guard/attest/aidl_gen" ]]; then
-      mkdir -p "$WORK/project/jni/attest_aidl"
-      # 生成头在 include/{aidl,android}/...，加 -I attest_aidl 后 <aidl/...> 可解析
-      if [[ -d "$ROOT/scripts/guard/attest/aidl_gen/include" ]]; then
-        cp -r "$ROOT/scripts/guard/attest/aidl_gen/include/." "$WORK/project/jni/attest_aidl/"
-      fi
-      # 生成 .cpp 拍平放进 attest_aidl/（Android.mk wildcard 只收一级）
-      if compgen -G "$ROOT/scripts/guard/attest/aidl_gen/src/*.cpp" >/dev/null; then
-        cp "$ROOT/scripts/guard/attest/aidl_gen/src/"*.cpp "$WORK/project/jni/attest_aidl/"
-      fi
+    # aidl_gen / mbedtls 是编译硬依赖：缺失直接 fail-fast，不再静默跳过
+    if [[ ! -d "$ROOT/scripts/guard/attest/aidl_gen/include" \
+       || ! -d "$ROOT/scripts/guard/attest/aidl_gen/src" ]]; then
+      echo "❌ Key Attestation 缺少 aidl_gen（include/src）—— 拒绝静默跳过" >&2
+      exit 1
     fi
-    if [[ -d "$ROOT/scripts/guard/attest/third_party/mbedtls" ]]; then
-      rm -rf "$WORK/project/jni/mbedtls"
-      cp -r "$ROOT/scripts/guard/attest/third_party/mbedtls" "$WORK/project/jni/mbedtls"
+    if [[ ! -d "$ROOT/scripts/guard/attest/third_party/mbedtls/library" \
+       || ! -d "$ROOT/scripts/guard/attest/third_party/mbedtls/include" ]]; then
+      echo "❌ Key Attestation 缺少 third_party/mbedtls —— 拒绝静默跳过" >&2
+      exit 1
     fi
+    mkdir -p "$WORK/project/jni/attest_aidl"
+    # 生成头在 include/{aidl,android}/...，加 -I attest_aidl 后 <aidl/...> 可解析
+    cp -r "$ROOT/scripts/guard/attest/aidl_gen/include/." "$WORK/project/jni/attest_aidl/"
+    # 生成 .cpp 拍平放进 attest_aidl/（Android.mk wildcard 只收一级）
+    if ! compgen -G "$ROOT/scripts/guard/attest/aidl_gen/src/*.cpp" >/dev/null; then
+      echo "❌ Key Attestation aidl_gen/src 下没有 .cpp" >&2
+      exit 1
+    fi
+    cp "$ROOT/scripts/guard/attest/aidl_gen/src/"*.cpp "$WORK/project/jni/attest_aidl/"
+    rm -rf "$WORK/project/jni/mbedtls"
+    cp -r "$ROOT/scripts/guard/attest/third_party/mbedtls" "$WORK/project/jni/mbedtls"
   fi
 fi
 

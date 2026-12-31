@@ -20,8 +20,10 @@ typedef struct {
  *
  * 返回：
  *   0  成功，out 填充（调用方用 nc_attest_chain_free 释放）
- *   1  平台不支持（无 keystore2 服务 / Android < 12 / 无 security level）
- *  -1  失败（reason 写入原因）
+ *   1  平台不支持（无 libbinder_ndk / 无 keystore2 服务），可降级 NA
+ *  -1  OOM 等内部错误（reason 写入原因）
+ *  -2  有 keystore2 服务但调用/解析失败或超时（reason 写入原因），
+ *      调用方不得静默降级（fail-closed）
  */
 int nc_attest_keystore2_generate(const char *package_name,
                                  uint32_t uid,
