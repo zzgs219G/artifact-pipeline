@@ -93,7 +93,8 @@ APP_CFLAGS   := -fvisibility=hidden -fno-ident -Oz -ffunction-sections -fdata-se
                 -fno-asynchronous-unwind-tables -fno-unwind-tables \
                 -DNC_GUARD_SECTIONED -DNCG_PATH_STRICT \
                 -DMBEDTLS_CONFIG_FILE=\"nc_mbedtls_config.h\"
-APP_CFLAGS.arm64 += -mbranch-protection=standard
+# ⚠️ -mbranch-protection=standard 必须走 Android.mk 按 TARGET_ARCH_ABI 加
+# LOCAL_CFLAGS/LOCAL_CPPFLAGS：ndk-build 不读 APP_CFLAGS.arm64（曾是死变量）。
 APP_PLATFORM := android-21
 APP_ABI := __NC_APP_ABI__
 EOF
@@ -216,6 +217,15 @@ LOCAL_C_INCLUDES := \$(LOCAL_PATH) \$(LOCAL_PATH)/nc \
                     \$(LOCAL_PATH)/attest_aidl
 
 LOCAL_SRC_FILES := \$(SOURCES:\$(LOCAL_PATH)/%=%)
+
+# ARM64 PAC/BTI 硬件防御（armv8.3+ / Android 12+）。按 ABI 精确挂到本模块
+# C/C++ 编译，不再写 ndk-build 不读取的 APP_CFLAGS.arm64 死变量。
+LOCAL_CFLAGS :=
+LOCAL_CPPFLAGS :=
+ifeq (\$(TARGET_ARCH_ABI),arm64-v8a)
+LOCAL_CFLAGS += -mbranch-protection=standard
+LOCAL_CPPFLAGS += -mbranch-protection=standard
+endif
 EOF
   # so 加固:链接期丢弃未引用段(-ffunction/data-sections 配套),并 strip 符号表
   #
