@@ -1,0 +1,28 @@
+name: Build attest prebuilt static lib
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-prebuilt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup NDK r29
+        id: ndk
+        uses: ./.github/actions/setup-ndk
+        with:
+          ndk-version: r29
+
+      - name: Build prebuilt archive
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        run: bash scripts/guard/attest/build-prebuilt.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: attest-prebuilt
+          path: scripts/guard/attest/prebuilt/
+          if-no-files-found: error
