@@ -933,6 +933,15 @@ jobs:
         if: steps.scope.outputs.code == 'true'
         run: python3 scripts/guard/probe/tests/test-probe-strength.py
 
+      # 2027-01-01 分发稳定性修复：钉住 #22 asBinder 兜底/全跳过 NA、#10 反射
+      # 失败 NA 与库基类白名单、#11 运行时 ACF、#12 白名单收紧、#23 Parcel 判定、
+      # #3 流式 SHA-256、#7 多摘要算法、#4/#17 8s 超时、构建脚本不写死路径。
+      - name: 探针分发稳定性回归（源码接线 + 自变异）
+        if: steps.scope.outputs.code == 'true'
+        run: |
+          python3 scripts/guard/probe/tests/test-probe-stability.py
+          python3 scripts/guard/probe/tests/test-probe-stability.py --self-mutation
+
       # 2026-12-17 加：被引用的 `AGENTS.md §N` 必须真的存在。
       # 起因：§3.3 被 11 处注释引用（protect.sh 8 处），但文档里从来没有
       # 这一节 —— 悬空引用会让读的人以为自己看漏了，或"自己编一个"。

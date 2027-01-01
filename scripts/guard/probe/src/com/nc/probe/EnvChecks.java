@@ -35,6 +35,26 @@ public final class EnvChecks {
             "lspatch", "npatch", "hook", "patch", "frida", "xposed", "stub"
     };
 
+    // 允许作为 Application 基类的常见框架/库命名空间，避免 #10 把正常库基类误判成
+    // 去签工具的桩 Application。不在表里的外部包类仍然按原逻辑报异常。
+    private static final String[] LIB_APP_PREFIXES = {
+            "android.", "androidx.", "android.support.", "com.android.",
+            "com.google.", "io.flutter.", "kotlin.", "kotlinx.",
+            "org.jetbrains.", "com.facebook.", "com.tencent.", "com.alibaba.",
+            "com.bytedance.", "com.squareup.", "dagger.", "javax.",
+            "org.chromium.", "com.microsoft.", "com.amazon.", "com.huawei.",
+            "com.xiaomi.", "com.miui.", "com.samsung.", "com.oplus.",
+            "com.vivo.", "com.meizu."
+    };
+
+    private static boolean isKnownLibraryAppClass(String name) {
+        if (name == null) return false;
+        for (String p : LIB_APP_PREFIXES) {
+            if (name.startsWith(p)) return true;
+        }
+        return false;
+    }
+
     private static String desc(Throwable t) {
         if (t == null) return "null";
         Throwable c = t;
@@ -406,9 +426,12 @@ public final class EnvChecks {
             String pkg = ctx.getPackageName();
 
             boolean nameOk = declared.equals(actual);
+            // 合法库基类（MultiDexApplication / Flutter / 厂商 SDK 等）不应被当成
+            // “外部包 Application”误杀；只放行已知框架/库前缀，其余外部类仍报异常。
             boolean pkgOwn = actual.equals("android.app.Application")
                     || actual.equals(pkg)
-                    || actual.startsWith(pkg + ".");
+                    || actual.startsWith(pkg + ".")
+                    || isKnownLibraryAppClass(actual);
             ClassLoader cl = appClass.getClassLoader();
             ClassLoader ctxCl = ctx.getClassLoader();
             if (ctxCl == null && ctx.getApplicationContext() != null) {
@@ -420,6 +443,7 @@ public final class EnvChecks {
             Class<?> sup = appClass.getSuperclass();
             boolean superOk = sup != null && sup.getName().indexOf('.') >= 0;
 
+            boolean loadedChecked = false;
             boolean loadedOk = false;
             String loadedDetail;
             try {
@@ -439,22 +463,31 @@ public final class EnvChecks {
                 Field mAppF = info.getClass().getDeclaredField("mApplication");
                 mAppF.setAccessible(true);
                 Object mApp = mAppF.get(info);
+                loadedChecked = true;
                 loadedOk = (mApp == appCtx);
                 loadedDetail = (mApp == null ? "null" : mApp.getClass().getName())
                         + (loadedOk ? "（同一实例）" : "（非同一实例，实际 app=" + actual + "）");
             } catch (Throwable t) {
-                loadedDetail = "反射失败：" + desc(t);
-                loadedOk = false;
+                loadedDetail = "反射不可用（不据此判异常）：" + desc(t);
             }
 
-            boolean ok = nameOk && pkgOwn && loaderOk && superOk && loadedOk;
-            r.status(ok ? ProbeUtil.OK : ProbeUtil.MISMATCH);
+            boolean coreOk = nameOk && pkgOwn && loaderOk && superOk;
+            String status;
+            if (!loadedChecked) {
+                // 隐藏 API 被拦时“测不了”和“检测到篡改”必须分开，不能误报 MISMATCH。
+                status = ProbeUtil.NA;
+            } else {
+                status = (coreOk && loadedOk) ? ProbeUtil.OK : ProbeUtil.MISMATCH;
+            }
+            r.status(status);
             r.value("声明：" + declared + "\n实际：" + actual);
             r.detail("类名一致：" + (nameOk ? "是 ✓" : "否 ✗")
-                    + "\n包名归属：" + (pkgOwn ? "在本应用包内 ✓" : "不在本应用包内（" + actual + "）✗")
+                    + "\n包名归属：" + (pkgOwn ? "在本应用包/已知库基类内 ✓"
+                            : "不在本应用包内（" + actual + "）✗")
                     + "\nClassLoader：" + loaderDesc(cl) + (loaderOk ? " ✓" : " ✗")
                     + "\n父类：" + (sup == null ? "null" : sup.getName()) + (superOk ? " ✓" : " ✗")
-                    + "\nLoadedApk.mApplication：" + loadedDetail + (loadedOk ? " ✓" : " ✗"));
+                    + "\nLoadedApk.mApplication：" + loadedDetail
+                    + (loadedChecked ? (loadedOk ? " ✓" : " ✗") : "（NA）"));
         } catch (Throwable t) {
             r.status(ProbeUtil.ERR).detail("异常：" + desc(t));
         } finally {
@@ -477,34 +510,94 @@ public final class EnvChecks {
             ApplicationInfo ai = ctx.getApplicationInfo();
             String declared = null;
             String reflectNote = "";
+            boolean manifestReadOk = false;
             try {
                 Field f = ApplicationInfo.class.getField("appComponentFactory");
                 Object v = f.get(ai);
                 declared = v == null ? null : String.valueOf(v);
-                reflectNote = "反射读取成功";
+                reflectNote = "清单反射读取成功";
+                manifestReadOk = true;
             } catch (Throwable t) {
-                reflectNote = "反射失败：" + desc(t);
+                reflectNote = "清单反射失败：" + desc(t);
+            }
+            if (!manifestReadOk) {
+                r.status(ProbeUtil.NA).detail("无法读取 ApplicationInfo.appComponentFactory：" + reflectNote);
+                return r;
+            }
+            String runtimeName = null;
+            String runtimeNote;
+            try {
+                Class<?> atClass = Class.forName("android.app.ActivityThread");
+                Method cur = atClass.getDeclaredMethod("currentActivityThread");
+                cur.setAccessible(true);
+                Object thread = cur.invoke(null);
+                if (thread == null) throw new IllegalStateException("currentActivityThread=null");
+                Field mbaF = atClass.getDeclaredField("mBoundApplication");
+                mbaF.setAccessible(true);
+                Object ba = mbaF.get(thread);
+                if (ba == null) throw new IllegalStateException("mBoundApplication=null");
+                Field infoF = ba.getClass().getDeclaredField("info");
+                infoF.setAccessible(true);
+                Object loadedApk = infoF.get(ba);
+                if (loadedApk == null) throw new IllegalStateException("LoadedApk=null");
+                Object factory = null;
+                for (Class<?> k = loadedApk.getClass(); k != null && k != Object.class && factory == null;
+                     k = k.getSuperclass()) {
+                    try {
+                        Field f = k.getDeclaredField("mAppComponentFactory");
+                        f.setAccessible(true);
+                        factory = f.get(loadedApk);
+                    } catch (NoSuchFieldException ignored) {
+                    }
+                }
+                if (factory == null) {
+                    try {
+                        Method getF = loadedApk.getClass().getMethod("getAppFactory");
+                        getF.setAccessible(true);
+                        factory = getF.invoke(loadedApk);
+                    } catch (Throwable ignored) {
+                    }
+                }
+                if (factory != null) runtimeName = factory.getClass().getName();
+                runtimeNote = runtimeName == null ? "运行时工厂=null（无法判定，仅按清单检查）"
+                        : "运行时工厂=" + runtimeName;
+            } catch (Throwable t) {
+                runtimeNote = "运行时工厂反射不可用（不据此判异常）：" + desc(t);
             }
             String shown = (declared == null || declared.trim().isEmpty()) ? "（空）" : declared.trim();
-            String runtime = (declared == null || declared.trim().isEmpty())
-                    ? "默认" : declared.trim();
-            String lower = declared == null ? "" : declared.toLowerCase(Locale.US);
+            String runtime = runtimeName != null ? runtimeName
+                    : (shown.equals("（空）") ? "默认" : shown);
+            String lowerDeclared = declared == null ? "" : declared.toLowerCase(Locale.US);
+            String lowerRuntime = runtimeName == null ? "" : runtimeName.toLowerCase(Locale.US);
             String hit = null;
-            if (!lower.isEmpty()) {
-                for (String b : BLACKLIST) {
-                    if (lower.contains(b)) {
-                        hit = b;
-                        break;
-                    }
+            for (String b : BLACKLIST) {
+                if ((!lowerDeclared.isEmpty() && lowerDeclared.contains(b))
+                        || (!lowerRuntime.isEmpty() && lowerRuntime.contains(b))) {
+                    hit = b;
+                    break;
+                }
+            }
+            boolean mismatch = false;
+            if (runtimeName != null) {
+                if (declared == null || declared.trim().isEmpty()) {
+                    // 清单为空时系统应使用默认工厂 android.app.AppComponentFactory。
+                    mismatch = !"android.app.AppComponentFactory".equals(runtimeName);
+                } else {
+                    mismatch = !declared.trim().equals(runtimeName);
                 }
             }
             r.value("清单：" + shown + "\n运行时：" + runtime);
-            if (hit != null) {
+            if (hit != null || mismatch) {
                 r.status(ProbeUtil.MISMATCH);
-                r.detail("命中黑名单桩类特征：" + hit + "（清单值 " + declared + "）\n" + reflectNote);
+                StringBuilder d = new StringBuilder();
+                if (hit != null) d.append("命中黑名单桩类特征：").append(hit).append('\n');
+                if (mismatch) d.append("清单与运行时 AppComponentFactory 不一致：")
+                        .append(shown).append(" vs ").append(runtime).append('\n');
+                d.append(reflectNote).append('\n').append(runtimeNote);
+                r.detail(d.toString().trim());
             } else {
                 r.status(ProbeUtil.OK);
-                r.detail("未命中黑名单桩类特征\n" + reflectNote);
+                r.detail("未命中黑名单桩类特征\n" + reflectNote + "\n" + runtimeNote);
             }
         } catch (Throwable t) {
             r.status(ProbeUtil.ERR).detail("异常：" + desc(t));
@@ -587,9 +680,16 @@ public final class EnvChecks {
                 }
                 if (p == null) p = "";
                 paths.add(p);
+                String apkDir = "";
+                if (sourceDir != null && !sourceDir.isEmpty()) {
+                    File parent = new File(sourceDir).getParentFile();
+                    if (parent != null) apkDir = parent.getAbsolutePath();
+                }
+                boolean inOwnApkDir = !apkDir.isEmpty() && p.startsWith(apkDir + "/")
+                        && (p.endsWith("/base.apk") || p.contains("/split_"));
+                // 只放行本包安装目录下的 base/split，不能放行任意路径的 base.apk 或 split_。
                 boolean white = p.equals(sourceDir)
-                        || p.endsWith("/base.apk")
-                        || p.contains("/split_")
+                        || inOwnApkDir
                         || p.startsWith("/system/")
                         || p.startsWith("/apex/")
                         || p.startsWith("/data/dalvik-cache/");
@@ -799,6 +899,13 @@ public final class EnvChecks {
 
     // ───────────────────── 22：PMS 动态代理检测 ─────────────────────
 
+    private static boolean isNativeBinder(Object b) {
+        if (b == null) return false;
+        Class<?> bc = b.getClass();
+        return bc == android.os.Binder.class
+                || "android.os.BinderProxy".equals(bc.getName());
+    }
+
     private static int judgePmsObject(Object pm, String[] reason) {
         if (pm == null) {
             reason[0] = "值为 null";
@@ -818,24 +925,42 @@ public final class EnvChecks {
                     + "，加载器=" + loaderDesc(cl);
             return 0;
         }
-        // 强检测：外层类正常也可能是被换了内部 IBinder（SRPatch FakeIBinder / mRemote 包装）
+        boolean checked = false;
+        // 强检测：外层类正常也可能是被换了内部 IBinder（SRPatch FakeIBinder / mRemote 包装）。
+        // 字段反射被 hidden API 拦住时不能静默当正常，下面用公开的 asBinder() 兜底。
         for (Class<?> k = c; k != null && k != Object.class; k = k.getSuperclass()) {
             try {
                 for (Field f : k.getDeclaredFields()) {
-                    if (f.getType() != android.os.IBinder.class) continue;
+                    if (!android.os.IBinder.class.isAssignableFrom(f.getType())) continue;
                     f.setAccessible(true);
                     Object v = f.get(pm);
+                    checked = true;
                     if (v == null) continue;
-                    String vn = v.getClass().getName();
-                    if (!"android.os.BinderProxy".equals(vn)
-                            && !"android.os.Binder".equals(vn)) {
+                    if (!isNativeBinder(v)) {
                         reason[0] = "内部 IBinder 字段 " + f.getName() + " 被替换为 "
-                                + vn + "（非 BinderProxy）";
+                                + v.getClass().getName() + "（非 BinderProxy）";
                         return 0;
                     }
                 }
             } catch (Throwable ignored) {
+                // 字段访问被拦，继续尝试 asBinder()
             }
+        }
+        try {
+            if (pm instanceof android.os.IInterface) {
+                android.os.IBinder b = ((android.os.IInterface) pm).asBinder();
+                checked = true;
+                if (b != null && !isNativeBinder(b)) {
+                    reason[0] = "asBinder() 返回 " + b.getClass().getName()
+                            + "（非原生 BinderProxy/Binder）";
+                    return 0;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        if (!checked) {
+            reason[0] = "无法检查内部 IBinder（字段与 asBinder 均不可用）";
+            return -1;
         }
         reason[0] = "非代理 " + c.getName() + "，加载器=" + loaderDesc(cl);
         return 1;
@@ -930,10 +1055,18 @@ public final class EnvChecks {
             detailLines.add("C 通道（PackageInfo.CREATOR）："
                     + (cBad ? "异常" : "正常") + " — " + cMsg);
 
-            boolean ok = abnormal == 0;
-            r.status(ok ? ProbeUtil.OK : ProbeUtil.MISMATCH);
-            r.value(ok ? "PMS 未被动态代理（3 路正常）"
-                    : "PMS 疑似被动态代理（" + abnormal + " 路异常）");
+            if (abnormal > 0) {
+                r.status(ProbeUtil.MISMATCH);
+                r.value("PMS 疑似被动态代理（" + abnormal + " 路异常）");
+            } else if (normal == 0) {
+                // 三路都测不了不能算通过，否则 hidden API 被拦的机型上会假绿。
+                r.status(ProbeUtil.NA);
+                r.value("PMS 动态代理无法判定（0 路正常 / " + skipped + " 路跳过）");
+            } else {
+                r.status(ProbeUtil.OK);
+                r.value("PMS 未被动态代理（正常 " + normal + " 路"
+                        + (skipped > 0 ? " / 跳过 " + skipped + " 路" : "") + "）");
+            }
             r.detail(join(detailLines, "\n")
                     + "\n统计：正常 " + normal + " 路 / 异常 " + abnormal + " 路 / 跳过 " + skipped + " 路");
         } catch (Throwable t) {
@@ -988,18 +1121,23 @@ public final class EnvChecks {
 
             // (4) Parcel.class 声明字段数
             String c4;
+            boolean c4Bad = false;
             try {
                 Field[] fs = Parcel.class.getDeclaredFields();
                 List<String> names = new ArrayList<>();
                 for (Field f : fs) names.add(f.getName());
                 c4 = "声明字段 " + fs.length + " 个：" + join(names, ",")
                         + (fs.length == 2 ? " ✓" : "（非预期 2）");
+                c4Bad = fs.length != 2;
             } catch (Throwable t) {
                 c4 = "反射失败：" + desc(t);
+                c4Bad = true;
             }
 
-            r.status(c3Bad ? ProbeUtil.MISMATCH : ProbeUtil.OK);
-            r.value(c3Bad ? "hidden API / 去签 API 异常（1/3 路命中）"
+            int anomalies = (c3Bad ? 1 : 0) + (c4Bad ? 1 : 0);
+            r.status(anomalies > 0 ? ProbeUtil.MISMATCH : ProbeUtil.OK);
+            r.value(anomalies > 0
+                    ? "hidden API / 去签 API 异常（" + anomalies + " 项命中）"
                     : "hidden API 正常 · API 未替换 · Parcel 正常");
             r.detail("1) ApplicationInfo.appComponentFactory：" + c1
                     + "\n2) VMRuntime.setHiddenApiExemptions：" + c2

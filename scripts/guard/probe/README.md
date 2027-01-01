@@ -6,7 +6,7 @@
 > **给 AI / 新接手者（先看这里）**：
 > - 本目录是**通用 23 项探针模块**（不是 `scripts/guard/src` 的加固 C 探针）；
 > - 每项「探针在干嘛 × 去签名校验怎么绕 × 还剩什么缺口」见
->   `docs/技术专题/23项探针与去签名校验对照.md`（最新基线 21 通过 / 2 异常）；
+>   `docs/技术专题/23项探针与去签名校验对照.md`（原包 23/0；本机去校验包同证书签名 21/2：`#14/#22`，重签证书 20/3：`#5/#14/#22`）；
 > - 真机测试壳（UI + 23 项列表 + 弹窗详情 + 复制报告）：`tests/harness/`，
 >   构建：`bash scripts/guard/probe/build-probe-apk.sh`（或看 `Download/probe-harness_ui_v3.apk`）；
 > - 最近加强的检测（2026-12-31）：
@@ -18,6 +18,17 @@
 >   - #5 `ProcessChecks.run5` 调 `AttestVerify.verify`：严格解析 KeyDescription，要求 TEE/StrongBox（Software 判失败）、随机 challenge 一致、包名一致、原证书 SHA-256 在 signatureDigests 中、证书链逐级验签并锚定内嵌 Google 根；
 >   - #15 `SignChecks.run15` 调 `ProbeJarVerify.verify`：`JarFile(verify=true)` 真验 v1 JAR 签名并逐条目核对期望证书指纹，同时要求 v1/v2/v3 证书均匹配 expectedFp；
 >   - 宿主测试 `tests/test-probe-strength.py`（含 `--self-mutation`），已接入 CI。
+> - 2027-01-01 分发稳定性优化：
+>   - #22 字段反射失败改用 `asBinder()` 兜底；三路全跳过返回 `NA`，不再假绿；
+>   - #10 LoadedApk 反射失败返回 `NA`（不再误报 MISMATCH）；放行 `androidx.`/`io.flutter.` 等已知库基类；
+>   - #11 增加运行时 `LoadedApk.mAppComponentFactory` 与清单值比对；
+>   - #12 只放行本包安装目录下的 base/split，不再放行任意路径 `base.apk`；
+>   - #23 Parcel 字段异常参与判定；
+>   - #3 改为流式 SHA-256 对比（不整包读内存），对比不可用返回 `NA`；
+>   - #7 支持 SHA-1/SHA-256/SHA-384/SHA-512/MD5 与 MANIFEST 折行；
+>   - #4/#17 隔离服务超时 4s → 8s；
+>   - `build-probe-apk.sh` 支持从 `ANDROID_HOME`/`ANDROID_SDK_ROOT`/`PATH` 查找工具；
+>   - 源码稳定性回归 `tests/test-probe-stability.py`（含 `--self-mutation`）已接入 CI。
 
 ## 23 项检查
 
@@ -53,6 +64,7 @@ scripts/guard/probe/
 ├── build-probe.sh                javac → d8 → out/probe.dex
 ├── tests/test-probe-build.sh     宿主断言：23 标题 / 23 个 runX / 类齐全
 ├── tests/test-probe-strength.py  #5/#15 宿主行为测试 + 自变异
+├── tests/test-probe-stability.py 分发稳定性源码接线断言 + 自变异
 └── README.md
 ```
 

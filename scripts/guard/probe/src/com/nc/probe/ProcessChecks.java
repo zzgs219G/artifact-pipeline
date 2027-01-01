@@ -995,7 +995,8 @@ public final class ProcessChecks {
                     conn, Context.BIND_AUTO_CREATE);
             bound = true;
             if (!ok) throw new IllegalStateException("bindService 返回 false");
-            IBinder binder = conn.await(4000L);
+            // 慢机 / hook 环境下 4s 会频繁 NA（MT IO kill 实测两项 4s 超时），放宽到 8s。
+            IBinder binder = conn.await(8000L);
             binder.transact(code, data, reply, 0);
             reply.readException();
             return reply.readString();

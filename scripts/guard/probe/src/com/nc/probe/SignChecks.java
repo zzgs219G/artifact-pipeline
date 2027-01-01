@@ -9,6 +9,7 @@ import android.os.Build;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.InputStream;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -101,15 +102,16 @@ public final class SignChecks {
 
             // 强检测：用子进程 sh 环境变量传路径读真实安装包（cmdline 不含路径，
             // 绕过 native exec argv 重写 / IO 重定向），与当前进程读到的字节比对。
-            byte[] viaProc = readBytesViaSubprocess(path);
-            byte[] viaSelf = readBytesSelf(path);
-            if (viaProc != null && viaSelf != null
-                    && !java.util.Arrays.equals(ProbeUtil.sha256(viaProc), ProbeUtil.sha256(viaSelf))) {
+            // 两边都流式算 SHA-256，不把整个 APK 读进内存（大包不会 OOM）。
+            StreamDigest viaProc = digestViaSubprocess(path);
+            StreamDigest viaSelf = digestSelf(path);
+            boolean ioUntested = viaProc == null || viaSelf == null;
+            if (!ioUntested && !viaSelf.sha256.equals(viaProc.sha256)) {
                 r.status(ProbeUtil.MISMATCH)
                         .value("v1: " + fpOrDash(c.v1) + "\nv2: " + fpOrDash(c.v2)
                                 + "\nv3: " + fpOrDash(c.v3))
                         .detail("IO 重定向/替换检测：进程内读取与真实 base.apk 字节不一致 ✗\n"
-                                + "self=" + viaSelf.length + " B subprocess=" + viaProc.length + " B\n路径：" + path);
+                                + "self=" + viaSelf.bytes + " B subprocess=" + viaProc.bytes + " B\n路径：" + path);
                 return r;
             }
 
@@ -143,8 +145,15 @@ public final class SignChecks {
             detail.append("路径：").append(path).append('\n');
             detail.append("签名比对：").append(match ? "一致 ✓" : "不一致 ✗").append('\n');
             detail.append(v1Chain).append(v1Bad ? "（条目摘要异常 ✗）" : "");
+            detail.append("\nIO 字节对比：").append(ioUntested
+                    ? "不可用（self=" + (viaSelf == null ? "null" : viaSelf.bytes + " B")
+                            + " subprocess=" + (viaProc == null ? "null" : viaProc.bytes + " B") + "）"
+                    : "一致 ✓");
             if (!errText.isEmpty()) detail.append('\n').append(errText);
             boolean ok = match && !v1Bad;
+            if (ok && ioUntested) {
+                return r.status(ProbeUtil.NA).detail(detail.toString());
+            }
             return r.status(ok ? ProbeUtil.OK : ProbeUtil.MISMATCH)
                     .detail(detail.toString());
         } catch (Throwable t) {
@@ -180,15 +189,16 @@ public final class SignChecks {
         }
     }
 
-    private static byte[] readBytesSelf(String path) {
+    private static final class StreamDigest {
+        String sha256;
+        long bytes;
+    }
+
+    private static StreamDigest digestSelf(String path) {
         java.io.FileInputStream in = null;
         try {
             in = new java.io.FileInputStream(path);
-            ByteArrayOutputStream bos = new ByteArrayOutputStream();
-            byte[] b = new byte[8192];
-            int n;
-            while ((n = in.read(b)) > 0) bos.write(b, 0, n);
-            return bos.toByteArray();
+            return digestStream(in);
         } catch (Throwable t) {
             return null;
         } finally {
@@ -196,66 +206,42 @@ public final class SignChecks {
         }
     }
 
-    private static byte[] readBytesViaSubprocess(String path) {
+    private static StreamDigest digestViaSubprocess(String path) {
         Process p = null;
         try {
             ProcessBuilder pb = new ProcessBuilder("sh", "-c", "cat \"$NC_SRC\"", "sh")
                     .redirectErrorStream(false);
             pb.environment().put("NC_SRC", path);
             p = pb.start();
-            ByteArrayOutputStream bos = new ByteArrayOutputStream();
-            java.io.InputStream in = p.getInputStream();
-            byte[] b = new byte[8192];
-            int n;
-            while ((n = in.read(b)) > 0) bos.write(b, 0, n);
-            in.close();
+            StreamDigest d = digestStream(p.getInputStream());
             int rc = p.waitFor();
             p.destroy();
             if (rc != 0) return null;
-            return bos.toByteArray();
+            return d;
         } catch (Throwable t) {
             if (p != null) try { p.destroy(); } catch (Throwable ignored) {}
             return null;
         }
     }
 
+    private static StreamDigest digestStream(InputStream in) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        byte[] b = new byte[8192];
+        long total = 0;
+        int n;
+        while ((n = in.read(b)) > 0) {
+            md.update(b, 0, n);
+            total += n;
+        }
+        StreamDigest d = new StreamDigest();
+        d.sha256 = ProbeUtil.hex(md.digest());
+        d.bytes = total;
+        return d;
+    }
+
     /** 独立复扫一遍以列出异常条目名（计数仍以 ProbeUtil.verifyV1Manifest 为准）。 */
     private static List<String> collectBadManifestNames(String apkPath) {
-        List<String> bad = new ArrayList<>();
-        ZipFile zf = null;
-        try {
-            zf = new ZipFile(apkPath);
-            ZipEntry mf = zf.getEntry("META-INF/MANIFEST.MF");
-            if (mf == null) return bad;
-            InputStream in = zf.getInputStream(mf);
-            byte[] all = ProbeUtil.readAll(in);
-            String text = new String(all, "UTF-8");
-            String name = null;
-            for (String line : text.split("\r?\n")) {
-                if (line.startsWith("Name: ")) {
-                    name = line.substring(6).trim();
-                } else if (line.startsWith("SHA-256-Digest: ") && name != null) {
-                    String expected = line.substring(16).trim();
-                    ZipEntry e = zf.getEntry(name);
-                    if (e == null) continue;
-                    byte[] d = ProbeUtil.readAll(zf.getInputStream(e));
-                    String actual = android.util.Base64.encodeToString(
-                            ProbeUtil.sha256(d), android.util.Base64.NO_WRAP);
-                    if (!actual.equals(expected) && !bad.contains(name)) {
-                        bad.add(name);
-                    }
-                }
-            }
-        } catch (Throwable ignored) {
-        } finally {
-            if (zf != null) {
-                try {
-                    zf.close();
-                } catch (Throwable ignored) {
-                }
-            }
-        }
-        return bad;
+        return ProbeUtil.v1ManifestBadNames(apkPath);
     }
 
     private static String joinNames(List<String> names) {

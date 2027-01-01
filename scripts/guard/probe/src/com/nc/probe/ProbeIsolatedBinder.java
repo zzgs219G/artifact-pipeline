@@ -178,7 +178,7 @@ public final class ProbeIsolatedBinder extends Binder {
         return out;
     }
 
-    /** 隔离服务绑定时使用的 ServiceConnection（4 秒超时）。 */
+    /** 隔离服务绑定时使用的 ServiceConnection（8 秒超时）。 */
     public static final class Bind implements ServiceConnection {
         private final CountDownLatch latch = new CountDownLatch(1);
         public volatile IBinder binder;

@@ -359,8 +359,55 @@ public final class ProbeUtil {
         }
     }
 
-    /** 校验 v1 MANIFEST.MF 条目摘要，返回 {checked, bad}。 */
+    private static String digestAlgorithm(String alg) {
+        if (alg == null) return null;
+        String u = alg.trim().toUpperCase(Locale.US).replace('_', '-');
+        if (u.equals("SHA-256") || u.equals("SHA256")) return "SHA-256";
+        if (u.equals("SHA-1") || u.equals("SHA1")) return "SHA-1";
+        if (u.equals("SHA-512") || u.equals("SHA512")) return "SHA-512";
+        if (u.equals("SHA-384") || u.equals("SHA384")) return "SHA-384";
+        if (u.equals("MD5")) return "MD5";
+        return null;
+    }
+
+    private static List<String> unfoldLines(String text) {
+        List<String> out = new ArrayList<>();
+        for (String raw : text.split("\r?\n")) {
+            if (raw.startsWith(" ") && !out.isEmpty()) {
+                int last = out.size() - 1;
+                out.set(last, out.get(last) + raw.substring(1));
+            } else {
+                out.add(raw);
+            }
+        }
+        return out;
+    }
+
+    private static String digestEntry(ZipFile zf, ZipEntry e, String jca) throws Exception {
+        MessageDigest md = MessageDigest.getInstance(jca);
+        InputStream in = zf.getInputStream(e);
+        try {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) md.update(buf, 0, n);
+        } finally {
+            try { in.close(); } catch (Throwable ignored) {}
+        }
+        return android.util.Base64.encodeToString(md.digest(), android.util.Base64.NO_WRAP);
+    }
+
+    /** 校验 v1 MANIFEST.MF 条目摘要，返回 {checked, bad}；支持 SHA-1/SHA-256/SHA-384/SHA-512/MD5。 */
     public static int[] verifyV1Manifest(String apkPath) {
+        return verifyV1Manifest(apkPath, null);
+    }
+
+    public static List<String> v1ManifestBadNames(String apkPath) {
+        List<String> bad = new ArrayList<>();
+        verifyV1Manifest(apkPath, bad);
+        return bad;
+    }
+
+    private static int[] verifyV1Manifest(String apkPath, List<String> badOut) {
         int checked = 0;
         int bad = 0;
         try {
@@ -372,17 +419,24 @@ public final class ProbeUtil {
                 byte[] all = readAll(in);
                 String text = new String(all, "UTF-8");
                 String name = null;
-                for (String line : text.split("\r?\n")) {
+                for (String line : unfoldLines(text)) {
                     if (line.startsWith("Name: ")) {
                         name = line.substring(6).trim();
-                    } else if (line.startsWith("SHA-256-Digest: ") && name != null) {
-                        String expected = line.substring(16).trim();
-                        ZipEntry e = zf.getEntry(name);
-                        if (e == null) continue;
-                        byte[] d = readAll(zf.getInputStream(e));
-                        String actual = android.util.Base64.encodeToString(sha256(d), 2);
-                        checked++;
-                        if (!actual.equals(expected)) bad++;
+                        continue;
+                    }
+                    if (name == null) continue;
+                    int di = line.indexOf("-Digest: ");
+                    if (di <= 0) continue;
+                    String jca = digestAlgorithm(line.substring(0, di));
+                    if (jca == null) continue;
+                    String expected = line.substring(di + 9).trim();
+                    ZipEntry e = zf.getEntry(name);
+                    if (e == null) continue;
+                    String actual = digestEntry(zf, e, jca);
+                    checked++;
+                    if (!actual.equals(expected)) {
+                        bad++;
+                        if (badOut != null && !badOut.contains(name)) badOut.add(name);
                     }
                 }
             } finally {
