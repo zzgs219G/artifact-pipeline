@@ -910,12 +910,13 @@ jobs:
       # 2026-12-31：Key Attestation host 行为测试（含防误杀与防假绿 P0-1 用例）。
       # 此前 attest 零 CI 覆盖，防误杀分支被改坏也全绿（AI审核 #4 变异实测）。
       # 不挂 skip 分支：缺依赖直接红。
-      - name: Key Attestation 行为测试（验链/防误杀/防P0-1假绿 + entry 杀与放行编排）
+      - name: Key Attestation 行为测试（验链/防误杀/防P0-1假绿 + entry 编排 + retry 退避）
         if: steps.scope.outputs.code == 'true'
         run: |
           bash scripts/guard/attest/tests/test-attest-verify.sh
           python3 scripts/guard/attest/tests/test-attest-falsekill.py
           python3 scripts/guard/attest/tests/test-attest-entry-host.py
+          python3 scripts/guard/attest/tests/test-attest-retry-host.py
           python3 scripts/guard/attest/tests/test-aidl-manual-patches.py
 
       # 2026-12-17 加：被引用的 `AGENTS.md §N` 必须真的存在。

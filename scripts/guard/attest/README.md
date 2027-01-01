@@ -17,9 +17,21 @@ Android Key Attestation：
    `docs/技术专题/AI接手文档-2027-01-01.md`）。无 TEE/无 keystore2
    （Android < 12）返回 NA 降级。
 
+## 重试与降级（M5，2027-01-01）
+
+- 仅对瞬态错误在**后台 attest 线程**内重试：`ResponseCode` 22/24/25/27（RKP 池临时空/AAID 临时失败）
+  与 Binder `EX_TRANSACTION_FAILED` 的 `STATUS_DEAD_OBJECT` / `STATUS_TIMED_OUT`。
+  每次重试重新 `checkService`/`fromBinder`/`getSecurityLevel`（keystore2 重启后旧代理已死）。
+- 退避 200ms/500ms，最多 3 次尝试（首次 + 2 次重试），总预算 1400ms（<1.5s），
+  预算不足立即停止；`23/26`（需系统升级/永久不可 provisioning）明确归 NA 不重试。
+- 其余服务/解析错误仍归 ERR 不杀（防误杀）；只有证书字段校验判 TAMPER 才杀。
+- **残余风险**：能 hook 本进程 Binder/seccomp 的攻击者仍可让本模块降级（fail-open），
+  本模块不因此改回全杀。
+
 ## 目录
 
 - `src/attest_keystore2.cpp/.h` — C++ keystore2 客户端
+- `src/attest_retry.c/.h` — 瞬态错误短退避策略（宿主可注入时钟）
 - `src/attest_verify.c/.h` — ASN.1/X.509 解析 + mbedTLS 验链
 - `src/attest_entry.c` — constructor 编排 + 随机 challenge + fail-closed
 - `aidl/` / `aidl_gen/` — AOSP keystore2 + keymint AIDL 源/生成头

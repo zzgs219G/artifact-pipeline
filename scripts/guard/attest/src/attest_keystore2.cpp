@@ -1,4 +1,5 @@
 #include "attest_keystore2.h"
+#include "attest_retry.h"
 
 #include <aidl/android/hardware/security/keymint/Algorithm.h>
 #include <aidl/android/hardware/security/keymint/Digest.h>
@@ -65,6 +66,19 @@ static void fmt_status(const ndk::ScopedAStatus& st, const char* what,
                  static_cast<int>(st.getExceptionCode()),
                  static_cast<int>(st.getStatus()));
     }
+}
+
+static bool status_retryable(const ndk::ScopedAStatus& st) {
+    return nc_attest_retry_is_retryable(
+            static_cast<int>(st.getExceptionCode()),
+            static_cast<int>(st.getStatus()),
+            static_cast<int>(st.getServiceSpecificError())) != 0;
+}
+
+static bool status_permanent_na(const ndk::ScopedAStatus& st) {
+    return nc_attest_retry_is_permanent_na(
+            static_cast<int>(st.getExceptionCode()),
+            static_cast<int>(st.getServiceSpecificError())) != 0;
 }
 
 static int der_cert_total(const uint8_t* p, size_t remain, size_t* total) {
@@ -189,26 +203,6 @@ int nc_attest_keystore2_generate(const char* package_name,
         snprintf(reason, reason_len, "libbinder_ndk unavailable");
         return kUnsupported; /* 平台不支持 → NA */
     }
-    ndk::SpAIBinder binder(
-            waitForService("android.system.keystore2.IKeystoreService/default"));
-    if (binder.get() == nullptr) {
-        snprintf(reason, reason_len, "keystore2 service unavailable");
-        return kUnsupported;
-    }
-    std::shared_ptr<ks2::IKeystoreService> ks =
-            ks2::IKeystoreService::fromBinder(binder);
-    if (!ks) {
-        snprintf(reason, reason_len, "keystore2 fromBinder failed");
-        return kServiceFailed; /* 有服务但绑定失败：不允许降级 */
-    }
-
-    std::shared_ptr<ks2::IKeystoreSecurityLevel> sec;
-    ndk::ScopedAStatus st =
-            ks->getSecurityLevel(km::SecurityLevel::TRUSTED_ENVIRONMENT, &sec);
-    if (!st.isOk() || !sec) {
-        fmt_status(st, "getSecurityLevel", reason, reason_len);
-        return kServiceFailed;
-    }
 
     /* 小池固定 alias（8 槽，按 pid 选槽）：原先按 challenge 随机 6 字节生成，
      * 进程若在 generateKey 后、deleteKey 前退出会持久残留孤儿 key（Domain::APP
@@ -222,9 +216,6 @@ int nc_attest_keystore2_generate(const char* package_name,
     key.nspace = static_cast<int64_t>(uid);
     key.alias = std::string(alias);
     key.blob = std::nullopt;
-
-    /* 先清同槽旧 key（上次异常退出残留 / 重试），失败忽略 */
-    (void) ks->deleteKey(key);
 
     std::vector<uint8_t> chal(challenge, challenge + challenge_len);
     std::vector<km::KeyParameter> params;
@@ -245,58 +236,118 @@ int nc_attest_keystore2_generate(const char* package_name,
     params.push_back(make_param(km::Tag::ATTESTATION_CHALLENGE,
             km::KeyParameterValue::make<km::KeyParameterValue::blob>(chal)));
 
-    ks2::KeyMetadata md;
-    st = sec->generateKey(key, std::nullopt, params, 0, {}, &md);
-    bool generated = st.isOk();
-    if (!generated) {
-        fmt_status(st, "generateKey", reason, reason_len);
-        /* 可能残留半成品 alias，尽力删一次 */
+    /* 瞬态失败重试：keystore2 崩溃重启（DEAD_OBJECT）/ 偶发超时 / RKP 池
+     * 临时空（22/24/25/27）时在**后台线程**内短退避重试（200ms/500ms，
+     * 总预算 1400ms < 1.5s）。每次重试重新 checkService/fromBinder/
+     * getSecurityLevel，DEAD_OBJECT 后旧 binder 代理已死，必须换新代理。 */
+    nc_attest_retry_t retry;
+    nc_attest_retry_init(&retry);
+
+    for (int attempt = 0; attempt < NC_ATTEST_RETRY_MAX_ATTEMPTS; attempt++) {
+        if (reason && reason_len) reason[0] = '\0';
+        ndk::SpAIBinder binder(
+                waitForService("android.system.keystore2.IKeystoreService/default"));
+        if (binder.get() == nullptr) {
+            snprintf(reason, reason_len, "keystore2 service unavailable");
+            if (attempt + 1 < NC_ATTEST_RETRY_MAX_ATTEMPTS
+                && nc_attest_retry_backoff(&retry, attempt)) {
+                continue;
+            }
+            return kUnsupported; /* 服务始终不可用 → NA（旧系统/无 keystore2） */
+        }
+        std::shared_ptr<ks2::IKeystoreService> ks =
+                ks2::IKeystoreService::fromBinder(binder);
+        if (!ks) {
+            snprintf(reason, reason_len, "keystore2 fromBinder failed");
+            return kServiceFailed; /* 有服务但绑定失败：不允许降级 */
+        }
+
+        std::shared_ptr<ks2::IKeystoreSecurityLevel> sec;
+        ndk::ScopedAStatus st =
+                ks->getSecurityLevel(km::SecurityLevel::TRUSTED_ENVIRONMENT, &sec);
+        if (!st.isOk() || !sec) {
+            fmt_status(st, "getSecurityLevel", reason, reason_len);
+            if (status_permanent_na(st)) return kUnsupported;
+            if (status_retryable(st)
+                && attempt + 1 < NC_ATTEST_RETRY_MAX_ATTEMPTS
+                && nc_attest_retry_backoff(&retry, attempt)) {
+                continue;
+            }
+            return kServiceFailed;
+        }
+
+        /* 先清同槽旧 key（上次异常退出残留 / 重试），失败忽略 */
         (void) ks->deleteKey(key);
-        return kServiceFailed;
-    }
 
-    std::optional<std::vector<uint8_t>> leaf = md.certificate;
-    std::optional<std::vector<uint8_t>> rest = md.certificateChain;
-    /* 某些 OEM 的 generateKey 响应只带 leaf（或缺链），需 getKeyEntry 补全；
-     * 只要 leaf 或 rest 任一缺失就回退一次。 */
-    if (!leaf || leaf->empty() || !rest || rest->empty()) {
-        ks2::KeyEntryResponse entry;
-        ndk::ScopedAStatus est = ks->getKeyEntry(key, &entry);
-        if (!est.isOk()) fmt_status(est, "getKeyEntry", reason, reason_len);
-        if (est.isOk()) {
-            /* 只补缺失字段，不用回退结果无条件覆盖 generateKey 已给的好链 */
-            if ((!leaf || leaf->empty())
-                && entry.metadata.certificate && !entry.metadata.certificate->empty()) {
-                leaf = entry.metadata.certificate;
+        ks2::KeyMetadata md;
+        st = sec->generateKey(key, std::nullopt, params, 0, {}, &md);
+        if (!st.isOk()) {
+            fmt_status(st, "generateKey", reason, reason_len);
+            /* 可能残留半成品 alias，尽力删一次 */
+            (void) ks->deleteKey(key);
+            if (status_permanent_na(st)) return kUnsupported;
+            if (status_retryable(st)
+                && attempt + 1 < NC_ATTEST_RETRY_MAX_ATTEMPTS
+                && nc_attest_retry_backoff(&retry, attempt)) {
+                continue;
             }
-            if ((!rest || rest->empty())
-                && entry.metadata.certificateChain && !entry.metadata.certificateChain->empty()) {
-                rest = entry.metadata.certificateChain;
+            return kServiceFailed;
+        }
+
+        std::optional<std::vector<uint8_t>> leaf = md.certificate;
+        std::optional<std::vector<uint8_t>> rest = md.certificateChain;
+        /* 某些 OEM 的 generateKey 响应只带 leaf（或缺链），需 getKeyEntry 补全；
+         * 只要 leaf 或 rest 任一缺失就回退一次。 */
+        if (!leaf || leaf->empty() || !rest || rest->empty()) {
+            ks2::KeyEntryResponse entry;
+            ndk::ScopedAStatus est = ks->getKeyEntry(key, &entry);
+            if (!est.isOk()) {
+                fmt_status(est, "getKeyEntry", reason, reason_len);
+                bool leaf_missing = (!leaf || leaf->empty());
+                if (leaf_missing && status_retryable(est)
+                    && attempt + 1 < NC_ATTEST_RETRY_MAX_ATTEMPTS
+                    && nc_attest_retry_backoff(&retry, attempt)) {
+                    (void) ks->deleteKey(key);
+                    continue;
+                }
+            }
+            if (est.isOk()) {
+                /* 只补缺失字段，不用回退结果无条件覆盖 generateKey 已给的好链 */
+                if ((!leaf || leaf->empty())
+                    && entry.metadata.certificate && !entry.metadata.certificate->empty()) {
+                    leaf = entry.metadata.certificate;
+                }
+                if ((!rest || rest->empty())
+                    && entry.metadata.certificateChain && !entry.metadata.certificateChain->empty()) {
+                    rest = entry.metadata.certificateChain;
+                }
             }
         }
-    }
 
-    int rc = kOk;
-    if (!leaf || leaf->empty()) {
-        snprintf(reason, reason_len, "keystore2 returned no certificate");
-        rc = kInternalError;
-    } else {
-        if (append_cert(leaf->data(), leaf->size(), out) != 0) {
-            snprintf(reason, reason_len, "oom cert leaf");
+        int rc = kOk;
+        if (!leaf || leaf->empty()) {
+            snprintf(reason, reason_len, "keystore2 returned no certificate");
             rc = kInternalError;
-        } else if (rest && !rest->empty()) {
-            if (append_cert_concat(*rest, out) != 0) {
-                snprintf(reason, reason_len, "invalid certificateChain DER");
+        } else {
+            if (append_cert(leaf->data(), leaf->size(), out) != 0) {
+                snprintf(reason, reason_len, "oom cert leaf");
                 rc = kInternalError;
+            } else if (rest && !rest->empty()) {
+                if (append_cert_concat(*rest, out) != 0) {
+                    snprintf(reason, reason_len, "invalid certificateChain DER");
+                    rc = kInternalError;
+                }
             }
         }
+
+        /* 用完即删临时 key alias */
+        (void) ks->deleteKey(key);
+
+        if (rc != 0) {
+            nc_attest_chain_free(out);
+        }
+        return rc;
     }
 
-    /* 用完即删临时 key alias */
-    (void) ks->deleteKey(key);
-
-    if (rc != 0) {
-        nc_attest_chain_free(out);
-    }
-    return rc;
+    return kServiceFailed; /* 循环必然在内部 return；防御性兜底 */
 }
