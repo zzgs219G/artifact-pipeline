@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # build.sh — 载荷编译链（两段式）
 #
-#   SigFix.java      → javac → d8 → baksmali → SigFix.smali      （进 App 的 dex）
-#   SigFixImpl.java  → javac → d8 → payload.dex                  （进 assets，运行时投放）
+#   SigFix.java / SigFixApp.java / SigFixAtomic.java → javac → d8 → boot.dex（进 App 的 classesN.dex）
+#   SigFixImpl.java                                  → javac → d8 → payload.dex（进 assets，运行时投放）
 #   usign_hook.c     → clang → libusign_{arm64,armv7}.so          （进 lib/{abi}/，
 #                                                                 shadowhook 静态链入）
 #
@@ -27,12 +27,11 @@
 #
 # 用法: build.sh [输出目录](默认 payload/)
 # 依赖: javac / tools/d8.jar($SIGFIX_D8) / android.jar($SIGFIX_ANDROID_JAR)
-#       / tools/apktool.jar
+# U3（2027-01-01）：CLI 已改为纯 dex/zip 装配，不再生成 smali，也不需要 apktool。
 set -euo pipefail
 
 _HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 _ROOT="$(dirname "$(dirname "$(dirname "$_HERE")")")"        # payload → uncheck → scripts → 仓库根
-APKTOOL="${_ROOT}/tools/apktool.jar"
 
 SRC_BOOT="$_HERE/src/com/nc/uncheck/SigFix.java"
 SRC_IMPL="$_HERE/src/com/nc/uncheck/SigFixImpl.java"
@@ -53,10 +52,7 @@ if [ -z "$ANDROID_JAR" ]; then
   done
 fi
 
-# 哨兵证书串。必须与 inject.py 的 SENTINEL 逐字一致。
-SENTINEL="NCSIGFIXSENTINELCERTB64PLACEHOLDER0000000000000000000000000000000"
-
-for f in "$SRC_BOOT" "$SRC_IMPL" "$APKTOOL" "$D8_JAR"; do
+for f in "$SRC_BOOT" "$SRC_IMPL" "$D8_JAR"; do
   [ -f "$f" ] || { echo "❌ 缺依赖: $f" >&2; exit 1; }
 done
 [ -n "$ANDROID_JAR" ] && [ -f "$ANDROID_JAR" ] \
@@ -108,7 +104,7 @@ for c in SigFix SigFixImpl; do
     || { echo "❌ javac 未产出 $c.class" >&2; exit 1; }
 done
 
-# ── 第一段：引导器 → SigFix.smali（进 App 的 dex）──────────────────────
+# ── 第一段：引导器 → boot.dex（进 App 的新 classesN.dex）──────────────────
 echo "==> d8 引导器 (min-api 21)"
 mkdir -p "$WORK/dex-boot"
 # 引导器组：SigFix（生命周期注入用）+ SigFixApp（Manifest 挂载用）。
@@ -126,25 +122,11 @@ echo "    引导器收 ${#BOOT_CLASSES[@]} 个 class"
 java -cp "$D8_JAR" com.android.tools.r8.D8 --release --min-api 21 \
      --output "$WORK/dex-boot" "${BOOT_CLASSES[@]}"
 [ -f "$WORK/dex-boot/classes.dex" ] || { echo "❌ 引导器 d8 失败" >&2; exit 1; }
-# 同时把编译好的引导器 dex 作为独立产物保留：
-# ApkForge 等消费者直接拿这份 dex 塞进目标 APK（不需要 smali / 不需要回编）。
-cp "$WORK/dex-boot/classes.dex" "$OUT_DIR/boot.dex"
-
-python3 - "$WORK" <<'PY'
-import sys, zipfile, os
-work = sys.argv[1]
-with zipfile.ZipFile(os.path.join(work, "boot.apk"), "w") as z:
-    z.write(os.path.join(work, "dex-boot", "classes.dex"), "classes.dex")
-PY
-java -jar "$APKTOOL" d -f -r --no-res -o "$WORK/boot_smali" "$WORK/boot.apk" >/dev/null 2>&1
-[ -d "$WORK/boot_smali/smali" ] || { echo "❌ 引导器 baksmali 失败" >&2; exit 1; }
-
 mkdir -p "$OUT_DIR"
-# 清掉旧 SigFix*.smali：类被删/改名后旧文件会残留并被注入器误收
+# 引导器 dex 直接作为独立产物保留：CLI U3 / jian_box 都把它追加为目标包的
+# 新 classesN.dex（不需要 smali / 不需要回编）。
+cp "$WORK/dex-boot/classes.dex" "$OUT_DIR/boot.dex"
 rm -f "$OUT_DIR"/SigFix*.smali
-for f in "$WORK/boot_smali/smali/com/nc/uncheck/"*.smali; do
-  cp "$f" "$OUT_DIR/$(basename "$f")"
-done
 
 # ── 第二段：实现类 → payload.dex（进 assets，运行时由 DexFile 加载）────
 echo "==> d8 实现类 (min-api 21)"
@@ -165,56 +147,39 @@ java -cp "$D8_JAR" com.android.tools.r8.D8 --release --min-api 21 \
 [ -f "$WORK/dex-impl/classes.dex" ] || { echo "❌ 实现类 d8 失败" >&2; exit 1; }
 cp "$WORK/dex-impl/classes.dex" "$OUT_DIR/payload.dex"
 
-# ── 修整 + 自检 ─────────────────────────────────────────────────────
-echo "==> 修整 smali + 自检"
-python3 - "$OUT_DIR" "$SENTINEL" <<'PY'
-import glob, os, re, sys
+# ── 自检 ─────────────────────────────────────────────────────────────
+echo "==> dex 自检"
+python3 - "$OUT_DIR" <<'PY'
+import os, sys
 
-out_dir, sentinel = sys.argv[1], sys.argv[2]
+out_dir = sys.argv[1]
+boot = os.path.join(out_dir, 'boot.dex')
+payload = os.path.join(out_dir, 'payload.dex')
+for p in (boot, payload):
+    if not os.path.isfile(p):
+        raise SystemExit(f'❌ 没有产出 {os.path.basename(p)}')
+    if open(p, 'rb').read(4) != b'dex\n':
+        raise SystemExit(f'❌ {os.path.basename(p)} magic 非法')
 
-def strip_debug(text):
-    text = re.sub(r'^[ \t]*\.line[ \t]+\d+[ \t]*$', '', text, flags=re.M)
-    text = re.sub(r'^[ \t]*\.source[ \t]+.*\n', '', text, flags=re.M)
-    return re.sub(r'\n{3,}', '\n\n', text)
-
-boot_files = sorted(glob.glob(os.path.join(out_dir, 'SigFix*.smali')))
-if not boot_files:
-    raise SystemExit('❌ 没有产出任何 SigFix*.smali')
-
-for p in boot_files:
-    base = os.path.basename(p)
-    # 先清理调试信息（.source 带原文件名），再检查残留 —— 顺序反了会把
-    # 还没清理的 ".source \"SigFix.java\"" 当成残留而误报。
-    t = strip_debug(open(p, encoding='utf-8').read())
-    if '.java' in t:
-        raise SystemExit(f'❌ {base} 残留源码痕迹: .java')
-    if base == 'SigFixApp.smali':
-        if 'class public Lcom/nc/uncheck/SigFixApp;' not in t.split('\n')[0] \
-                and '.class public Lcom/nc/uncheck/SigFixApp;' not in t:
-            pass   # 类声明行格式由 d8 决定，不强校验
-    if base == 'SigFix.smali':
-        if 'method public static install(Landroid/content/Context;)V' not in t:
-            raise SystemExit('❌ SigFix.smali 缺少 install(Landroid/content/Context;)V')
-    open(p, 'w', encoding='utf-8').write(t)
-    print(f'✅ {base}: {len(t.splitlines())} 行')
-
-# payload.dex 自检：必须是合法 dex，且含实现类
-dex = os.path.join(out_dir, 'payload.dex')
-if not os.path.isfile(dex):
-    raise SystemExit('❌ 没有产出 payload.dex')
-raw = open(dex, 'rb').read()
-if raw[:4] != b'dex\n':
-    raise SystemExit('❌ payload.dex magic 非法')
-if b'com/nc/uncheck/SigFixImpl' not in raw:
+braw = open(boot, 'rb').read()
+praw = open(payload, 'rb').read()
+if b'com/nc/uncheck/SigFixImpl' in braw or b'Lcom/nc/uncheck/SigFixImpl;' in braw:
+    raise SystemExit('❌ boot.dex 混入 SigFixImpl（两段必须严格分开）')
+if not (b'Lcom/nc/uncheck/SigFix;' in braw or b'com/nc/uncheck/SigFix;' in braw):
+    raise SystemExit('❌ boot.dex 里找不到 SigFix')
+if not (b'Lcom/nc/uncheck/SigFixApp;' in braw or b'com/nc/uncheck/SigFixApp;' in braw):
+    raise SystemExit('❌ boot.dex 里找不到 SigFixApp')
+if b'Lcom/nc/uncheck/SigFixImpl;' not in praw and b'com/nc/uncheck/SigFixImpl' not in praw:
     raise SystemExit('❌ payload.dex 里找不到 SigFixImpl')
-# 引导器绝不能出现在 payload.dex 里（否则说明两段混编，绕法失效）
-if b'com/nc/uncheck/SigFix;' in raw.replace(b'com/nc/uncheck/SigFixImpl', b''):
+if b'com/nc/uncheck/SigFix;' in praw.replace(b'com/nc/uncheck/SigFixImpl', b'') \
+        or b'Lcom/nc/uncheck/SigFix;' in praw:
     raise SystemExit(
         '❌ payload.dex 里混进了引导器 SigFix —— 两段必须严格分开，\n'
         '   否则实现类会退回应用域，BootClassLoader 绕法失效。')
-print(f'✅ payload.dex: {len(raw)} B，含 SigFixImpl，未混入引导器')
+print(f'✅ boot.dex: {len(braw)} B（SigFix + SigFixApp + SigFixAtomic）')
+print(f'✅ payload.dex: {len(praw)} B，含 SigFixImpl，未混入引导器')
 PY
 
 echo "==> 完成。产物目录: $OUT_DIR/"
-echo "    SigFix*.smali  → 注入进 App 的 dex（引导器）"
+echo "    boot.dex       → 追加为目标包的新 classesN.dex（引导器）"
 echo "    payload.dex    → 放进 assets/nc_sigfix/（BootClassLoader 加载）"

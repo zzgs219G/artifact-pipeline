@@ -283,8 +283,8 @@ def main():
     checks2 = [
         ("boot.dex 含 SigFixAtomic", "Lcom/nc/uncheck/SigFixAtomic;" in boot),
         ("payload.dex 不含 SigFixAtomic", "Lcom/nc/uncheck/SigFixAtomic;" not in payload),
-        ("SigFixAtomic.smali 已生成", os.path.isfile(
-            os.path.join(PAYLOAD, "SigFixAtomic.smali"))),
+        ("build.sh 引导器组含 SigFixAtomic", "SigFixAtomic.class" in open(
+            os.path.join(PAYLOAD, "build.sh"), encoding="utf-8").read()),
     ]
     for name, cond in checks2:
         print(f"  {'✅' if cond else '❌'} {name}")

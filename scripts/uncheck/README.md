@@ -18,8 +18,8 @@ ApkForge → 选 APK → 开始处理（约 3 秒，纯本地）→ 自己签名
 | | ApkForge（推荐） | 本目录（Python） |
 |---|---|---|
 | 形态 | 手机 App，点按钮 | shell / Python 脚本 |
-| 运行环境 | 任意 Android | Termux（需 java + apktool） |
-| 速度 | 约 3 秒 | 约 10~15 秒（apktool 解包占大头） |
+| 运行环境 | 任意 Android | Termux / Linux（需 Python3 + zipalign） |
+| 速度 | 约 3 秒 | 秒级（U3 后纯 zip 装配，无 apktool 解包） |
 | 载荷 | 从 json 仓库下载 | 本地 `payload/` 目录 |
 
 **本目录的定位**：上游参考实现 + 云端 workflow 的执行端。
@@ -45,21 +45,21 @@ RELAY_TOKEN=<token> python3 scripts/trigger_build.py app.apk \
 ### 本地（Termux / Linux）—— 完全离线，不需要云端
 
 ```bash
-# 一条命令（纯本地：apktool + d8，不需要 NDK、不需要网络）
+# 一条命令（纯本地：python3 + zipalign，不需要 JDK/NDK/网络）
 bash scripts/uncheck/uncheck.sh in.apk out-unsigned.apk --uncheck
 
 # 然后自己签
 apksigner sign --ks my.jks --out final.apk out-unsigned.apk
 ```
 
-本地能跑全套的原因：本模块只改 dex + Manifest，**不需要 NDK 编译**
-（`payload.dex` 是预先编好入 git 的，见 `payload/build.sh`）。
+本地能跑全套的原因：U3 后本模块只做纯 dex/zip 装配 + AXML 改写，**不需要 NDK 编译**
+（`boot.dex` / `payload.dex` / `libusign.so` 都是预先编好入 git 的，见 `payload/build.sh`）。
 这与加固流水线不同 —— 那边要编 so，必须云端。
 
-依赖：`java`（JDK 17+）、`tools/apktool.jar`（仓库自带）、
-`scripts/string-enc/tools/d8.jar`（仓库自带）、`android.jar`（`SIGFIX_ANDROID_JAR`
-可选指定，默认去 `~/android-sdk/platforms/android-*/android.jar` 找）、
-`zipalign`（可选，找不到会明确警告而非静默）。
+运行依赖：`python3` + `zipalign`（必需，找不到 `run.py` 直接报错；
+可用 `SIGFIX_ZIPALIGN` 或 `~/逆向工具/bin/zipalign`）。
+不再依赖 `java` / `apktool.jar` / `android.jar` / `d8.jar` / `tools/VerifySmali`。
+（只有重编载荷时才需要 `javac`、`scripts/string-enc/tools/d8.jar`、`android.jar`，见 `payload/build.sh`。）
 
 ---
 
@@ -114,8 +114,9 @@ App 无论怎么写校验，最终必须从某个信息源取签名。本模块*
 
 ### 拦截点：`IPackageManager` 接口层
 
-`SigFix.java` 把 `ActivityThread` 里持有 `IPackageManager` 的那个字段换成
-`java.lang.reflect.Proxy`。选这层而不是 `IBinder.transact` 的字节层，是因为：
+`SigFixImpl` 保留原生 `IPackageManager$Stub$Proxy`，只把内部 `mRemote`
+换成 `BinderRelay`（不再用 `java.lang.reflect.Proxy`）。选这层而不是直接改
+`IBinder.transact` 的字节层，是因为：
 
 | | 接口层（本模块） | 字节层（SRPatch 等） |
 |---|---|---|
@@ -137,22 +138,28 @@ App 无论怎么写校验，最终必须从某个信息源取签名。本模块*
 | 只换 `signatures`、漏换 `pastSigningCertificates` | 两者都换（`getSigningCertificateHistory()` 会走后者） |
 | 改到别的包的 `PackageInfo`（emoji Provider 等） | 按 `packageName` 过滤，只改目标包 |
 | 与其它 hook 框架叠加 | `Proxy.isProxyClass` 检测，已代理就跳过 |
-| 注入点寄存器越界（35c 上限 v15） | 插桩前校验物理编号，越界放弃该点 |
-| dex 版本头被汇编器改成 040 | 按原包版本还原并重算 checksum/SHA-1 |
-| 一个可用注入点都没有 | **fail-fast**，不产出「装进去却不生效」的包 |
+| 原包 dex（含 dpt 壳尾部数据）被重编/注入破坏 | **不碰原 dex**：引导器 `boot.dex` 追加为新建 `classes{N+1}.dex`，原包所有 `classes*.dex` 逐字节保留（仅统一 DEFLATED） |
+| 需要找注入点 / 插调用点 | U3 后不再插桩：Manifest `android:name` 指向 `SigFixApp`，由它在 Application 位调 `SigFix.install` |
+| 缺 `boot.dex` / `payload.dex` 或 magic 非法 | **fail-fast**，不产出「装进去却不生效」的包 |
 
 ### 时序
 
-载荷挂在生命周期方法最前面。优先级：
+挂载点固定为 Manifest 的 `android:name` → `com.nc.uncheck.SigFixApp`（`run.py`
+用 `axml_edit.set_app_name` 改写，不再向目标 dex 插 `SigFix.install` 调用点）：
 
 ```
-Application.attachBaseContext  ← 最早（目标包有自定义 Application 时）
-Application.onCreate
-LAUNCHER.attachBaseContext     ← 常见情况（不 override 时自动新建覆写）
-LAUNCHER.onCreate              ← 最晚，兜底
+Application.<clinit>
+Application.attachBaseContext ← SigFixApp 在这里装 hook（早于原 Application 初始化）
+ContentProvider.onCreate      ← installProvider（早于 Application.onCreate）
+Application.onCreate          ← 转发原 Application（先 swapIdentity）
+Activity.onCreate
 ```
 
-`install()` **幂等**，所以多个点会全部注入，哪个先跑都行。
+2027-01-01 兼容性修复后 Provider / Application / Activity 阶段均覆盖：
+`SigFixApp` 代理原 Application，`getPackageName()` 返回空串强制走
+`createPackageContext` 分支并 `swapIdentity()`，原 Application 经
+`getAppFactory().instantiateApplication` 创建（详见 `SigFixApp` 源码与接手文档）。
+`install()` **幂等**，失败下个注入点/下次启动重试。
 
 ---
 
@@ -181,7 +188,7 @@ LAUNCHER.onCreate              ← 最晚，兜底
 
 `payload/c/usign_hook.c` 用字节跳动 shadowhook（inline hook）把目标进程里
 **所有指向 base.apk 的文件操作**重定向到 `origin.apk`（原签名 APK 全量副本，
-注入时放进 `assets/nc_sigfix/origin.apk`，运行时释放到 `codeCacheDir`）。
+构建期投放进 `assets/nc_sigfix/origin.apk`，运行时释放到 `codeCacheDir`）。
 
 覆盖路径类 libc 函数，按 `hookLevel` 分档注册（默认档 6 = 全量）。
 2027-01-01 真机复测 JMComic 2.1.17 默认档 WebView 图片/网络正常（旧失败记录因 native 未加载 + ABI 翻转，已修）。
@@ -255,20 +262,26 @@ openat2  —— bionic 从未封装（内核 Linux 5.6+ 有，NDK 各版 libc �
 ```
 scripts/uncheck/
 ├── uncheck.sh                 总控（参数 → run.py → 产物自检）
-├── run.py                     端到端：解包 → 注入 → 汇编 → 组装 → 对齐
-├── inject.py                  在解包目录上注入（提证书 → 烘焙 → 选落点 → 插桩）
+├── run.py                     端到端：读 ZIP → 提证书 → AXML 改 Manifest → 追加 boot.dex/投载荷 → 对齐
 ├── resolve.py                 configs/v2 卡片 → uncheck.sh 参数
+├── axml_edit.py               二进制 AXML 改写（set_app_name 等）
+├── axmlcore.py / axmlcore/ / build-axmlcore.sh   AXML 结构读写的 Rust 核心
+├── zip-reuse.py               历史数据复用工具（U3 后 run.py 不再调用；origin 为普通完整副本）
 ├── payload/
-│   ├── src/com/nc/uncheck/SigFix.java   载荷唯一源码真相（人读）
-│   ├── build.sh               javac → d8 → baksmali（照 build-stub.sh 先例）
-│   └── SigFix*.smali          build.sh 产物，入 git，**永不手改**
-└── tools/
-    └── VerifySmali.java       用 apktool 内的 dexlib2 汇编 smali（绕过 aapt2）
+│   ├── src/com/nc/uncheck/    SigFix.java / SigFixApp.java / SigFixAtomic.java / SigFixImpl.java（唯一源码真相，人读）
+│   ├── build.sh               javac → d8：产出 boot.dex / payload.dex（不再生成 smali，不依赖 apktool）
+│   ├── boot.dex               build.sh 产物，入 git，**永不手改**（引导器：SigFix + SigFixApp + SigFixAtomic）
+│   ├── payload.dex            build.sh 产物，入 git，**永不手改**（SigFixImpl，运行时 DexFile 加载）
+│   ├── lib/                   libusign_{arm64,armv7}.so
+│   └── c/                     usign_hook.c / build-native.sh
+└── tests/                     test-e2e.py / test-axml.py / test-axml-pool-extend.py / test-resolve.py / test-payload-sync.py …
 ```
 
-`VerifySmali.java` 存在的原因：`apktool b` 会重编资源（aapt2），
-在非 x86 环境经常跑不起来，而本模块**只改 dex，资源一个字节都不动**，
-没必要重编。dexlib2 的 `SmaliBuilder` 就是 apktool 内部用的那个。
+U3（2027-01-01）后 `run.py` 纯 dex/zip 装配：`boot.dex` 作为新建
+`classes{N+1}.dex` 追加（原包 dex 逐字节保留），Manifest 指向 `SigFixApp`，
+投 `assets/nc_sigfix/{payload.dex,sigfix.json,origin.apk}` 与 `lib/{abi}/libusign.so`，
+最后 `rebuild_apk` + `zipalign -f -p 4`。不再有 `inject.py` / `VerifySmali.java` /
+`SigFix*.smali`。
 
 ---
 
@@ -278,7 +291,7 @@ scripts/uncheck/
 |---|---|
 | `--file-redirect`（自读 APK 覆盖） | 勾选后 **fail-fast**，不静默降级 |
 | 出包前体检（扫描 App 用了哪类取签名途径） | 未实现 |
-| 贴顶大包新建 `classesN.dex` | 原包 `classes.dex` 方法数贴顶时 `run.py` 会报错退出 |
+| ~~贴顶大包新建 `classesN.dex`~~ | ✅ U3 起固定新建 `classes{N+1}.dex` 追加 `boot.dex`，原包 `classes.dex` 贴顶不再受影响 |
 
 ---
 
@@ -340,10 +353,10 @@ python3 scripts/uncheck/tests/test-axml.py <manifest>
 
 ## 改代码前必读（清单）
 
-1. `SigFix.smali` 是**生成物**。改载荷请改 `payload/src/SigFix.java`，
-   然后 `bash payload/build.sh`。直接改 smali 会在下次构建被覆盖。
-2. `inject.py` 的 `SENTINEL` 必须与 `payload/build.sh` 的逐字一致，
-   否则证书烘焙会静默失败（有自检拦截）。
+1. `boot.dex` / `payload.dex` 是**生成物**。改载荷请改 `payload/src/com/nc/uncheck/*.java`，
+   然后 `bash payload/build.sh`。直接改 dex 产物会在下次构建被覆盖。
+2. U3 后 `inject.py` / `VerifySmali.java` / `SigFix*.smali` 已删除；证书走
+   `assets/nc_sigfix/sigfix.json`（读取逻辑在 `SigFix.java`），`run.py` 只做纯 dex/zip 装配。
 3. 载荷里**不得新增 `catch` 之外的抛出路径**。`install()` 是「宁可没生效，
    更不能让宿主闪退」的语义，任何新增代码都要满足这条。
 4. 改完跑 `tests/`，并在真机上验证一次 —— 静态合法不等于运行正常。
@@ -394,7 +407,7 @@ handler 会被 `handlerLoader` 重新加载成另一个 Class 副本，静态字
 
 | 改什么 | 同步到 |
 |---|---|
-| `scripts/uncheck/payload/src/*.java` | 跑 `payload/build.sh` → 产物 `boot.dex` / `payload.dex` 发布到 json 仓库 |
+| `scripts/uncheck/payload/src/*.java` | 跑 `payload/build.sh` → 产物 `boot.dex` / `payload.dex`（不再产出 smali）发布到 json 仓库 |
 | `scripts/uncheck/axml_edit.py` 的逻辑 | `ApkForge/core/axml/AxmlEditor.kt` 必须同步改（两份实现，同样两条红线） |
 | 载荷版本 | json 仓库 `backend/uncheck/index.json` 的 version + sha256 |
 

@@ -6,10 +6,11 @@
      重算 bool（RAW_X509=0 / SHA256=1），只对本包/本 uid 生效，恢复 data 位置。
   ② getInstalledPackages / getInstalledApplications：解析 ParceledListSlice，
      改列表内本包条目后写回。
-  ③ getPackageArchiveInfo(String, PackageInfoFlags) 调用点改写为
-     SigFix.getPackageArchiveInfoFlags(pm,path,Object)，且 helper 描述符不直接
-     引用 PackageInfoFlags（防 Android <33 类验证失败）。
+  ③ SigFix 提供 getPackageArchiveInfoFlags(pm,path,Object) helper（描述符不直接
+     引用 PackageInfoFlags，防 Android <33 类验证失败）。
   ④ 已提交 boot.dex / payload.dex 与源码同步。
+  （U3 2027-01-01：CLI 已改为纯 dex/zip 装配，不再改写目标
+    getPackageArchiveInfo 调用点；探针 #19 由 origin 完整副本直接通过。）
 
 用法: python3 scripts/uncheck/tests/test-binderrelay-m1.py
 """
@@ -24,7 +25,6 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
 PAYLOAD = os.path.join(ROOT, "scripts", "uncheck", "payload")
 SI = os.path.join(PAYLOAD, "src/com/nc/uncheck/SigFixImpl.java")
 SF = os.path.join(PAYLOAD, "src/com/nc/uncheck/SigFix.java")
-INJECT = os.path.join(ROOT, "scripts", "uncheck", "inject.py")
 
 passed, failed = [], []
 
@@ -109,46 +109,7 @@ def main():
         sf.count("for (int i = 0; i < arr.length; i++) arr[i] = fake[0];") >= 1
         and sf.count("for (int i = 0; i < hist.length; i++) hist[i] = fake[0];") >= 1)
 
-    print("[④ inject.py 调用点改写（行为测试）]")
-    inject = load_mod("uncheck_inject_m1", INJECT)
-    with tempfile.TemporaryDirectory() as td:
-        smali_dir = os.path.join(td, "smali_classes2", "com", "example")
-        os.makedirs(smali_dir)
-        fpath = os.path.join(smali_dir, "Caller.smali")
-        with open(fpath, "w", encoding="utf-8") as f:
-            f.write(
-                ".method public test(Landroid/content/pm/PackageManager;Ljava/lang/String;I)V\n"
-                "    invoke-virtual {v0, v1, v2}, Landroid/content/pm/PackageManager;->getPackageArchiveInfo(Ljava/lang/String;I)Landroid/content/pm/PackageInfo;\n"
-                "    move-result-object v3\n"
-                "    invoke-virtual/range {v0 .. v2}, Landroid/content/pm/PackageManager;->getPackageArchiveInfo(Ljava/lang/String;Landroid/content/pm/PackageManager$PackageInfoFlags;)Landroid/content/pm/PackageInfo;\n"
-                "    move-result-object v3\n"
-                "    invoke-virtual {v0}, Landroid/content/pm/PackageManager;->getPackageInfo(Ljava/lang/String;I)Landroid/content/pm/PackageInfo;\n"
-                ".end method\n"
-            )
-        patched = inject.patch_archive_info_calls(td)
-        out = open(fpath, encoding="utf-8").read()
-        chk("命中 2 处（int + PackageInfoFlags；带 PackageInfoFlags 的 /range 也命中）",
-            patched == ["smali_classes2/com/example/Caller.smali"]
-            and out.count(inject.CALL_MARKER) == 2,
-            f"patched={patched} markers={out.count(inject.CALL_MARKER)}")
-        chk("int 重载改写为 getPackageArchiveInfo(pm,path,int)",
-            "invoke-static {v0, v1, v2}, Lcom/nc/uncheck/SigFix;->getPackageArchiveInfo"
-            "(Landroid/content/pm/PackageManager;Ljava/lang/String;I)"
-            "Landroid/content/pm/PackageInfo;" in out)
-        chk("PackageInfoFlags 重载改写为 getPackageArchiveInfoFlags(pm,path,Object)",
-            "invoke-static/range {v0 .. v2}, Lcom/nc/uncheck/SigFix;->getPackageArchiveInfoFlags"
-            "(Landroid/content/pm/PackageManager;Ljava/lang/String;Ljava/lang/Object;)"
-            "Landroid/content/pm/PackageInfo;" in out)
-        chk("无关的 getPackageInfo 调用不动",
-            "Landroid/content/pm/PackageManager;->getPackageInfo(Ljava/lang/String;I)"
-            "Landroid/content/pm/PackageInfo;" in out)
-        # 幂等：再跑一次不应重复插入
-        inject.patch_archive_info_calls(td)
-        out2 = open(fpath, encoding="utf-8").read()
-        chk("重复执行幂等（marker 阻止二次改写）",
-            out2.count(inject.CALL_MARKER) == 2)
-
-    print("[⑤ 已提交产物 DEX 行为断言]")
+    print("[④ 已提交产物 DEX 行为断言]")
     sys.path.insert(0, os.path.join(ROOT, "tools/Dex2C"))
     from androguard.core.bytecodes.dvm import DalvikVMFormat
 

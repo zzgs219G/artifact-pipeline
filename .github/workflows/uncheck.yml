@@ -8,7 +8,8 @@
 # 为什么不合并成一个 workflow：
 #   1. 方向相反。合并后「勾 sigcheck（加校验）同时又勾 uncheck（去校验）」
 #      是个自相矛盾且无法给出合理语义的配置，只能在 UI 上互斥；
-#   2. 依赖不同。加固要 NDK/Amice/nox，去校验要 JDK + NDK（native 层）
+#   2. 依赖不同。加固要 NDK/Amice/nox；去校验 U3（2027-01-01）后已改为纯 Python
+#      dex/zip 装配，运行只需 Python3 + zipalign（不再依赖 JDK/apktool/NDK）
 #   3. 失败面隔离。去校验出错不该让加固流水线变红，反之亦然。
 #
 # 卡片发现机制（2026-11-21）：App 拉 configs/v{N}/config-schema.json 生成 UI，
@@ -52,7 +53,8 @@ on:
         default: false
 
 env:
-  # apktool 3.0.3 在 JDK17 上跑得最稳；JDK21 有过 jaxb 相关告警
+  # [历史] U3 后 run.py 不再调用 apktool（纯 Python 装配），无需 JDK；
+  # JAVA_OPTS 仅为兼容工作流历史保留（未改 job 逻辑）。
   JAVA_OPTS: '-Xmx2g'
 
 jobs:
@@ -65,6 +67,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # [历史] U3（2027-01-01）后 uncheck 已纯 Python（Python3 + zipalign），
+      # 不再依赖 JDK/apktool；本 step 暂保留以兼容历史工作流，后续可移除。
       - name: Setup JDK 17
         uses: actions/setup-java@v4
         with:

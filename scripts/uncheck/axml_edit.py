@@ -755,7 +755,7 @@ def _attr_value(pool, data, elem_off, hsize, attr_start, attr_count, attr_size, 
 def parse_manifest(path):
     """解析二进制 AndroidManifest，返回 dict(package, app_class, launchers)。
 
-    与 inject.py 的文本解析同语义，但**直接读 AXML**。
+    与 scripts/lib/manifest.py 的文本解析同语义，但**直接读 AXML**。
     这样解包时可以保持 Manifest 为二进制（AXML 改写需要），
     不必在"文本"和"二进制"之间来回转换。
     """

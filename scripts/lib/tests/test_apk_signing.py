@@ -3,10 +3,10 @@
 """test_apk_signing.py — apk-signing.py 的回归测试（纯 stdlib）
 
 为什么要有（2026-12-13）：这是抽出的**可复用模块**，目标是取代
-`guard/hash/extract-cert-fp.py` 与 `uncheck/inject.py` 各自那份
-APK Signature Scheme v2/v3 解析链（行级扫描测到 3 个重复块）。
+`guard/hash/extract-cert-fp.py` 与旧 uncheck 注入器各自那份
+APK Signature Scheme v2/v3 解析链（旧注入器已随 U3 删除）。
 
-★ 核心验证：**与两份历史实现在真实 APK 上必须给出相同的证书 DER**。
+★ 核心验证：**与历史实现在真实 APK 上必须给出相同的证书 DER**。
   这是"可复用"的硬指标 —— 证书 DER 变一个字节，算出的指纹就变，
   而指纹已经硬编码在已发布的 so 里（标准答案），换错就是全量拒绝。
 
@@ -96,15 +96,6 @@ if os.path.isfile(apk):
               f'{hashlib.sha256(d_ec).hexdigest()[:16]} vs {fp[:16]}')
     except Exception as e:
         check('★ 与 extract-cert-fp.py 一致', False, f'{type(e).__name__}: {e}')
-
-    # 对照 uncheck/inject.py
-    try:
-        inj = _load('inj', 'scripts/uncheck/inject.py')
-        d_inj = inj.extract_cert_der(apk)
-        check('★ 与 uncheck/inject.py 一致', d_inj == d_new,
-              f'{hashlib.sha256(d_inj).hexdigest()[:16]} vs {fp[:16]}')
-    except Exception as e:
-        check('★ 与 uncheck/inject.py 一致', False, f'{type(e).__name__}: {e}')
 
     # bytes 输入与路径输入等价
     with open(apk, 'rb') as f:

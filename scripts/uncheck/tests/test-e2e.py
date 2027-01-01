@@ -11,21 +11,16 @@ test-axml.py（8 组 AXML 断言）——注入链路没有任何自动化回归
 ==== 覆盖（全链路 + 产物结构）====
 T1  产物产出且 ≠ 原包（字节级）
 T2  全部 dex 结构自洽（magic / adler32 checksum / SHA-1 签名）
-T3  引导器 SigFixApp 在【新建】dex；调用点 SigFix 在【原有】dex
-    （uncheck.sh 自检的同款判据——方向反了=注入没生效）
+T3  U3 纯 dex/zip 装配：引导器 SigFixApp/SigFix 在【新建 classesN.dex】；
+    原包所有 classes*.dex 逐字节未改（不再 smali 重编/插调用点）
 T4  Manifest android:name → SigFixApp（axml_edit 独立读回）
 T5  数据复用包可解析（zip-reuse.verify：origin.apk 完整、条目可读、
     resources.arsc STORED 且 4 字节对齐 —— v0.9.51 教训面）
 T6  APK Signing Block 已注入产物（锁箱/证书派生依赖它，v0.9.51 教训面）
 
-==== 反向验证（已做，记录在案）====
-改坏 inject.py 的 `SIGFIX_DESC = 'Lcom/nc/uncheck/SigFixX;'` → T3 红
-（"调用点缺失"）；恢复 → 绿。产物级断言对注入逻辑的破坏是敏感的。
-
 ==== 依赖与 skip 纪律 ====
-java + apktool.jar（仓库自带）+ zipalign（Android R+ 装机硬要求）。
-缺任何一项 → **skip 并打印修复指引**，绝不静默假绿（AGENTS §3.3）。
-耗时本地实测 ~90s（apktool 解包占大头）。
+zipalign（Android R+ 装机硬要求）。缺它 → **skip 并打印修复指引**，
+绝不静默假绿（AGENTS §3.3）。纯 Python 装配，不需要 apktool/java。
 """
 import os
 import struct
@@ -115,12 +110,6 @@ def main():
         skip(f"缺夹具 {SAMPLE}（git 跟踪资产，请确认仓库完整）")
         return 0
     import shutil
-    if not shutil.which("java"):
-        skip("缺 java（JDK 17）—— uncheck 依赖它解包/汇编")
-        return 0
-    if not os.path.isfile(os.path.join(ROOT, "tools", "apktool.jar")):
-        skip("缺 tools/apktool.jar")
-        return 0
     za = which_zipalign()
     if not za:
         skip("缺 zipalign（Android R+ 装机硬要求）。修复：装 build-tools 或 "
@@ -176,18 +165,35 @@ def main():
 
     payload_in = [n for n, b in sorted(dexes.items())
                   if b"com/nc/uncheck/SigFixApp" in b]
-    call_in = [n for n, b in sorted(dexes.items())
-               if b"com/nc/uncheck/SigFix;" in b and n not in payload_in]
     if not payload_in:
         bad("引导器 SigFixApp 未注入（载荷不在任何 dex）")
     elif len(payload_in) != 1:
         bad(f"引导器应恰好在一个新 dex，实际 {payload_in}")
+    elif b"com/nc/uncheck/SigFix;" not in dexes[payload_in[0]]:
+        bad(f"{payload_in[0]} 缺 SigFix 引导类")
     else:
-        ok(f"引导器载荷在 {payload_in[0]}（新建 dex）")
-    if not call_in:
-        bad("没有任何 dex 含 SigFix 调用点（载荷不会被调用）")
+        ok(f"引导器载荷在 {payload_in[0]}（新建 dex，含 SigFix）")
+
+    # 原包 dex 必须逐字节未改（U3：纯 dex/zip 装配，不再 smali 重编）
+    with zipfile.ZipFile(SAMPLE) as zs:
+        src_dexes = {n: zs.read(n) for n in zs.namelist()
+                     if n.startswith("classes") and n.endswith(".dex")}
+    if payload_in:
+        if payload_in[0] in src_dexes:
+            bad(f"引导器 dex 不应覆盖原包已有 dex: {payload_in[0]}")
+        else:
+            ok(f"引导器 dex 是新文件 {payload_in[0]}（原包 {len(src_dexes)} 个 dex 未覆盖）")
+    changed = [n for n, b in src_dexes.items() if dexes.get(n) != b]
+    if changed:
+        bad(f"原包 dex 被改写（U3 要求逐字节保留）: {changed}")
     else:
-        ok(f"调用点在 {', '.join(call_in)}（原 dex）")
+        ok(f"原包 {len(src_dexes)} 个 dex 逐字节未改")
+    leaked = [n for n, b in sorted(dexes.items())
+              if n not in payload_in and b"com/nc/uncheck/SigFix;" in b]
+    if leaked:
+        bad(f"原 dex 出现 SigFix 注入残留（U3 应无 smali 注入）: {leaked}")
+    else:
+        ok("原 dex 无 SigFix smali 注入残留")
 
     # ── T4 Manifest 指向（axml_edit 独立读回）──
     with zipfile.ZipFile(out_apk) as z:
@@ -265,6 +271,40 @@ def main():
         ok(f"libusign.so 按 ABI 投放正确（{', '.join(usign_libs)}）")
     else:
         bad(f"libusign.so 投放异常: {usign_libs}（应 {want_libs}）")
+
+    # ── T8 U3 产物完整性：origin 逐字节==输入 / payload.dex 一致 / sigfix.json 字段 ──
+    with open(SAMPLE, "rb") as f:
+        sample_bytes = f.read()
+    with zipfile.ZipFile(out_apk) as z:
+        origin_ok = z.read("assets/nc_sigfix/origin.apk") == sample_bytes
+        payload_ok = (z.read("assets/nc_sigfix/payload.dex")
+                      == open(os.path.join(ROOT, "scripts/uncheck/payload/payload.dex"),
+                              "rb").read())
+        import json as _json
+        try:
+            cfg = _json.loads(z.read("assets/nc_sigfix/sigfix.json").decode("utf-8"))
+            cfg_ok = (set(("cert", "originalApp", "hookLevel")) <= set(cfg)
+                      and isinstance(cfg.get("hookLevel"), int)
+                      and 1 <= cfg["hookLevel"] <= 6 and bool(cfg.get("cert")))
+        except Exception:
+            cfg_ok = False
+        names_all = z.namelist()
+    if origin_ok:
+        ok("origin.apk 与输入 APK 逐字节一致")
+    else:
+        bad("origin.apk 不是输入 APK 的逐字节副本")
+    if payload_ok:
+        ok("assets/nc_sigfix/payload.dex 与仓库产物一致")
+    else:
+        bad("payload.dex 与仓库脚本产物不一致")
+    if cfg_ok:
+        ok("sigfix.json 字段齐全（cert/originalApp/hookLevel 合法）")
+    else:
+        bad("sigfix.json 字段或 hookLevel 不合法")
+    if len(names_all) != len(set(names_all)):
+        bad("产物含重复 ZIP 条目")
+    else:
+        ok("产物无重复 ZIP 条目")
 
     print(f"=== 结果: {PASS} 通过, {FAIL} 失败, {SKIP} 跳过 ===")
     return 1 if FAIL else 0

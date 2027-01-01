@@ -260,7 +260,6 @@ def main():
         'mark-native.py': os.path.join(ROOT, 'scripts', 'repack', 'mark-native.py'),
         'inject-loadlib.py': os.path.join(ROOT, 'scripts', 'inject',
                                           'inject-loadlib.py'),
-        'uncheck/inject.py': os.path.join(ROOT, 'scripts', 'uncheck', 'inject.py'),
     }
     for name, path in consumers.items():
         with open(path, encoding='utf-8') as fp:

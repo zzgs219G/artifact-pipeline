@@ -50,7 +50,7 @@ public final class SigFix {
     /** 投放的 dex 文件名（放在 codeCacheDir 下）。 */
     private static final String PAYLOAD_DEX = "sigfix-payload.dex";
 
-    /** 资产名：注入时由 scripts/uncheck/inject.py 放进 assets/。 */
+    /** 资产名：构建时由 scripts/uncheck/run.py 投放进 assets/。 */
     private static final String PAYLOAD_ASSET = "nc_sigfix/payload.dex";
 
     /**

@@ -13,9 +13,7 @@
       `_method_info()` 的 regs 正则（:471/:475） ← lib-smali.find_regs_line / REGS_RE
       `onCreate` 的 `.method` 头匹配（:505/:510/:674） ← lib-smali.parse_method_header
       **它 import 了 loader / apk / manifest，没 import smali**
-  · `scripts/uncheck/inject.py`
-      `_method_info()`（:195）+ `.registers/.locals` 手写正则（:285/:289/:308/:312）
-      同样没 import smali / lib-smali-params
+  · `scripts/uncheck/inject.py`（U3 前版本，现已删除）
   · `lib-smali-params.count_param_slots` 抽出后**只有 anti-diff 一个调用方**
 
 ## 这个测试钉什么
@@ -86,7 +84,6 @@ TARGETS = [
     'scripts/lib/apk-common.py',
     'scripts/filter/make-filter-from-apk.py',
     'scripts/repack/audit-inject-layers.py',
-    'scripts/uncheck/inject.py',
     'scripts/inject/inject-loadlib.py',
     'scripts/inject/inject-direct-load.py',
     'scripts/inject/inject-provider-load.py',
@@ -138,8 +135,7 @@ check('手写指纹 = 0（不许再自己写一份 smali 文本解析）',
       len(hits_total) == 0,
       f'还有 {len(hits_total)} 处：{[f"{r}:{l}" for r, l, _, _ in hits_total]}')
 print('\n═══ 2. 这些文件**应当**已经接 lib（进展指标，不是红线） ═══')
-for rel in ('scripts/guard/javalink/inject-javacheck.py',
-            'scripts/uncheck/inject.py'):
+for rel in ('scripts/guard/javalink/inject-javacheck.py',):
     src = read(rel)
     wired = ('import smali' in src or 'lib-smali' in src)
     print(f"    {'✅' if wired else '❌'} {rel} {'已' if wired else '还**没**'}接 lib-smali")
