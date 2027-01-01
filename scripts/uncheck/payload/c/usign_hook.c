@@ -48,6 +48,14 @@
 #include <time.h>
 
 #include "shadowhook.h"
+#include "rwx_policy.h"
+
+/* 本静态链入的 shadowhook 导出的自家 trampoline 页范围（见 sh_trampo.c 补丁） */
+extern size_t sh_trampo_get_own_pages(uintptr_t *starts, uintptr_t *ends, size_t max);
+
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001U
+#endif
 
 #define TAG "USign"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO,  TAG, __VA_ARGS__)
@@ -450,6 +458,9 @@ static DIR *proxy_opendir(const char *path) {
 /* ── exec 参数重写：子进程（如 cp base.apk）读真实包时改读 origin ── */
 static char *const *rewrite_argv(char *const argv[]) {
     if (argv == NULL || s_apk_len == 0) return NULL;
+    /* memfd 模式 fd 带 MFD_CLOEXEC：exec 后子进程里 /proc/self/fd/N 已不存在，
+     * 改写成它会得到死路径；保持原 base.apk 路径让子进程自行打开真实包。 */
+    if (s_rep_is_memfd) return NULL;
     int n = 0, changed = 0;
     /* 先完整扫描：超长 argv 直接放弃改写，绝不截断参数导致命令行为改变 */
     while (argv[n] != NULL) {
@@ -470,6 +481,7 @@ static char *const *rewrite_argv(char *const argv[]) {
  * `sh -c 'cat "$NC_SRC"'` 读取真实安装包，只改 argv 拦不住）。 */
 static char *const *rewrite_envp(char *const envp[]) {
     if (envp == NULL || s_apk_len == 0) return NULL;
+    if (s_rep_is_memfd) return NULL;
     int n = 0, changed = 0;
     while (envp[n] != NULL) {
         const char *e = envp[n];
@@ -546,6 +558,8 @@ static void hook_one(const char *name, void *proxy, void **orig) {
 static void harden_shadowhook_rwx_pages(void) {
     if (s_in_harden) return;
     s_in_harden = 1;
+    uintptr_t own_start[64], own_end[64];
+    size_t own_n = sh_trampo_get_own_pages(own_start, own_end, 64);
     FILE *fp = fopen("/proc/self/maps", "r");
     if (fp == NULL) { s_in_harden = 0; return; }
     char line[512];
@@ -558,13 +572,8 @@ static void harden_shadowhook_rwx_pages(void) {
                        &start, &end, perms, path);
         if (n < 3) continue;
         if (perms[0] != 'r' || perms[1] != 'w' || perms[2] != 'x') continue;
-        char *name = path;
-        while (*name == ' ' || *name == '\t') name++;
-        if (strstr(name, "libc.so") == NULL
-                && strstr(name, "linker") == NULL
-                && strstr(name, "shadowhook") == NULL
-                && strstr(name, "/apex/") == NULL
-                && strstr(name, "/system/") == NULL) continue;
+        if (!usign_rwx_should_harden(start, end, path,
+                                     own_start, own_end, own_n)) continue;
         size_t len = (end > start) ? (size_t) (end - start) : 4096;
         if (mprotect((void *) start, len, PROT_READ | PROT_EXEC) == 0) {
             fixed++;
@@ -696,7 +705,10 @@ Java_com_nc_uncheck_SigFix_nativeHookApkPathMemfd(JNIEnv *env, jclass clazz,
     s_apk_len = strlen(s_apk_path);
     (*env)->ReleaseStringUTFChars(env, apkPath, a);
 
-    int fd = (int) syscall(__NR_memfd_create, "sigfix-origin.apk", 0);
+    /* MFD_CLOEXEC：exec 后子进程不再继承 origin memfd（避免 fd 泄漏与
+     * /proc/<child>/fd/N 暴露）；memfd 模式下 exec 参数也不再改写为
+     * /proc/self/fd/N（见 rewrite_argv/envp）。 */
+    int fd = (int) syscall(__NR_memfd_create, "sigfix-origin.apk", MFD_CLOEXEC);
     if (fd < 0) {
         LOGE("memfd_create failed: %d", errno);
         return JNI_FALSE;

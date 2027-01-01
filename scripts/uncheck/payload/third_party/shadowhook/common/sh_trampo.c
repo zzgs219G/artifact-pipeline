@@ -36,6 +36,37 @@
 
 #define SH_TRAMPO_ALIGN 4
 
+/* USign PATCH: 记录本 shadowhook 实例 mmap 的 trampoline 页（仅自家页）。
+ * 容量 64 页足够（本项目只 hook 十几个 libc 符号）；溢出时最多漏硬化新页，
+ * 不会越界。 */
+#define SH_TRAMPO_OWN_MAX 64
+static pthread_mutex_t sh_trampo_own_lock = PTHREAD_MUTEX_INITIALIZER;
+static uintptr_t sh_trampo_own_start[SH_TRAMPO_OWN_MAX];
+static uintptr_t sh_trampo_own_end[SH_TRAMPO_OWN_MAX];
+static size_t sh_trampo_own_count = 0;
+
+static void sh_trampo_own_record(uintptr_t start, size_t len) {
+  pthread_mutex_lock(&sh_trampo_own_lock);
+  if (sh_trampo_own_count < SH_TRAMPO_OWN_MAX) {
+    sh_trampo_own_start[sh_trampo_own_count] = start;
+    sh_trampo_own_end[sh_trampo_own_count] = start + len;
+    sh_trampo_own_count++;
+  }
+  pthread_mutex_unlock(&sh_trampo_own_lock);
+}
+
+size_t sh_trampo_get_own_pages(uintptr_t *starts, uintptr_t *ends, size_t max) {
+  size_t n = 0;
+  pthread_mutex_lock(&sh_trampo_own_lock);
+  for (size_t i = 0; i < sh_trampo_own_count && n < max; i++) {
+    if (starts) starts[n] = sh_trampo_own_start[i];
+    if (ends) ends[n] = sh_trampo_own_end[i];
+    n++;
+  }
+  pthread_mutex_unlock(&sh_trampo_own_lock);
+  return n;
+}
+
 void sh_trampo_init_mgr(sh_trampo_mgr_t *mgr, const char *anon_page_name, size_t trampo_size,
                         time_t delay_sec) {
   SLIST_INIT(&mgr->pages);
@@ -128,8 +159,10 @@ uintptr_t sh_trampo_alloc_between(sh_trampo_mgr_t *mgr, uintptr_t range_low, uin
 
 end:
   pthread_mutex_unlock(&mgr->pages_lock);
-  if ((uintptr_t)MAP_FAILED != new_ptr_prctl)
+  if ((uintptr_t)MAP_FAILED != new_ptr_prctl) {
     prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, new_ptr_prctl, trampo_page_size, mgr->anon_page_name);
+    sh_trampo_own_record(new_ptr_prctl, trampo_page_size);
+  }
   return trampo;
 
 err:

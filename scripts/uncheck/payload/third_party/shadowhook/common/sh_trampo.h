@@ -45,6 +45,10 @@ typedef struct sh_trampo_mgr {
 
 void sh_trampo_init_mgr(sh_trampo_mgr_t *mgr, const char *anon_page_name, size_t trampo_size,
                         time_t delay_sec);
+/* USign PATCH: 导出本静态链入的 shadowhook 自己 mmap 的 trampoline 页范围，
+ * 供 harden_shadowhook_rwx_pages 精确硬化自家页，避免误伤 App 自带的另一份
+ * shadowhook（如 LSPlant）的 trampoline 页。返回写入的页数。 */
+size_t sh_trampo_get_own_pages(uintptr_t *starts, uintptr_t *ends, size_t max);
 uintptr_t sh_trampo_alloc(sh_trampo_mgr_t *mgr);
 uintptr_t sh_trampo_alloc_between(sh_trampo_mgr_t *mgr, uintptr_t range_low, uintptr_t range_high);
 void sh_trampo_free(sh_trampo_mgr_t *mgr, uintptr_t trampo);
