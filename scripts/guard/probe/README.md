@@ -6,7 +6,7 @@
 > **给 AI / 新接手者（先看这里）**：
 > - 本目录是**通用 23 项探针模块**（不是 `scripts/guard/src` 的加固 C 探针）；
 > - 每项「探针在干嘛 × 去签名校验怎么绕 × 还剩什么缺口」见
->   `docs/技术专题/23项探针与去签名校验对照.md`（真机基线：原包 22 通过 / 0 异常 / 1 未知 `#11`；同证书去校验包 20/2/1：`#14/#22` + `#11` NA；重签证书再叠加 `#5`）；
+>   `docs/技术专题/23项探针与去签名校验对照.md`（真机基线：原包 22 通过 / 0 异常 / 1 未知 `#11`；非 debuggable 壳同结果；同证书去校验包 20/2/1：`#14/#22` + `#11` NA；重签证书再叠加 `#5`）；
 > - 真机测试壳（UI + 23 项列表 + 弹窗详情 + 复制报告）：`tests/harness/`，
 >   构建：`bash scripts/guard/probe/build-probe-apk.sh`（或看 `Download/probe-harness_ui_v3.apk`）；
 > - 最近加强的检测（2026-12-31）：
@@ -35,6 +35,7 @@
 >   - 官方文档确认 `Class.getDeclaredFields()/getDeclaredMethods()` 会过滤非 SDK 成员；AOSP `Parcel.java` 字段数在 Android 8.1/10/14/15 分别为 97/102/119/129，本机只暴露 `STRING_CREATOR`（public-api）与 `mNativePtr`（unsupported）。因此 #23 只要求公开字段 `STRING_CREATOR` 存在。
 >   - `LoadedApk.mAppComponentFactory` 与 `getAppFactory()` 在 hiddenapi-flags 中是 `lo-prio,max-target-o`（targetSdk > 26 被拦），所以 targetSdk 34 的测试壳取不到运行时 ACF，#11 返回 `NA` 是如实结果；要真验运行时 ACF 需要 hidden API bypass 或换公开信号。
 >   - `ActivityThread.sPackageManager`、`ApplicationPackageManager.mPM`、`LoadedApk.mApplication` 为 `unsupported`；本机 Android 17 可读，但不是公开契约，跨版本/OEM 仍需真机矩阵。
+>   - 2027-01-02 非 debuggable 测试壳（`android:debuggable=false`）真机复测：与原 debuggable 壳一致，**22 通过 / 0 异常 / 1 未知（#11）**；本机 hidden API 过滤不因 debuggable 改变。
 
 ## 23 项检查
 

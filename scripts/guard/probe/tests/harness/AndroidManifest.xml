@@ -7,7 +7,7 @@
         android:icon="@mipmap/ic_probe"
         android:roundIcon="@mipmap/ic_probe"
         android:theme="@android:style/Theme.Material.Light.NoActionBar"
-        android:debuggable="true"
+        android:debuggable="false"
         android:extractNativeLibs="false">
         <activity
             android:name="com.nc.probe.HarnessActivity"
