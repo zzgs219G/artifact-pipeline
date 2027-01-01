@@ -69,7 +69,7 @@ ProbeEngine.Statistical s = ProbeEngine.summarize(r);  // ok/mismatch/na/err
 ```bash
 bash scripts/guard/probe/build-probe.sh          # → scripts/guard/probe/out/probe.dex
 bash scripts/guard/probe/tests/test-probe-build.sh
-bash scripts/guard/probe/build-probe-apk.sh      # → out/probe-harness.apk（真机测试壳，已签名 debug key）
+bash scripts/guard/probe/build-probe-apk.sh      # → out/probe-harness.apk（真机测试壳，默认用 jian_box 的「熠小夕」keystore 签名，cert D82E48DA…）
 ```
 
 说明：

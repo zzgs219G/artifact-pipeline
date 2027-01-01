@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
 # build-probe-apk.sh — 把探针模块 + 测试壳打成可安装 APK（真机对拍用）
 #
-# 产物: scripts/guard/probe/out/probe-harness.apk（已签名，debug 测试 key）
+# 产物: scripts/guard/probe/out/probe-harness.apk（已签名，默认用 jian_box 的「熠小夕」keystore）
 # 预期指纹写入 APK assets/expected.txt（cert/key 均 SHA-256 大写 hex）
+#
+# 签名默认取 ~/克隆仓库x/jian_box/release.properties（storeFile/keyAlias/密码）与
+# 同目录 keystore；可用环境变量覆盖：PROBE_KEYSTORE / PROBE_KEY_ALIAS /
+# PROBE_STORE_PASS / PROBE_KEY_PASS / JIAN_BOX_DIR。
 set -euo pipefail
 _HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 _ROOT="$(cd "$_HERE/../../.." && pwd)"
 D8_JAR="$_ROOT/scripts/string-enc/tools/d8.jar"
 OUT_DIR="${1:-$_HERE/out}"
 OUT_APK="$OUT_DIR/probe-harness.apk"
-KEYSTORE="$OUT_DIR/probe-harness.keystore"
 ANDROID_JAR="${ANDROID_JAR:-$HOME/android-sdk/platforms/android-37/android.jar}"
 AAPT2="${PROBE_AAPT2:-$HOME/android-sdk-tools-static-aarch64/build-tools/aapt2}"
 APKSIGNER="${APKSIGNER:-$(command -v apksigner || true)}"
@@ -19,12 +22,51 @@ for f in "$D8_JAR" "$ANDROID_JAR" "$AAPT2" "$APKSIGNER" "$ZIPALIGN"; do
 done
 mkdir -p "$OUT_DIR"
 WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
-if [[ ! -f "$KEYSTORE" ]]; then
-  keytool -genkeypair -keystore "$KEYSTORE" -storepass android -keypass android \
-    -alias probe -keyalg RSA -keysize 2048 -validity 10000 \
-    -dname "CN=NCProbe,O=Test,C=CN" >/dev/null 2>&1
+
+# ── 签名配置：默认 jian_box 的「熠小夕」keystore ──────────────────────
+JIAN_BOX_DIR="${JIAN_BOX_DIR:-$HOME/克隆仓库x/jian_box}"
+if [[ -n "${PROBE_KEYSTORE:-}" ]]; then
+  KEYSTORE="$PROBE_KEYSTORE"
+  KEY_ALIAS="${PROBE_KEY_ALIAS:-熠小夕}"
+  STORE_PASS="${PROBE_STORE_PASS:-}"
+  KEY_PASS="${PROBE_KEY_PASS:-$STORE_PASS}"
+else
+  PROPS="$JIAN_BOX_DIR/release.properties"
+  [[ -f "$PROPS" ]] || {
+    echo "❌ 找不到 $PROPS（默认使用 jian_box 签名）；可用 PROBE_KEYSTORE 等环境变量指定" >&2
+    exit 1
+  }
+  read_prop() {
+    python3 - "$PROPS" "$1" <<'PY'
+import sys
+want, val = sys.argv[2], ''
+for line in open(sys.argv[1], encoding='utf-8'):
+    s = line.strip()
+    if not s or s.startswith('#') or '=' not in s:
+        continue
+    k, v = s.split('=', 1)
+    if k.strip() == want:
+        val = v.strip()
+sys.stdout.write(val)
+PY
+  }
+  STORE_FILE="$(read_prop storeFile)"
+  KEYSTORE="$JIAN_BOX_DIR/$STORE_FILE"
+  KEY_ALIAS="${PROBE_KEY_ALIAS:-$(read_prop keyAlias)}"
+  STORE_PASS="${PROBE_STORE_PASS:-$(read_prop storePassword)}"
+  KEY_PASS="${PROBE_KEY_PASS:-$(read_prop keyPassword)}"
 fi
-keytool -exportcert -alias probe -keystore "$KEYSTORE" -storepass android -file "$WORK/cert.der" >/dev/null 2>&1
+[[ -f "$KEYSTORE" ]] || { echo "❌ 签名 keystore 不存在: $KEYSTORE" >&2; exit 1; }
+[[ -n "$KEY_ALIAS" && -n "$STORE_PASS" ]] || {
+  echo "❌ 签名配置不完整（keystore/alias/password）: $KEYSTORE" >&2
+  exit 1
+}
+echo "🔑 签名证书: $KEYSTORE（alias=$KEY_ALIAS）"
+keytool -exportcert -alias "$KEY_ALIAS" -keystore "$KEYSTORE" -storepass "$STORE_PASS" \
+  -file "$WORK/cert.der" >/dev/null 2>&1 || {
+  echo "❌ 导出签名证书失败（keystore/alias/密码不匹配？）: $KEYSTORE" >&2
+  exit 1
+}
 CERT_FP="$(sha256sum "$WORK/cert.der" | awk '{print toupper($1)}')"
 KEY_FP="$(openssl x509 -inform DER -in "$WORK/cert.der" -pubkey -noout \
   | openssl pkey -pubin -outform DER | sha256sum | awk '{print toupper($1)}')"
@@ -53,8 +95,8 @@ with zipfile.ZipFile(base) as zin, zipfile.ZipFile(out, 'w', allowZip64=True) as
         zout.writestr(zi, f.read())
 PY
 "$ZIPALIGN" -f -p 4 "$WORK/unsigned.apk" "$WORK/aligned.apk" >/dev/null
-"$APKSIGNER" sign --ks "$KEYSTORE" --ks-pass pass:android --key-pass pass:android \
-  --ks-key-alias probe --v1-signing-enabled true --v2-signing-enabled true \
+"$APKSIGNER" sign --ks "$KEYSTORE" --ks-pass "pass:$STORE_PASS" --key-pass "pass:$KEY_PASS" \
+  --ks-key-alias "$KEY_ALIAS" --v1-signing-enabled true --v2-signing-enabled true \
   --v3-signing-enabled true --out "$OUT_APK" "$WORK/aligned.apk" >/dev/null
 # 自检：v1/v2/v3 必须都真验过（--min-sdk-version 23 才会验 v1；
 # manifest minSdk=26 时 apksigner verify 默认跳过 v1，容易误以为 v1 不存在）

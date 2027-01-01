@@ -90,7 +90,7 @@ libnc.so constructor
   - 文件 `/storage/emulated/0/Android/media/com.nc.probe/ncattest.log`（Termux 可直接读）
 - 当前默认构建**不含**调试日志。
 - 构建入口：`python3 scripts/trigger_build.py '/storage/emulated/0/常用/工作台😡/probe-harness.apk' --sigcheck --no-nox --token zzgs219`
-- 产物签名用 `scripts/guard/probe/out/probe-harness.keystore`（alias probe / pass android）。
+- 产物签名：`build-probe-apk.sh` 现默认用 jian_box 的 `~/克隆仓库x/jian_box/熠小夕.keystore`（alias `熠小夕`，密码见 `jian_box/release.properties`；cert `D82E48DA…`）；旧 `probe-harness.keystore`（alias probe / pass android）为历史基线。
 
 ## 已知遗留/待审查（用户后续会让检查代码/兼容性/其他 bug）
 
