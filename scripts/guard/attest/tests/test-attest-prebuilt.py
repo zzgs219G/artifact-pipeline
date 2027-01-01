@@ -96,6 +96,15 @@ def main():
         open(bi, "w", encoding="utf-8").write("\n".join(lines) + "\n")
         r2 = subprocess.run([sys.executable, HASH, "--check", cp], capture_output=True, text=True)
         chk("反向：篡改 source_hash 后 --check 必须失败", r2.returncode != 0)
+    with tempfile.TemporaryDirectory(prefix="prebuilt-neg2-") as td:
+        cp = os.path.join(td, "prebuilt")
+        shutil.copytree(PRE, cp)
+        ap = os.path.join(cp, "arm64-v8a", "libnc_attest_pre.a")
+        data = bytearray(open(ap, "rb").read())
+        data[-1] ^= 0xFF
+        open(ap, "wb").write(data)
+        r3 = subprocess.run([sys.executable, HASH, "--check", cp], capture_output=True, text=True)
+        chk("反向：篡改 .a 字节后 --check 必须失败", r3.returncode != 0)
 
     p = open(PROTECT, encoding="utf-8").read()
     l = open(LIBNDK, encoding="utf-8").read()

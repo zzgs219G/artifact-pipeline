@@ -31,6 +31,7 @@ Android Key Attestation：
   手动跑 `Build attest prebuilt static lib` workflow 下载 artifact；改了覆盖源文件或
   `lib-ndk.sh` 的编译 flags 后必须重跑，并同步 `prebuilt_hash.py` 的 `FLAGS_VERSION`。
   回归：`python3 scripts/guard/attest/tests/test-attest-prebuilt.py`（已接入 CI）。
+- 设计/影响/维护细节见 `docs/技术专题/预编译静态库与NDK编译优化.md`。
 
 ## 重试与降级（M5，2027-01-01）
 

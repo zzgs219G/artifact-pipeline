@@ -125,6 +125,10 @@ def main():
         info['source_hash'] = cur
         info['flags_version'] = FLAGS_VERSION
         info['ndk'] = os.environ.get('PREBUILT_NDK_LABEL', 'r29')
+        for abi in ABIS:
+            p = os.path.join(args.write, abi, LIB_NAME)
+            if os.path.isfile(p):
+                info[f'sha256_{abi}'] = hashlib.sha256(open(p, 'rb').read()).hexdigest()
         with open(os.path.join(args.write, 'BUILD_INFO'), 'w', encoding='utf-8') as f:
             for k in sorted(info):
                 f.write(f'{k}={info[k]}\n')
@@ -141,10 +145,32 @@ def main():
         if info.get('source_hash') != cur:
             print(f'预编译源码指纹过期: {info.get("source_hash")} != {cur}', file=sys.stderr)
             return 1
+        if info.get('ndk') != 'r29':
+            print(f'预编译库 NDK 不是 r29: {info.get("ndk")}', file=sys.stderr)
+            return 1
+        ndk_home = os.environ.get('ANDROID_NDK_HOME') or os.environ.get('ANDROID_NDK_ROOT')
+        if ndk_home:
+            sp = os.path.join(ndk_home, 'source.properties')
+            try:
+                rev = ''
+                for line in open(sp, encoding='utf-8', errors='ignore'):
+                    if line.startswith('Pkg.Revision'):
+                        rev = line.split('=', 1)[1].strip()
+                        break
+            except OSError:
+                rev = ''
+            if not rev.startswith('29.'):
+                print(f'当前 NDK 不是 r29（Pkg.Revision={rev or "未知"}），回落源码编译', file=sys.stderr)
+                return 1
         for abi in ABIS:
             p = os.path.join(args.check, abi, LIB_NAME)
             if not os.path.isfile(p) or os.path.getsize(p) == 0:
                 print(f'缺预编译静态库: {p}', file=sys.stderr)
+                return 1
+            want = info.get(f'sha256_{abi}')
+            got = hashlib.sha256(open(p, 'rb').read()).hexdigest()
+            if not want or want != got:
+                print(f'预编译静态库 sha256 不符: {abi} want={want} got={got}', file=sys.stderr)
                 return 1
         return 0
     ap.print_help()
