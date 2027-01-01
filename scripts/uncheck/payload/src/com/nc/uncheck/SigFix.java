@@ -1,5 +1,6 @@
 package com.nc.uncheck;
 
+import android.app.Application;
 import android.content.Context;
 import android.util.Log;
 
@@ -66,6 +67,9 @@ public final class SigFix {
     private static String CERT_B64 = null;
 
     private static volatile boolean sDone;
+
+    /** payload.dex 的 SigFixImpl Class（BootClassLoader 域），供 Application 代理调用平台域工具。 */
+    private static volatile Class<?> sPayloadImpl;
 
     /** 保存宿主 Context，供 getPackageArchiveInfo fallback 用 */
     private static Context sAppCtx;
@@ -227,6 +231,7 @@ public final class SigFix {
             if (impl == null) {
                 throw new IllegalStateException("loadClass 返回 null: " + PAYLOAD_CLASS);
             }
+            sPayloadImpl = impl;
             Log.i(TAG, "payload 类已加载（BootClassLoader 域）: " + impl.getName());
         } catch (Throwable t) {
             Log.e(TAG, "DexFile 引导失败", t);
@@ -254,6 +259,45 @@ public final class SigFix {
         boolean javaOk = Boolean.TRUE.equals(ret);
         Log.i(TAG, "payload install() 调用完成: javaOk=" + javaOk);
         return javaOk;
+    }
+
+    /**
+     * 经平台域（BootClassLoader）的 SigFixImpl 调用原 AppComponentFactory
+     * 创建原 Application。payload 未就绪时返回 null（调用方走反射兜底）。
+     */
+    public static Application instantiateOriginalApplication(Context base, ClassLoader cl,
+                                                              String className) throws Throwable {
+        Class<?> impl = sPayloadImpl;
+        if (impl == null) return null;
+        java.lang.reflect.Method m = impl.getDeclaredMethod(
+                "instantiateOriginalApplication",
+                Context.class, ClassLoader.class, String.class);
+        m.setAccessible(true);
+        Object r;
+        try {
+            r = m.invoke(null, base, cl, className);
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+            throw (ite.getCause() != null ? ite.getCause() : ite);
+        }
+        return r instanceof Application ? (Application) r : null;
+    }
+
+    /** 平台域替换 Application 身份；返回 false 时调用方可走 app 域兜底。 */
+    public static boolean swapApplicationIdentity(Context base, Application original,
+                                                    Application shell) {
+        Class<?> impl = sPayloadImpl;
+        if (impl == null) return false;
+        try {
+            java.lang.reflect.Method m = impl.getDeclaredMethod(
+                    "swapApplicationIdentity",
+                    Context.class, Application.class, Application.class);
+            m.setAccessible(true);
+            Object r = m.invoke(null, base, original, shell);
+            return Boolean.TRUE.equals(r);
+        } catch (Throwable t) {
+            Log.w(TAG, "平台域 swapApplicationIdentity 调用失败", t);
+            return false;
+        }
     }
 
     /** 从 assets/nc_sigfix/sigfix.json 读 cert 字段。失败返回空串。 */

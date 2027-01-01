@@ -1,5 +1,6 @@
 package com.nc.uncheck;
 
+import android.app.Application;
 import android.content.Context;
 import android.content.pm.PackageInfo;
 import android.content.pm.Signature;
@@ -122,6 +123,193 @@ public final class SigFixImpl {
                     + ", 已有PM=" + okPm + "），等待重试");
         }
         return ok;
+    }
+
+
+    // ───────────────── Application 代理兼容（2027-01-01 F-P1-1/P1-2）─────────────────
+    //
+    // 这些方法在 BootClassLoader（platform domain）执行，才能访问
+    // LoadedApk.getAppFactory() 等 hidden API（App 域 targetSdk>O 会被拒绝）。
+
+    /**
+     * 在平台域经原包 AppComponentFactory 创建原 Application（保留自定义工厂的
+     * 构造/依赖注入）。不可用返回 null；失败抛异常给调用方决定兜底。
+     */
+    public static Application instantiateOriginalApplication(Context ctx, ClassLoader cl,
+                                                             String className) throws Throwable {
+        Class<?> clsAt = Class.forName("android.app.ActivityThread");
+        Object at = currentActivityThread(clsAt);
+        Object loadedApk = null;
+        if (at != null) {
+            Field boundF = findFieldByName(at.getClass(), "mBoundApplication");
+            if (boundF != null) {
+                boundF.setAccessible(true);
+                Object bound = boundF.get(at);
+                if (bound != null) {
+                    Field infoF = findFieldByName(bound.getClass(), "info");
+                    if (infoF != null) {
+                        infoF.setAccessible(true);
+                        loadedApk = infoF.get(bound);
+                    }
+                }
+            }
+        }
+        if (loadedApk == null) {
+            Field pkgInfoF = findFieldByName(ctx.getClass(), "mPackageInfo");
+            if (pkgInfoF != null) {
+                pkgInfoF.setAccessible(true);
+                loadedApk = pkgInfoF.get(ctx);
+            }
+        }
+        if (loadedApk == null) throw new IllegalStateException("LoadedApk unavailable");
+        Method getFactory = findMethod(loadedApk.getClass(), "getAppFactory");
+        if (getFactory == null) return null;
+        getFactory.setAccessible(true);
+        Object factory = getFactory.invoke(loadedApk);
+        if (factory == null) return null;
+        Method inst = findMethod(factory.getClass(), "instantiateApplication",
+                ClassLoader.class, String.class);
+        if (inst == null) return null;
+        inst.setAccessible(true);
+        Object app;
+        try {
+            app = inst.invoke(factory, cl, className);
+        } catch (InvocationTargetException ite) {
+            throw (ite.getCause() != null ? ite.getCause() : ite);
+        }
+        if (app == null) return null;
+        if (!(app instanceof Application)) {
+            throw new ClassCastException("AppComponentFactory returned " + app.getClass().getName());
+        }
+        Log.i(TAG, "平台域经原 AppComponentFactory 创建原 Application: " + className
+                + "（factory=" + factory.getClass().getName() + "）");
+        return (Application) app;
+    }
+
+    /**
+     * 把系统眼里的 Application 身份从壳换回原实例（平台域执行，hidden API 不被拦）。
+     * 替换 mInitialApplication / LoadedApk.mApplication / mAllApplications /
+     * ContextImpl.mOuterContext，全部回读校验并记录日志。
+     */
+    public static boolean swapApplicationIdentity(Context base, Application original,
+                                                   Application shell) {
+        if (original == null) return false;
+        boolean ok = true;
+        try {
+            Class<?> clsAt = Class.forName("android.app.ActivityThread");
+            Object at = currentActivityThread(clsAt);
+            if (at == null) {
+                Log.w(TAG, "swapIdentity: ActivityThread=null");
+                ok = false;
+            } else {
+                ok &= setFieldChecked(at, "mInitialApplication", original, "mInitialApplication");
+                Field boundF = findFieldByName(at.getClass(), "mBoundApplication");
+                if (boundF != null) {
+                    boundF.setAccessible(true);
+                    Object bound = boundF.get(at);
+                    if (bound != null) {
+                        Field infoF = findFieldByName(bound.getClass(), "info");
+                        if (infoF != null) {
+                            infoF.setAccessible(true);
+                            Object info = infoF.get(bound);
+                            if (info != null) {
+                                ok &= setFieldChecked(info, "mApplication", original,
+                                        "LoadedApk.mApplication");
+                            }
+                        }
+                    }
+                }
+                Field listF = findFieldByName(at.getClass(), "mAllApplications");
+                if (listF != null) {
+                    listF.setAccessible(true);
+                    Object lo = listF.get(at);
+                    if (lo instanceof java.util.List) {
+                        @SuppressWarnings("unchecked")
+                        java.util.List<Object> list = (java.util.List<Object>) lo;
+                        boolean replaced = false, hasOrig = false;
+                        for (int i = 0; i < list.size(); i++) {
+                            Object v = list.get(i);
+                            if (v == shell) {
+                                list.set(i, original);
+                                replaced = true;
+                            }
+                            if (list.get(i) == original) hasOrig = true;
+                        }
+                        if (!hasOrig) list.add(original);
+                        Log.i(TAG, "swapIdentity: mAllApplications 替换完成（含原实例="
+                                + list.contains(original) + "，仍含壳="
+                                + (shell != null && list.contains(shell))
+                                + "，替换=" + replaced + "）");
+                    } else {
+                        Log.w(TAG, "swapIdentity: mAllApplications 不是 List");
+                        ok = false;
+                    }
+                } else {
+                    Log.w(TAG, "swapIdentity: 找不到 mAllApplications");
+                    ok = false;
+                }
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "swapIdentity ActivityThread 字段失败", t);
+            ok = false;
+        }
+        try {
+            if (base != null) {
+                ok &= setFieldChecked(base, "mOuterContext", original,
+                        "ContextImpl.mOuterContext");
+            } else {
+                Log.w(TAG, "swapIdentity: base context null");
+                ok = false;
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "swapIdentity outerContext 失败", t);
+            ok = false;
+        }
+        return ok;
+    }
+
+    private static boolean setFieldChecked(Object obj, String name, Object value, String label) {
+        try {
+            Field f = findFieldByName(obj.getClass(), name);
+            if (f == null) {
+                Log.w(TAG, "swapIdentity: 找不到字段 " + label);
+                return false;
+            }
+            f.setAccessible(true);
+            f.set(obj, value);
+            boolean same = (f.get(obj) == value);
+            if (same) {
+                Log.i(TAG, "swapIdentity: " + label + " 替换成功（回读一致）");
+            } else {
+                Log.w(TAG, "swapIdentity: " + label + " 回读不一致");
+            }
+            return same;
+        } catch (Throwable t) {
+            Log.w(TAG, "swapIdentity: " + label + " 替换失败", t);
+            return false;
+        }
+    }
+
+    private static Field findFieldByName(Class<?> cls, String name) {
+        for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
+            try {
+                Field f = c.getDeclaredField(name);
+                if (f != null) return f;
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static Method findMethod(Class<?> owner, String name, Class<?>... params) {
+        for (Class<?> c = owner; c != null && c != Object.class; c = c.getSuperclass()) {
+            try {
+                Method m = c.getDeclaredMethod(name, params);
+                if (m != null) return m;
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
     }
 
     // ───────────────────────── 主 hook ─────────────────────────

@@ -43,6 +43,15 @@
 
 .field private static sOriginalApp:Ljava/lang/String; = ""
 
+.field private static volatile sPayloadImpl:Ljava/lang/Class;
+    .annotation system Ldalvik/annotation/Signature;
+        value = {
+            "Ljava/lang/Class<",
+            "*>;"
+        }
+    .end annotation
+.end field
+
 # direct methods
 .method static constructor <clinit>()V
     .locals 0
@@ -688,6 +697,8 @@
     check-cast v0, Ljava/lang/Class;
 
     if-eqz v0, :cond_2
+
+    sput-object v0, Lcom/nc/uncheck/SigFix;->sPayloadImpl:Ljava/lang/Class;
 
     new-instance v6, Ljava/lang/StringBuilder;
 
@@ -3236,6 +3247,96 @@
     return v1
 .end method
 
+.method public static instantiateOriginalApplication(Landroid/content/Context;Ljava/lang/ClassLoader;Ljava/lang/String;)Landroid/app/Application;
+    .locals 8
+    .annotation system Ldalvik/annotation/Throws;
+        value = {
+            Ljava/lang/Throwable;
+        }
+    .end annotation
+
+    sget-object v0, Lcom/nc/uncheck/SigFix;->sPayloadImpl:Ljava/lang/Class;
+
+    const/4 v1, 0x0
+
+    if-nez v0, :cond_0
+
+    return-object v1
+
+    :cond_0
+    const/4 v2, 0x3
+
+    new-array v3, v2, [Ljava/lang/Class;
+
+    const-class v4, Landroid/content/Context;
+
+    const/4 v5, 0x0
+
+    aput-object v4, v3, v5
+
+    const-class v4, Ljava/lang/ClassLoader;
+
+    const/4 v6, 0x1
+
+    aput-object v4, v3, v6
+
+    const-class v4, Ljava/lang/String;
+
+    const/4 v7, 0x2
+
+    aput-object v4, v3, v7
+
+    const-string v4, "instantiateOriginalApplication"
+
+    invoke-virtual {v0, v4, v3}, Ljava/lang/Class;->getDeclaredMethod(Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;
+
+    move-result-object v0
+
+    invoke-virtual {v0, v6}, Ljava/lang/reflect/Method;->setAccessible(Z)V
+
+    :try_start_0
+    new-array v2, v2, [Ljava/lang/Object;
+
+    aput-object p0, v2, v5
+
+    aput-object p1, v2, v6
+
+    aput-object p2, v2, v7
+
+    invoke-virtual {v0, v1, v2}, Ljava/lang/reflect/Method;->invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;
+
+    move-result-object p0
+    :try_end_0
+    .catch Ljava/lang/reflect/InvocationTargetException; {:try_start_0 .. :try_end_0} :catch_0
+
+    instance-of p1, p0, Landroid/app/Application;
+
+    if-eqz p1, :cond_1
+
+    check-cast p0, Landroid/app/Application;
+
+    return-object p0
+
+    :cond_1
+    return-object v1
+
+    :catch_0
+    move-exception p0
+
+    invoke-virtual {p0}, Ljava/lang/reflect/InvocationTargetException;->getCause()Ljava/lang/Throwable;
+
+    move-result-object p1
+
+    if-eqz p1, :cond_2
+
+    invoke-virtual {p0}, Ljava/lang/reflect/InvocationTargetException;->getCause()Ljava/lang/Throwable;
+
+    move-result-object p0
+
+    :cond_2
+    throw p0
+.end method
+
 .method private static native nativeHookApkPath(Ljava/lang/String;Ljava/lang/String;I)Z
 .end method
 
@@ -4428,6 +4529,81 @@
     :cond_4
     :goto_3
     return-object v0
+.end method
+
+.method public static swapApplicationIdentity(Landroid/content/Context;Landroid/app/Application;Landroid/app/Application;)Z
+    .locals 8
+
+    sget-object v0, Lcom/nc/uncheck/SigFix;->sPayloadImpl:Ljava/lang/Class;
+
+    const/4 v1, 0x0
+
+    if-nez v0, :cond_0
+
+    return v1
+
+    :cond_0
+    :try_start_0
+    const-string v2, "swapApplicationIdentity"
+
+    const/4 v3, 0x3
+
+    new-array v4, v3, [Ljava/lang/Class;
+
+    const-class v5, Landroid/content/Context;
+
+    aput-object v5, v4, v1
+
+    const-class v5, Landroid/app/Application;
+
+    const/4 v6, 0x1
+
+    aput-object v5, v4, v6
+
+    const/4 v7, 0x2
+
+    aput-object v5, v4, v7
+
+    invoke-virtual {v0, v2, v4}, Ljava/lang/Class;->getDeclaredMethod(Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;
+
+    move-result-object v0
+
+    invoke-virtual {v0, v6}, Ljava/lang/reflect/Method;->setAccessible(Z)V
+
+    new-array v2, v3, [Ljava/lang/Object;
+
+    aput-object p0, v2, v1
+
+    aput-object p1, v2, v6
+
+    aput-object p2, v2, v7
+
+    const/4 p0, 0x0
+
+    invoke-virtual {v0, p0, v2}, Ljava/lang/reflect/Method;->invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;
+
+    move-result-object p0
+
+    sget-object p1, Ljava/lang/Boolean;->TRUE:Ljava/lang/Boolean;
+
+    invoke-virtual {p1, p0}, Ljava/lang/Boolean;->equals(Ljava/lang/Object;)Z
+
+    move-result p0
+    :try_end_0
+    .catchall {:try_start_0 .. :try_end_0} :catchall_0
+
+    return p0
+
+    :catchall_0
+    move-exception p0
+
+    const-string p1, "SigFix"
+
+    const-string p2, "\u5e73\u53f0\u57df swapApplicationIdentity \u8c03\u7528\u5931\u8d25"
+
+    invoke-static {p1, p2, p0}, Landroid/util/Log;->w(Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)I
+
+    return v1
 .end method
 
 .method private static writeMarkerAtomic(Ljava/io/File;J)V

@@ -78,10 +78,19 @@ Activity.onCreate             ← 只挂这里会漏掉上面四种
 `SigFixApp` 不是"替换"原 Application，而是**代理**：
 
 1. `attachBaseContext` 里先装 hook（早于原 Application 初始化）
-2. 反射创建**原来的** Application 实例（无参构造 + `Application.attach`）
-3. 清零它的 `mBase`，再调它自己的 `attachBaseContext`（原初始化逻辑完整执行）
-4. 替换 `ActivityThread.mInitialApplication`，之后回调都落到原实例
-5. `onCreate` 转发给原实例
+2. 在平台域（BootClassLoader 载荷）经原包 `AppComponentFactory.instantiateApplication(cl, 原类名)`
+   创建**原来的** Application 实例（保留自定义工厂的带参构造/DI；失败才退回无参构造），
+   再调 `Application.attach`（`attachBaseContext` 只走一次；异常原样上抛，不再吞）
+3. `getPackageName()` 返回空串，强制 `ActivityThread.installProvider` 走
+   `createPackageContext` 分支；该分支先 `swapIdentity()`（同时替换
+   `mInitialApplication` / `LoadedApk.mApplication` / `mAllApplications` /
+   `ContextImpl.mOuterContext`），再返回原 Application —— Provider 的
+   `getContext()`/`getApplicationContext()`/`currentApplication()` 都是原实例
+4. `onCreate` 再补一次 `swapIdentity()` 并转发原 Application 的 `onCreate()`
+
+**残余边界**：若原包自定义 `AppComponentFactory` 在系统实例化 `SigFixApp` 时
+（进入本类之前）直接拒绝/强转未知类名，或自定义 `Instrumentation` 绕过 ACF，
+系统侧就会失败（未修复，见 docs/待办 U8）。
 
 **为什么不学 MT 改父类**：MT 把原类的 `extends Application` 改成
 `extends KillerApplication`，Manifest 不动。缺点是原类若继承
