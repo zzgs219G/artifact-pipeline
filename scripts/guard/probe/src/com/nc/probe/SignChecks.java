@@ -120,7 +120,8 @@ public final class SignChecks {
                     + "v3: " + fpOrDash(c.v3));
 
             int[] v1 = ProbeUtil.verifyV1Manifest(path);
-            String v1Chain = "v1 全链：校验 " + v1[0] + " 项，异常 " + v1[1] + " 项";
+            String v1Chain = v1[0] < 0 ? "v1 全链：读取失败"
+                    : "v1 全链：校验 " + v1[0] + " 项，异常 " + v1[1] + " 项";
             String errText = c.errors.isEmpty() ? "" : "解析告警：" + c.errors.toString();
 
             List<String> certs = new ArrayList<>();
@@ -140,7 +141,7 @@ public final class SignChecks {
                 return pr;
             }
             boolean match = matchesExpected(certs, ex);
-            boolean v1Bad = v1[0] > 0 && v1[1] > 0;
+            boolean v1Bad = (v1[0] > 0 && v1[1] > 0) || v1[0] < 0;
             StringBuilder detail = new StringBuilder();
             detail.append("路径：").append(path).append('\n');
             detail.append("签名比对：").append(match ? "一致 ✓" : "不一致 ✗").append('\n');
@@ -173,6 +174,10 @@ public final class SignChecks {
             int bad = cnt[1];
             r.value("校验 " + checked + " 项，异常 " + bad + " 项");
 
+            if (checked < 0) {
+                return r.status(ProbeUtil.ERR)
+                        .detail("读取 MANIFEST.MF 失败（APK 损坏或 IO 异常）");
+            }
             if (checked == 0) {
                 return r.status(ProbeUtil.NA)
                         .detail("未找到可校验的 v1 MANIFEST.MF 条目摘要（" + path + "）");
@@ -212,10 +217,34 @@ public final class SignChecks {
             ProcessBuilder pb = new ProcessBuilder("sh", "-c", "cat \"$NC_SRC\"", "sh")
                     .redirectErrorStream(false);
             pb.environment().put("NC_SRC", path);
-            p = pb.start();
-            StreamDigest d = digestStream(p.getInputStream());
-            int rc = p.waitFor();
-            p.destroy();
+            final Process proc = pb.start();
+            p = proc;
+            // 排空 stderr，防止子进程写满管道阻塞 waitFor。
+            Thread drain = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    InputStream es = proc.getErrorStream();
+                    if (es == null) return;
+                    try {
+                        byte[] b = new byte[1024];
+                        while (es.read(b) > 0) { /* discard */ }
+                    } catch (Throwable ignored) {
+                    } finally {
+                        try { es.close(); } catch (Throwable ignored) {}
+                    }
+                }
+            }, "nc-probe-stderr");
+            drain.setDaemon(true);
+            drain.start();
+            InputStream is = proc.getInputStream();
+            StreamDigest d;
+            try {
+                d = digestStream(is);
+            } finally {
+                try { is.close(); } catch (Throwable ignored) {}
+            }
+            int rc = proc.waitFor();
+            proc.destroy();
             if (rc != 0) return null;
             return d;
         } catch (Throwable t) {
@@ -309,7 +338,8 @@ public final class SignChecks {
             boolean v1Present = c.v1 != null;
             boolean hasV2 = c.v2 != null;
             boolean hasV3 = c.v3 != null;
-            boolean hasV1 = v1Present && jar.ok;
+            boolean v1Ok = !v1Present || jar.ok;
+            boolean strongOk = hasV2 || hasV3;
 
             int signerCount = -1;
             String pmErr = null;
@@ -334,9 +364,11 @@ public final class SignChecks {
             if (c.v2 != null) certs.add(c.v2);
             if (c.v3 != null) certs.add(c.v3);
             boolean fpOk = hasExpected && !certs.isEmpty() && matchesExpected(certs, ex);
-            boolean jarFpOk = jar.ok && (jar.certFps.isEmpty() || !hasExpected
-                    || containsFp(jar.certFps, ex));
-            boolean ok = hasExpected && hasV1 && hasV2 && hasV3
+            boolean jarFpOk = !v1Present
+                    || (jar.ok && (jar.certFps.isEmpty() || !hasExpected
+                    || containsFp(jar.certFps, ex)));
+            // v1 可选（v2/v3-only APK 合法）；有 v1 必须验签通过；至少要有 v2 或 v3。
+            boolean ok = hasExpected && strongOk && v1Ok
                     && signerCount == 1 && fpOk && jarFpOk;
             if (!hasExpected) {
                 r.status(ProbeUtil.NA).detail("未提供期望指纹");
@@ -344,7 +376,8 @@ public final class SignChecks {
             }
 
             StringBuilder detail = new StringBuilder();
-            detail.append("方案齐全：").append(hasV1 && hasV2 && hasV3 ? "是 ✓" : "否 ✗");
+            detail.append("方案：").append(strongOk ? "v2/v3 至少一项 ✓" : "缺 v2/v3 ✗")
+                    .append(v1Present ? (jar.ok ? " · v1 验签通过 ✓" : " · v1 验签失败 ✗") : " · 无 v1");
             detail.append("\nv1 JAR 验签：").append(jar.reason);
             detail.append("\n证书指纹比对：").append(fpOk ? "一致 ✓" : "不一致 ✗");
             detail.append("\n签名者唯一：").append(signerCount == 1 ? "是 ✓" : "否 ✗");

@@ -372,7 +372,7 @@ public final class ProbeUtil {
 
     private static List<String> unfoldLines(String text) {
         List<String> out = new ArrayList<>();
-        for (String raw : text.split("\r?\n")) {
+        for (String raw : text.split("\\r\\n|\\n|\\r")) {
             if (raw.startsWith(" ") && !out.isEmpty()) {
                 int last = out.size() - 1;
                 out.set(last, out.get(last) + raw.substring(1));
@@ -431,9 +431,14 @@ public final class ProbeUtil {
                     if (jca == null) continue;
                     String expected = line.substring(di + 9).trim();
                     ZipEntry e = zf.getEntry(name);
-                    if (e == null) continue;
-                    String actual = digestEntry(zf, e, jca);
                     checked++;
+                    if (e == null) {
+                        // MANIFEST 引用了条目但 APK 里已删除：属于篡改，不能静默跳过。
+                        bad++;
+                        if (badOut != null && !badOut.contains(name)) badOut.add(name);
+                        continue;
+                    }
+                    String actual = digestEntry(zf, e, jca);
                     if (!actual.equals(expected)) {
                         bad++;
                         if (badOut != null && !badOut.contains(name)) badOut.add(name);
@@ -443,6 +448,7 @@ public final class ProbeUtil {
                 zf.close();
             }
         } catch (Throwable ignored) {
+            return new int[]{-1, 0};
         }
         return new int[]{checked, bad};
     }

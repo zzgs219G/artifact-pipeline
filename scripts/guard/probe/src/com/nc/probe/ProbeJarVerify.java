@@ -71,12 +71,11 @@ final class ProbeJarVerify {
                 if (certs == null || certs.length == 0) {
                     return fail(r, "条目未签名或摘要不符: " + name);
                 }
-                boolean matched = ex.isEmpty();
-                for (Certificate c : certs) {
-                    String fp = sha256Hex(c.getEncoded());
-                    if (fp != null && !r.certFps.contains(fp)) r.certFps.add(fp);
-                    if (!ex.isEmpty() && ex.equals(fp)) matched = true;
-                }
+                // 只认叶子/签名证书（certs[0]），不能拿链上任意证书匹配期望指纹。
+                Certificate leaf = certs[0];
+                String fp = sha256Hex(leaf.getEncoded());
+                if (fp != null && !r.certFps.contains(fp)) r.certFps.add(fp);
+                boolean matched = ex.isEmpty() || (fp != null && ex.equals(fp));
                 if (!matched) {
                     return fail(r, "条目签名证书指纹与期望不一致: " + name);
                 }

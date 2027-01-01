@@ -217,7 +217,8 @@ final class AttestVerify {
         r.keymasterLevel = kmLevel;
         r.levelText = levelName(attLevel) + "/" + levelName(kmLevel);
         if (attLevel == 0 || kmLevel == 0) {
-            return fail(r, ST_MISMATCH, "software security level (" + attLevel + "/" + kmLevel + ")");
+            // 模拟器/无硬件 KeyMint 设备：属于设备不支持硬件证明，不是篡改证据。
+            return fail(r, ST_NA, "software attestation unsupported (" + attLevel + "/" + kmLevel + ")");
         }
         if ((attLevel != 1 && attLevel != 2) || (kmLevel != 1 && kmLevel != 2)) {
             return fail(r, ST_MISMATCH, "invalid security level (" + attLevel + "/" + kmLevel + ")");

@@ -931,7 +931,9 @@ jobs:
       # 自变异（删任一检查必须变红）。
       - name: 探针强度回归（#5 验链/challenge/包名/Software + #15 expectedFp/v1 验签）
         if: steps.scope.outputs.code == 'true'
-        run: python3 scripts/guard/probe/tests/test-probe-strength.py
+        run: |
+          python3 scripts/guard/probe/tests/test-probe-strength.py
+          python3 scripts/guard/probe/tests/test-probe-strength.py --self-mutation
 
       # 2027-01-01 分发稳定性修复：钉住 #22 asBinder 兜底/全跳过 NA、#10 反射
       # 失败 NA 与库基类白名单、#11 运行时 ACF、#12 白名单收紧、#23 Parcel 判定、

@@ -83,8 +83,8 @@ public class StrengthHarness {
 
         r = AttestVerify.verifyWithRoots(leafSoft, new byte[][]{leafSoft, root},
                 challenge, pkg, expected, rootsPem);
-        ck(r.status == AttestVerify.ST_MISMATCH && r.reason.contains("software"),
-                "Software security level -> MISMATCH (" + r.reason + ")");
+        ck(r.status == AttestVerify.ST_NA && r.reason.contains("software"),
+                "Software security level -> NA (" + r.reason + ")");
 
         r = AttestVerify.verifyWithRoots(leafNoExt, new byte[][]{leafNoExt, root},
                 challenge, pkg, expected, rootsPem);
@@ -293,7 +293,8 @@ def source_checks():
         ("run5 调用 AttestVerify.verify", "AttestVerify.verify(" in pc),
         ("run5 不再用扩展字节搜索 expectedFp", "indexOfBytes(haystack" not in pc),
         ("run15 调用 ProbeJarVerify.verify(path, ex)", "ProbeJarVerify.verify(path, ex)" in sc),
-        ("run15 v1 必须验签通过才算有 v1", "hasV1 = v1Present && jar.ok" in sc),
+        ("run15 v1 必须验签通过才算有 v1", "boolean v1Ok = !v1Present || jar.ok;" in sc),
+        ("run15 至少 v2/v3 之一", "boolean strongOk = hasV2 || hasV3;" in sc),
         ("run15 比对 expectedFp", "matchesExpected(certs, ex)" in sc),
     ]
     bad = 0

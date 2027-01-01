@@ -121,9 +121,12 @@ public final class ProcessChecks {
             }
             List<String> actual = ProbeUtil.fingerprints(pi);
             String exp = ProbeUtil.norm(expectedFp);
-            boolean ok = (exp != null && !exp.isEmpty())
-                    ? containsFp(actual, exp)
-                    : !actual.isEmpty();
+            if (exp == null || exp.isEmpty()) {
+                return r.status(ProbeUtil.NA)
+                        .value("Original: -\nActual: " + join(actual))
+                        .detail("未提供期望指纹，无法判定是否一致");
+            }
+            boolean ok = containsFp(actual, exp);
             r.status(ok ? ProbeUtil.OK : ProbeUtil.MISMATCH)
                     .value("Original: " + safe(expectedFp) + "\nActual: " + join(actual))
                     .detail("ActivityThread#getPackageManager → binder.transact(3) 原始 PackageInfo，binder="
@@ -225,6 +228,13 @@ public final class ProcessChecks {
             addIfNonEmpty(actual, kv.get("v1"));
             addIfNonEmpty(actual, kv.get("v2"));
             addIfNonEmpty(actual, kv.get("v3"));
+            if (actual.isEmpty()) {
+                // 解析失败/无证书属于“测不了”，不是篡改证据。
+                return r.status(ProbeUtil.NA)
+                        .value("Original: " + safe(expectedFp) + "\nActual: -")
+                        .detail("隔离进程未解析出证书"
+                                + (err == null || err.isEmpty() ? "" : "：" + err));
+            }
             String exp = ProbeUtil.norm(expectedFp);
             boolean ok;
             if (exp != null && !exp.isEmpty()) {
@@ -269,11 +279,13 @@ public final class ProcessChecks {
     public static ProbeResult run5(Context ctx, String expectedFp, String expectedKeyFp) {
         ProbeResult r = new ProbeResult(CHECK5_TITLE);
         KeyStore ks = null;
+        // 每次用唯一 alias，避免并发/多进程探针互相删除同一个 keystore 条目。
+        String alias = ATTEST_ALIAS + "_" + System.nanoTime();
         try {
             ks = KeyStore.getInstance("AndroidKeyStore");
             ks.load(null);
             try {
-                if (ks.containsAlias(ATTEST_ALIAS)) ks.deleteEntry(ATTEST_ALIAS);
+                if (ks.containsAlias(alias)) ks.deleteEntry(alias);
             } catch (Throwable ignored) {
             }
 
@@ -287,7 +299,7 @@ public final class ProcessChecks {
             KeyPairGenerator kpg = KeyPairGenerator.getInstance(
                     KeyProperties.KEY_ALGORITHM_EC, "AndroidKeyStore");
             KeyGenParameterSpec.Builder b = new KeyGenParameterSpec.Builder(
-                    ATTEST_ALIAS,
+                    alias,
                     KeyProperties.PURPOSE_SIGN | KeyProperties.PURPOSE_VERIFY);
             b.setAlgorithmParameterSpec(new ECGenParameterSpec("secp256r1"));
             b.setDigests(KeyProperties.DIGEST_SHA256);
@@ -295,7 +307,7 @@ public final class ProcessChecks {
             kpg.initialize(b.build());
             kpg.generateKeyPair();
 
-            KeyStore.Entry ent = ks.getEntry(ATTEST_ALIAS, null);
+            KeyStore.Entry ent = ks.getEntry(alias, null);
             if (!(ent instanceof KeyStore.PrivateKeyEntry)) {
                 r.status(ProbeUtil.NA).detail("无 attestation：KeyStore 条目为空");
                 return r;
@@ -366,7 +378,7 @@ public final class ProcessChecks {
                     ks = KeyStore.getInstance("AndroidKeyStore");
                     ks.load(null);
                 }
-                ks.deleteEntry(ATTEST_ALIAS);
+                ks.deleteEntry(alias);
             } catch (Throwable ignored) {
             }
         }
@@ -972,7 +984,7 @@ public final class ProcessChecks {
             }
 
             r.status(detections.isEmpty() ? ProbeUtil.OK : ProbeUtil.MISMATCH)
-                    .value("8 项类身份 + CREATOR + Unsafe，异常 " + detections.size() + " 项")
+                    .value("9 项类身份 + CREATOR + Unsafe，异常 " + detections.size() + " 项")
                     .detail(detail.toString().trim());
             return r;
         } catch (Throwable t) {

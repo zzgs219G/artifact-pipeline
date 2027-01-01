@@ -16,10 +16,10 @@ OUT_APK="$OUT_DIR/probe-harness.apk"
 ANDROID_JAR="${ANDROID_JAR:-}"
 if [[ -z "$ANDROID_JAR" ]]; then
   shopt -s nullglob
-  _cands=("$HOME"/android-sdk/platforms/android-37/android.jar
-          "$HOME"/android-sdk/platforms/android-*/android.jar
-          "${ANDROID_HOME:-}"/platforms/android-*/android.jar
-          "${ANDROID_SDK_ROOT:-}"/platforms/android-*/android.jar)
+  _cands=("${ANDROID_HOME:-}"/platforms/android-*/android.jar
+          "${ANDROID_SDK_ROOT:-}"/platforms/android-*/android.jar
+          "$HOME"/android-sdk/platforms/android-37/android.jar
+          "$HOME"/android-sdk/platforms/android-*/android.jar)
   shopt -u nullglob
   for _c in "${_cands[@]+"${_cands[@]}"}"; do
     [[ -f "$_c" ]] || continue
@@ -31,9 +31,9 @@ if [[ -z "$AAPT2" ]]; then
   AAPT2="$(command -v aapt2 || true)"
   if [[ -z "$AAPT2" ]]; then
     shopt -s nullglob
-    _a=("$HOME/android-sdk-tools-static-aarch64/build-tools/aapt2"
-        "${ANDROID_HOME:-}"/build-tools/*/aapt2
-        "${ANDROID_SDK_ROOT:-}"/build-tools/*/aapt2)
+    _a=("${ANDROID_HOME:-}"/build-tools/*/aapt2
+        "${ANDROID_SDK_ROOT:-}"/build-tools/*/aapt2
+        "$HOME/android-sdk-tools-static-aarch64/build-tools/aapt2")
     shopt -u nullglob
     for _c in "${_a[@]+"${_a[@]}"}"; do [[ -x "$_c" ]] && { AAPT2="$_c"; break; }; done
   fi
@@ -43,16 +43,30 @@ if [[ -z "$ZIPALIGN" ]]; then
   ZIPALIGN="$(command -v zipalign || true)"
   if [[ -z "$ZIPALIGN" ]]; then
     shopt -s nullglob
-    _z=("$HOME/android-sdk-tools-static-aarch64/build-tools/zipalign"
-        "${ANDROID_HOME:-}"/build-tools/*/zipalign
-        "${ANDROID_SDK_ROOT:-}"/build-tools/*/zipalign)
+    _z=("${ANDROID_HOME:-}"/build-tools/*/zipalign
+        "${ANDROID_SDK_ROOT:-}"/build-tools/*/zipalign
+        "$HOME/android-sdk-tools-static-aarch64/build-tools/zipalign")
     shopt -u nullglob
     for _c in "${_z[@]+"${_z[@]}"}"; do [[ -x "$_c" ]] && { ZIPALIGN="$_c"; break; }; done
   fi
 fi
-APKSIGNER="${APKSIGNER:-$(command -v apksigner || true)}"
+APKSIGNER="${APKSIGNER:-}"
+if [[ -z "$APKSIGNER" ]]; then
+  APKSIGNER="$(command -v apksigner || true)"
+  if [[ -z "$APKSIGNER" ]]; then
+    shopt -s nullglob
+    _s=("${ANDROID_HOME:-}"/build-tools/*/apksigner
+        "${ANDROID_SDK_ROOT:-}"/build-tools/*/apksigner
+        "$HOME"/android-sdk-tools-static-aarch64/build-tools/apksigner)
+    shopt -u nullglob
+    for _c in "${_s[@]+"${_s[@]}"}"; do [[ -x "$_c" ]] && { APKSIGNER="$_c"; break; }; done
+  fi
+fi
 for f in "$D8_JAR" "${ANDROID_JAR:-}" "${AAPT2:-}" "${APKSIGNER:-}" "${ZIPALIGN:-}"; do
   [[ -n "$f" && -e "$f" ]] || { echo "❌ 缺依赖: ${f:-<未找到>}" >&2; exit 1; }
+done
+for t in javac java keytool openssl python3; do
+  command -v "$t" >/dev/null 2>&1 || { echo "❌ 缺依赖命令: $t" >&2; exit 1; }
 done
 mkdir -p "$OUT_DIR"
 WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
