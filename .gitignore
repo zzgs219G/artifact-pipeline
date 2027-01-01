@@ -103,3 +103,6 @@ scripts/*/*.so.stamp
 
 # git commit -F 用的临时 message 文件（2026-12-22 踩过：`git add -A` 把它一起提交了）
 .cm
+
+# 本地探针构建产物（build-probe-apk.sh 输出；apk 已由 *.apk 忽略）
+/scripts/guard/probe/out/
