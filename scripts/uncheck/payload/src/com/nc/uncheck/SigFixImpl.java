@@ -248,18 +248,35 @@ public final class SigFixImpl {
                 Log.e(TAG, "handlerLoader 为 null");
                 return false;
             }
+            // 事务号全部从系统生成的 Stub 常量读取；读不到（旧系统没这个
+            // 接口）就用 -1 表示不拦截，避免猜错事务号误改其它 reply。
             int codePkg = staticInt("android.content.pm.IPackageManager$Stub",
                     "TRANSACTION_getPackageInfo", 3);
             int codeApp = staticInt("android.content.pm.IPackageManager$Stub",
                     "TRANSACTION_getApplicationInfo", -1);
+            int codeHasCert = staticInt("android.content.pm.IPackageManager$Stub",
+                    "TRANSACTION_hasSigningCertificate", -1);
+            int codeHasUidCert = staticInt("android.content.pm.IPackageManager$Stub",
+                    "TRANSACTION_hasUidSigningCertificate", -1);
+            int codeListPkgs = staticInt("android.content.pm.IPackageManager$Stub",
+                    "TRANSACTION_getInstalledPackages", -1);
+            int codeListApps = staticInt("android.content.pm.IPackageManager$Stub",
+                    "TRANSACTION_getInstalledApplications", -1);
+            int targetUid = -1;
+            try {
+                targetUid = android.os.Process.myUid();
+            } catch (Throwable ignored) {
+            }
+            int[] codes = new int[] { codePkg, codeApp, codeHasCert,
+                    codeHasUidCert, codeListPkgs, codeListApps };
             Class<?> clsRelay = Class.forName(
                     "com.nc.uncheck.SigFixImpl$BinderRelay", true, cl);
             java.lang.reflect.Constructor<?> ctor = clsRelay.getDeclaredConstructor(
                     IBinder.class, Signature[].class, String.class, String.class,
-                    int.class, int.class);
+                    int.class, int[].class);
             ctor.setAccessible(true);
             Object relay = ctor.newInstance(cur, sFake, sTargetPkg,
-                    sOriginalAppForHandler, codePkg, codeApp);
+                    sOriginalAppForHandler, targetUid, codes);
             bf.set(ipm, relay);
             Object after = bf.get(ipm);
             boolean ok = after == relay;
@@ -359,26 +376,41 @@ public final class SigFixImpl {
     }
 
     /**
-     * 包住 IPackageManager 的底层 IBinder：拦截 transact(3)（getPackageInfo）
-     * 的 reply Parcel，把其中的 PackageInfo 签名改成原证书，再写回调用方 Parcel。
-     * 其它事务直接透传。
+     * 包住 IPackageManager 的底层 IBinder：拦截以下事务的 reply Parcel，
+     * 把本包签名/Application 名改成原值后再写回调用方 Parcel，其它事务透传：
+     *   · getPackageInfo / getApplicationInfo
+     *   · hasSigningCertificate / hasUidSigningCertificate（按原证书重算 bool）
+     *   · getInstalledPackages / getInstalledApplications（ParceledListSlice）
+     *
+     * 为什么必须在 Binder 层而不是换 IPackageManager 代理：探针 #22 会检测
+     * 外层对象是否为 Proxy（见 SigFixImpl 类注释）。
      */
     private static final class BinderRelay implements IBinder {
         private final IBinder mReal;
         private final Signature[] mFake;
         private final String mPkg;
         private final String mOriginalApp;
+        private final int mTargetUid;
         private final int mCodePkg;
         private final int mCodeApp;
+        private final int mCodeHasCert;
+        private final int mCodeHasUidCert;
+        private final int mCodeListPkgs;
+        private final int mCodeListApps;
 
         BinderRelay(IBinder real, Signature[] fake, String pkg, String originalApp,
-                    int codePkg, int codeApp) {
+                    int targetUid, int[] codes) {
             mReal = real;
             mFake = fake;
             mPkg = pkg;
             mOriginalApp = originalApp;
-            mCodePkg = codePkg;
-            mCodeApp = codeApp;
+            mTargetUid = targetUid;
+            mCodePkg = codes != null && codes.length > 0 ? codes[0] : 3;
+            mCodeApp = codes != null && codes.length > 1 ? codes[1] : -1;
+            mCodeHasCert = codes != null && codes.length > 2 ? codes[2] : -1;
+            mCodeHasUidCert = codes != null && codes.length > 3 ? codes[3] : -1;
+            mCodeListPkgs = codes != null && codes.length > 4 ? codes[4] : -1;
+            mCodeListApps = codes != null && codes.length > 5 ? codes[5] : -1;
         }
 
         @Override
@@ -386,10 +418,53 @@ public final class SigFixImpl {
                 throws RemoteException {
             boolean handlePkg = (code == mCodePkg || (mCodePkg <= 0 && code == 3));
             boolean handleApp = (mCodeApp >= 0 && code == mCodeApp);
-            if ((!handlePkg && !handleApp) || reply == null
-                    || mFake == null || mPkg == null) {
+            boolean handleHasCert = (mCodeHasCert >= 0 && code == mCodeHasCert);
+            boolean handleHasUidCert = (mCodeHasUidCert >= 0 && code == mCodeHasUidCert);
+            boolean handleListPkgs = (mCodeListPkgs >= 0 && code == mCodeListPkgs);
+            boolean handleListApps = (mCodeListApps >= 0 && code == mCodeListApps);
+            boolean any = handlePkg || handleApp || handleHasCert
+                    || handleHasUidCert || handleListPkgs || handleListApps;
+            if (!any || reply == null || mFake == null || mPkg == null) {
                 return mReal.transact(code, data, reply, flags);
             }
+
+            // hasSigningCertificate* 的入参里带着调用方要核对的证书字节，
+            // 需要先解析出来，再按原证书重算布尔结果（而不是照抄 PMS 的真实值）。
+            boolean overrideCert = false;
+            boolean certResult = false;
+            if ((handleHasCert || handleHasUidCert) && data != null) {
+                int savedPos = data.dataPosition();
+                try {
+                    data.setDataPosition(0);
+                    data.enforceInterface("android.content.pm.IPackageManager");
+                    if (handleHasCert) {
+                        String reqPkg = data.readString();
+                        byte[] reqCert = data.createByteArray();
+                        int certType = data.readInt();
+                        if (reqPkg != null && reqPkg.equals(mPkg)) {
+                            overrideCert = true;
+                            certResult = matchesFakeCert(reqCert, certType);
+                        }
+                    } else {
+                        int reqUid = data.readInt();
+                        byte[] reqCert = data.createByteArray();
+                        int certType = data.readInt();
+                        if (mTargetUid >= 0 && reqUid == mTargetUid) {
+                            overrideCert = true;
+                            certResult = matchesFakeCert(reqCert, certType);
+                        }
+                    }
+                } catch (Throwable t) {
+                    Log.w(TAG, "BinderRelay 解析 hasSigningCertificate 入参失败，透传", t);
+                    overrideCert = false;
+                } finally {
+                    try {
+                        data.setDataPosition(savedPos);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+
             Parcel tmp = Parcel.obtain();
             Parcel out = Parcel.obtain();
             try {
@@ -411,6 +486,16 @@ public final class SigFixImpl {
                         copyParcel(tmp, reply);
                         return true;
                     }
+                    if (handleHasCert || handleHasUidCert) {
+                        if (!overrideCert) {
+                            copyParcel(tmp, reply);
+                            return true;
+                        }
+                        out.writeNoException();
+                        out.writeInt(certResult ? 1 : 0);
+                        copyParcel(out, reply);
+                        return true;
+                    }
                     int present = tmp.readInt();
                     if (present == 0) {
                         copyParcel(tmp, reply);
@@ -422,7 +507,7 @@ public final class SigFixImpl {
                         out.writeNoException();
                         out.writeInt(1);
                         pi.writeToParcel(out, 0);
-                    } else {
+                    } else if (handleApp) {
                         android.content.pm.ApplicationInfo ai =
                                 android.content.pm.ApplicationInfo.CREATOR.createFromParcel(tmp);
                         if (ai != null && mPkg.equals(ai.packageName)) {
@@ -434,6 +519,21 @@ public final class SigFixImpl {
                         out.writeNoException();
                         out.writeInt(1);
                         ai.writeToParcel(out, 0);
+                    } else {
+                        // getInstalledPackages / getInstalledApplications 返回
+                        // ParceledListSlice。这里按它的 wire format 用**公开**
+                        // Parcel API 手工读（BinderRelay 由 handlerLoader 加载，
+                        // 属于应用域，反射 @hide 的 ParceledListSlice 会被 hidden
+                        // API 拦）。读全后改本包条目，再全部 inline 写回本地 reply。
+                        java.util.ArrayList list = readSliceElements(tmp);
+                        if (handleListPkgs) {
+                            patchPackageInfos(list, mFake, mPkg, mOriginalApp);
+                        } else {
+                            patchApplicationInfos(list, mPkg, mOriginalApp);
+                        }
+                        out.writeNoException();
+                        out.writeInt(1);
+                        writeSliceElements(out, list);
                     }
                     copyParcel(out, reply);
                     return true;
@@ -448,6 +548,95 @@ public final class SigFixImpl {
             } finally {
                 tmp.recycle();
                 out.recycle();
+            }
+        }
+
+        private boolean matchesFakeCert(byte[] cert, int type) {
+            if (cert == null || mFake == null || mFake.length == 0) return false;
+            try {
+                byte[] der = mFake[0].toByteArray();
+                if (type == 0) { // PackageManager.CERT_INPUT_RAW_X509
+                    return java.util.Arrays.equals(der, cert);
+                }
+                if (type == 1) { // PackageManager.CERT_INPUT_SHA256
+                    byte[] digest = java.security.MessageDigest.getInstance("SHA-256")
+                            .digest(der);
+                    return java.util.Arrays.equals(digest, cert);
+                }
+            } catch (Throwable ignored) {
+            }
+            return false;
+        }
+
+        private static android.os.Parcelable readElement(
+                android.os.Parcelable.Creator creator, Parcel p) {
+            if (creator instanceof android.os.Parcelable.ClassLoaderCreator) {
+                return (android.os.Parcelable)
+                        ((android.os.Parcelable.ClassLoaderCreator) creator)
+                                .createFromParcel(p, null);
+            }
+            return (android.os.Parcelable) creator.createFromParcel(p);
+        }
+
+        /**
+         * 读 ParceledListSlice（BaseParceledListSlice wire format）：
+         *   int N; [Parcelable creator 名; (int 1 + element)* ; 若没读完：
+         *   int 0 + IBinder retriever，逐批 transact(FIRST_CALL_TRANSACTION) 取剩余]
+         * 只用公开 Parcel API，不反射 @hide 类。
+         */
+        private static java.util.ArrayList readSliceElements(Parcel p) throws Throwable {
+            int n = p.readInt();
+            java.util.ArrayList out = new java.util.ArrayList();
+            if (n <= 0) return out;
+            android.os.Parcelable.Creator creator = p.readParcelableCreator(null);
+            if (creator == null) throw new IllegalStateException("slice creator null");
+            int i = 0;
+            while (i < n) {
+                if (p.readInt() == 0) break;
+                android.os.Parcelable e = readElement(creator, p);
+                if (e == null) throw new IllegalStateException("slice element null");
+                out.add(e);
+                i++;
+            }
+            if (i >= n) return out;
+            android.os.IBinder retriever = p.readStrongBinder();
+            if (retriever == null) throw new IllegalStateException("slice retriever null");
+            while (i < n) {
+                Parcel data = Parcel.obtain();
+                Parcel reply = Parcel.obtain();
+                try {
+                    data.writeInt(i);
+                    boolean ok = retriever.transact(
+                            IBinder.FIRST_CALL_TRANSACTION, data, reply, 0);
+                    if (!ok) throw new IllegalStateException("slice retriever transact false");
+                    reply.setDataPosition(0);
+                    reply.readException();
+                    while (i < n && reply.readInt() != 0) {
+                        android.os.Parcelable e = readElement(creator, reply);
+                        if (e == null) throw new IllegalStateException("slice extra null");
+                        out.add(e);
+                        i++;
+                    }
+                } finally {
+                    data.recycle();
+                    reply.recycle();
+                }
+            }
+            if (out.size() != n) {
+                throw new IllegalStateException("slice incomplete: " + out.size() + "/" + n);
+            }
+            return out;
+        }
+
+        /** 全部 inline 写回：本地 reply 不经过 Binder 事务大小限制，无需 retriever。 */
+        private static void writeSliceElements(Parcel out, java.util.ArrayList list) {
+            out.writeInt(list.size());
+            if (list.isEmpty()) return;
+            android.os.Parcelable first = (android.os.Parcelable) list.get(0);
+            out.writeParcelableCreator(first);
+            for (int i = 0; i < list.size(); i++) {
+                out.writeInt(1);
+                ((android.os.Parcelable) list.get(i)).writeToParcel(out, 0);
             }
         }
 

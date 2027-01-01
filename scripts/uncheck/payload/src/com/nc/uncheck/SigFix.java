@@ -309,15 +309,42 @@ public final class SigFix {
      */
     public static android.content.pm.PackageInfo getPackageArchiveInfo(
             android.content.pm.PackageManager pm, String path, int flags) {
+        return getPackageArchiveInfoInternal(pm, path, flags, null);
+    }
+
+    /**
+     * API 33+ 的 `getPackageArchiveInfo(String, PackageInfoFlags)` 重载。
+     * 第三个参数故意用 Object：Android <33 没有 PackageInfoFlags 这个类，
+     * 若在方法描述符里直接引用它，老系统类验证阶段就会失败。
+     */
+    public static android.content.pm.PackageInfo getPackageArchiveInfoFlags(
+            android.content.pm.PackageManager pm, String path, Object flags) {
+        return getPackageArchiveInfoInternal(pm, path, 0, flags);
+    }
+
+    private static android.content.pm.PackageInfo callGetPackageArchiveInfo(
+            android.content.pm.PackageManager pm, String path, int flags, Object flagsObj) {
+        try {
+            if (flagsObj != null) {
+                Class<?> flagsCls = Class.forName(
+                        "android.content.pm.PackageManager$PackageInfoFlags");
+                java.lang.reflect.Method m = pm.getClass().getMethod(
+                        "getPackageArchiveInfo", String.class, flagsCls);
+                return (android.content.pm.PackageInfo) m.invoke(pm, path, flagsObj);
+            }
+            return pm.getPackageArchiveInfo(path, flags);
+        } catch (Throwable t) {
+            Log.w(TAG, "getPackageArchiveInfo 原始调用失败", t);
+            return null;
+        }
+    }
+
+    private static android.content.pm.PackageInfo getPackageArchiveInfoInternal(
+            android.content.pm.PackageManager pm, String path, int flags, Object flagsObj) {
         if (pm == null) {
             return null;
         }
-        android.content.pm.PackageInfo pi = null;
-        try {
-            pi = pm.getPackageArchiveInfo(path, flags);
-        } catch (Throwable t) {
-            Log.w(TAG, "getPackageArchiveInfo 原始调用失败", t);
-        }
+        android.content.pm.PackageInfo pi = callGetPackageArchiveInfo(pm, path, flags, flagsObj);
         if (pi == null) {
             java.io.File dst = null;
             try {
@@ -375,7 +402,8 @@ public final class SigFix {
                     int rc = pr.waitFor();
                     pr.destroy();
                     if (rc == 0 && dst.isFile() && dst.length() > 0) {
-                        pi = pm.getPackageArchiveInfo(dst.getAbsolutePath(), flags);
+                        pi = callGetPackageArchiveInfo(
+                                pm, dst.getAbsolutePath(), flags, flagsObj);
                     }
                 }
             } catch (Throwable t) {
@@ -400,13 +428,17 @@ public final class SigFix {
                             try {
                                 android.content.pm.Signature[] arr =
                                         pi.signingInfo.getApkContentsSigners();
-                                if (arr != null && arr.length > 0) arr[0] = fake[0];
+                                if (arr != null && arr.length > 0) {
+                                    for (int i = 0; i < arr.length; i++) arr[i] = fake[0];
+                                }
                             } catch (Throwable ignored) {
                             }
                             try {
                                 android.content.pm.Signature[] hist =
                                         pi.signingInfo.getSigningCertificateHistory();
-                                if (hist != null && hist.length > 0) hist[0] = fake[0];
+                                if (hist != null && hist.length > 0) {
+                                    for (int i = 0; i < hist.length; i++) hist[i] = fake[0];
+                                }
                             } catch (Throwable ignored) {
                             }
                         }

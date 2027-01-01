@@ -572,16 +572,22 @@ def _super_desc_of(path):
 ARCHIVE_CALL_RE = re.compile(
     r'^(\s*)invoke-virtual(/range)?(\s+)(\{[^}]*\}),\s*'
     r'Landroid/content/pm/PackageManager;->getPackageArchiveInfo'
-    r'\(Ljava/lang/String;I\)Landroid/content/pm/PackageInfo;\s*$')
+    r'\((?:Ljava/lang/String;I|'
+    r'Ljava/lang/String;Landroid/content/pm/PackageManager\$PackageInfoFlags;)'
+    r'\)Landroid/content/pm/PackageInfo;\s*$')
 ARCHIVE_HELPER_TARGET = (
     'Lcom/nc/uncheck/SigFix;->getPackageArchiveInfo'
     '(Landroid/content/pm/PackageManager;Ljava/lang/String;I)'
     'Landroid/content/pm/PackageInfo;')
+ARCHIVE_HELPER_TARGET_FLAGS = (
+    'Lcom/nc/uncheck/SigFix;->getPackageArchiveInfoFlags'
+    '(Landroid/content/pm/PackageManager;Ljava/lang/String;Ljava/lang/Object;)'
+    'Landroid/content/pm/PackageInfo;')
 
 
 def patch_archive_info_calls(decompiled_dir):
-    """把目标 App 里的 PackageManager.getPackageArchiveInfo(String,int) 调用点
-    改写成 SigFix.getPackageArchiveInfo(pm,path,flags)。
+    """把目标 App 里的 PackageManager.getPackageArchiveInfo(String,int) /
+    (String,PackageInfoFlags) 调用点改写成 SigFix 里的兜底实现。
 
     为什么：去签包的 origin.apk 签名与内容不自洽，Android 17 上
     getPackageArchiveInfo 返回 null；Java 代理覆盖不到这个进程内解析 API。
@@ -607,12 +613,15 @@ def patch_archive_info_calls(decompiled_dir):
                 changed = False
                 out = []
                 for ln in lines:
-                    m = ARCHIVE_CALL_RE.match(ln.rstrip('\r\n'))
+                    line = ln.rstrip('\r\n')
+                    m = ARCHIVE_CALL_RE.match(line)
                     if m and CALL_MARKER not in ln:
                         indent, rng, sep, regs = m.group(1), m.group(2) or '', m.group(3), m.group(4)
+                        target = (ARCHIVE_HELPER_TARGET_FLAGS
+                                  if 'PackageInfoFlags' in line else ARCHIVE_HELPER_TARGET)
                         out.append(indent + CALL_MARKER + ' archive-info\n')
                         out.append(f'{indent}invoke-static{rng}{sep}{regs}, '
-                                   + ARCHIVE_HELPER_TARGET + '\n')
+                                   + target + '\n')
                         changed = True
                     else:
                         out.append(ln)

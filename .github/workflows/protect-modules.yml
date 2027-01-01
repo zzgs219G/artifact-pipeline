@@ -684,7 +684,8 @@ jobs:
       #   test-sigfix-sdone               → 半生效却置 sDone 永不重试（跨源不一致闪退）
       #   test-binderrelay-safety         → BinderRelay 异常吞成 true 空 reply / 多签名者 / appInfo className
       #   test-low-risk-fixes             → inject 跳过 annotation / axml vtype 偏移 / build.sh javac 失败不吞
-      - name: uncheck 载荷与配置回归（9 套）
+      #   test-binderrelay-m1             → hasSigningCertificate/列表 ParceledListSlice/getPackageArchiveInfo flags
+      - name: uncheck 载荷与配置回归（10 套）
         if: steps.scope.outputs.code == 'true'
         run: |
           python3 scripts/uncheck/tests/test-uncheck-extract-nativelibs.py
@@ -696,6 +697,7 @@ jobs:
           python3 scripts/uncheck/tests/test-sigfix-sdone.py
           python3 scripts/uncheck/tests/test-binderrelay-safety.py
           python3 scripts/uncheck/tests/test-low-risk-fixes.py
+          python3 scripts/uncheck/tests/test-binderrelay-m1.py
 
       - name: anti-diff 冒烟（含报错三十一~四十一回归）
         if: steps.scope.outputs.code == 'true'
