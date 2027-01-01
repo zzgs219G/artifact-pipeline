@@ -18,7 +18,10 @@ U3（2027-01-01）后的纯 dex/zip 装配流程（与 jian_box UncheckPipeline 
   - 原路径需要 apktool 解包 + smali 注入调用点 + dexlib2 汇编 + dex 版本头还原；
   - SigFixApp 兼容性修好后（2027-01-01），Manifest 挂 Application 即可在
     Provider/Application/Activity 之前装上 hook，无需改原 dex 字节；
-  - 原包 dex 逐字节保留，dpt 壳拼在 classes.dex 尾部的数据也不再被重编破坏。
+  - 原包 dex 逐字节保留（U3 起），不再 smali 重编/插调用点；
+  - ⚠️ dpt --packer 加壳包（F-P1-7）不支持：ACF 先加载 libxixin.so（证书绑定，
+    换签即崩）、业务 dex 方法体抽空进 assets/xixin_data 由壳恢复、壳保存的
+    Application 名会绕过 SigFixApp。入口会显式拒绝并列出证据，不产出坏包。
 
 ⚠️ 产物未签名。装上之前必须自己签（本模块不碰 keystore）。
 """
@@ -48,6 +51,62 @@ SIG_BLOCK_MAGIC = b'APK Sig Block 42'
 def next_dex_name(names):
     """下一可用 dex 文件名（复用 scripts/lib/lib-dex.py 的 max+1 单一真相）。"""
     return _libdex.next_dex_name(names)
+
+
+def detect_dpt_packer(src_names, app_class, app_acf):
+    """识别 dpt --packer 加壳包（F-P1-7），返回命中的证据列表（空 = 不是）。
+
+    为什么 U3 的「原 dex 逐字节保留」还不够：
+      · dpt 默认 AppComponentFactory=ProxyComponentFactory 在系统创建
+        SigFixApp 之前先加载 libxixin.so，其 init_array 用当前 APK 签名证书
+        派生 .bitcode 密钥——换签则直接 abort；壳保存的 Application 名还会
+        让 ProxyComponentFactory 忽略传入的 className（SigFixApp 永不执行）。
+      · 业务 dex 的方法体被抽空进 assets/xixin_data，由 libxixin.so 运行时
+        恢复；外层只保留尾部 xixin_dexes.zip 无法直接运行。
+      · 完整支持 = 在去校验里实现 dpt 脱壳（解密 xixin_config/xixin_data、
+        还原所有方法体、剥离壳与 ACF），风险与维护面过大，故入口显式拒绝。
+    判据（任一命中即拒绝）：
+      · dpt 固定资产名：assets/xixin_config、assets/xixin_data、
+        assets/xixin_dexes.zip、assets/xixin/xixin_config、*/libxixin.so；
+      · Manifest Application/ACF 为 dpt 壳类：<shellPkg>.ProxyApplication /
+        <shellPkg>.ProxyComponentFactory（默认 com.luoyesiqiu.shell 或
+        自动 <包名>.shell）。
+    """
+    evidence = []
+
+    def add(item):
+        if item and item not in evidence:
+            evidence.append(item)
+
+    def norm_java(value):
+        v = (value or '').strip()
+        if v.startswith('L') and v.endswith(';'):
+            v = v[1:-1].replace('/', '.')
+        return v
+
+    app_norm = norm_java(app_class)
+    acf_norm = norm_java(app_acf)
+    app_is_dpt = app_norm.endswith('.ProxyApplication')
+    acf_is_dpt = acf_norm.endswith('.ProxyComponentFactory')
+    app_strong = (app_norm == 'com.luoyesiqiu.shell.ProxyApplication'
+                  or app_norm.endswith('.shell.ProxyApplication'))
+    acf_strong = (acf_norm == 'com.luoyesiqiu.shell.ProxyComponentFactory'
+                  or acf_norm.endswith('.shell.ProxyComponentFactory'))
+    if (app_is_dpt and acf_is_dpt) or app_strong:
+        add(f'Manifest android:name={app_norm}')
+    if (app_is_dpt and acf_is_dpt) or acf_strong:
+        add(f'Manifest android:appComponentFactory={acf_norm}')
+
+    exact_assets = {
+        'assets/xixin_config', 'assets/xixin_data', 'assets/xixin_dexes.zip',
+        'assets/xixin/xixin_config', 'assets/xixin/xixin_data',
+    }
+    for n in src_names:
+        if n in exact_assets:
+            add(n)
+        elif n == 'libxixin.so' or n.endswith('/libxixin.so'):
+            add(n)
+    return evidence
 
 
 # ───────────────────────── zip 组装 ─────────────────────────
@@ -215,6 +274,32 @@ def run(in_apk, out_apk, keep_work=None, api=30):
             raise RuntimeError(
                 '输入 APK 已经是去校验产物（含 assets/nc_sigfix/origin.apk），'
                 '拒绝二次去校验（origin 会套娃丢失原签名块）')
+
+        # Manifest 解析提前到提证书之前：dpt --packer 加壳包必须在任何改写/提取前
+        # fail-fast（F-P1-7），不能产出看似成功但一启动就被壳拒绝的坏包。
+        axml_edit = _LL.import_by_relpath(
+            'axml_edit', ('scripts', 'uncheck', 'axml_edit.py'), repo_root=_ROOT)
+        mf = os.path.join(work, 'AndroidManifest.xml')
+        with open(mf, 'wb') as f:
+            f.write(manifest_bytes)
+        manifest = axml_edit.parse_manifest(mf)
+        app_acf = axml_edit.get_app_component_factory(mf)
+        dpt_evidence = detect_dpt_packer(src_names, manifest.get('app_class'), app_acf)
+        if dpt_evidence:
+            raise RuntimeError(
+                '输入 APK 是 dpt --packer 加壳包，去校验不支持直接处理（F-P1-7）。\n'
+                '  检测证据:\n' +
+                ''.join(f'    - {e}\n' for e in dpt_evidence) +
+                '  原因: dpt 的 AppComponentFactory 在 SigFixApp 之前加载 libxixin.so'
+                '（.bitcode 密钥绑定原签名证书，换签后壳初始化直接失败）；业务 dex 方法体'
+                '被抽空进 assets/xixin_data 由壳运行时恢复；壳保存的 Application 名会绕过'
+                ' SigFixApp 实例化。U3 保留原 dex 字节只解决尾部 zip，不解决上述结构冲突。\n'
+                '  建议: 使用未勾选 --packer 的加固包，或先人工脱壳还原成普通 APK 再去校验。')
+        if manifest.get('app_class') == 'Lcom/nc/uncheck/SigFixApp;':
+            raise RuntimeError(
+                '输入 APK 的 Application 已经是 com.nc.uncheck.SigFixApp，'
+                '拒绝二次去校验（原 Application 名会丢失）')
+
         new_dex = next_dex_name(src_names)
         print(f'   原 dex: {", ".join(sorted(orig_dexes))} → 新增引导 dex: {new_dex}')
 
@@ -227,17 +312,7 @@ def run(in_apk, out_apk, keep_work=None, api=30):
         cert_b64 = base64.b64encode(cert_der).decode('ascii')
         print(f'   原证书 DER: {len(cert_der)} 字节 → Base64 {len(cert_b64)} 字符')
 
-        # 2) Manifest 改写
-        axml_edit = _LL.import_by_relpath(
-            'axml_edit', ('scripts', 'uncheck', 'axml_edit.py'), repo_root=_ROOT)
-        mf = os.path.join(work, 'AndroidManifest.xml')
-        with open(mf, 'wb') as f:
-            f.write(manifest_bytes)
-        manifest = axml_edit.parse_manifest(mf)
-        if manifest.get('app_class') == 'Lcom/nc/uncheck/SigFixApp;':
-            raise RuntimeError(
-                '输入 APK 的 Application 已经是 com.nc.uncheck.SigFixApp，'
-                '拒绝二次去校验（原 Application 名会丢失）')
+        # 2) Manifest 信息（改写在第 4 步）
         original_app_java = None
         if manifest.get('app_class'):
             d = manifest['app_class']
@@ -245,6 +320,8 @@ def run(in_apk, out_apk, keep_work=None, api=30):
                 original_app_java = d[1:-1].replace('/', '.')
         print(f"   包名: {manifest.get('package')}")
         print(f"   Application: {original_app_java or '(无自定义)'}")
+        if app_acf:
+            print(f"   AppComponentFactory: {app_acf}")
 
         # 3) native 层 libusign.so 按原包 ABI 投放（决定是否改 extractNativeLibs）
         lib_dir = os.path.join(_HERE, 'payload', 'lib')
