@@ -17,6 +17,21 @@ Android Key Attestation：
    `docs/技术专题/AI接手文档-2027-01-01.md`）。无 TEE/无 keystore2
    （Android < 12）返回 NA 降级。
 
+## 预编译静态库（2027-01-01，省 NDK 编译时间）
+
+- 与每包参数无关的 **57/65 个编译单元**（每个 ABI）提前编成静态库：
+  `third_party/mbedtls/library/*.c`（24）+ `aidl_gen/src/*.cpp`（27）+
+  `src/{attest_verify.c,attest_retry.c,attest_keystore2.cpp,attest_binder_shim.cpp,attest_cxx_stubs.c,ndk_shims.cpp}`（6）。
+- 产物：`prebuilt/<abi>/libnc_attest_pre.a` + `BUILD_INFO`（源码/标志指纹/NDK r29），
+  已 `llvm-strip --strip-debug` 缩体积；`protect.sh` 普通构建校验指纹后只现场编
+  `attest_entry.c`（含每包生成的 `attest_expected.h`）与 guard 每包源，并链接该 `.a`。
+- 混淆/VMP（Amice 插件要处理全部编译单元）或预编译指纹过期时自动回落全源码编译。
+- 重新生成：`bash scripts/guard/attest/build-prebuilt.sh`（必须官方 Linux x86_64 NDK r29；
+  本地 Termux aarch64 NDK 有已知产物 SIGILL 问题，不要用于入库）或在 GitHub Actions
+  手动跑 `Build attest prebuilt static lib` workflow 下载 artifact；改了覆盖源文件或
+  `lib-ndk.sh` 的编译 flags 后必须重跑，并同步 `prebuilt_hash.py` 的 `FLAGS_VERSION`。
+  回归：`python3 scripts/guard/attest/tests/test-attest-prebuilt.py`（已接入 CI）。
+
 ## 重试与降级（M5，2027-01-01）
 
 - 仅对瞬态错误在**后台 attest 线程**内重试：`ResponseCode` 22/24/25/27（RKP 池临时空/AAID 临时失败）

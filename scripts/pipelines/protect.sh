@@ -2299,35 +2299,52 @@ if [[ $WANT_SIGCHECK -eq 1 ]]; then
   # C/C++ 直连 keystore2 + mbedTLS 验链；源文件拷到 SIG_DST 由两级 wildcard
   # 自动收进 libnc.so。默认随 --sigcheck 启用；--no-attest 可关闭。
   if [[ $WANT_ATTEST -eq 1 && -d "$ROOT/scripts/guard/attest/src" ]]; then
-    cp "$ROOT/scripts/guard/attest/src/"*.c "$ROOT/scripts/guard/attest/src/"*.cpp \
-       "$ROOT/scripts/guard/attest/src/"*.h "$SIG_DST/"
     if [[ ! -f "$WORK/attest_expected.h" ]]; then
       echo "❌ attest_expected.h 未生成 —— Key Attestation 模块拒绝 fail-open" >&2
       exit 1
     fi
-    cp "$WORK/attest_expected.h" "$SIG_DST/attest_expected.h"
-    # aidl_gen / mbedtls 是编译硬依赖：缺失直接 fail-fast，不再静默跳过
-    if [[ ! -d "$ROOT/scripts/guard/attest/aidl_gen/include" \
-       || ! -d "$ROOT/scripts/guard/attest/aidl_gen/src" ]]; then
-      echo "❌ Key Attestation 缺少 aidl_gen（include/src）—— 拒绝静默跳过" >&2
-      exit 1
+    # 2027-01-01：普通构建优先用提前编译的静态库（mbedtls + aidl_gen +
+    # 固定 attest 6 源 = 57/65 个编译单元），只现场编 attest_entry.c 与
+    # guard 每包源。混淆/VMP 必须让插件处理全部编译单元 → 回落全源码；
+    # 预编译库源码/标志指纹过期也回落全源码（并打印原因，不静默用旧库）。
+    _attest_prebuilt_dir="$ROOT/scripts/guard/attest/prebuilt"
+    if [[ $WANT_OBFUSCATE -eq 0 && $WANT_VMP -eq 0 ]] \
+       && python3 "$ROOT/scripts/guard/attest/prebuilt_hash.py" \
+            --check "$_attest_prebuilt_dir" >/dev/null 2>&1; then
+      cp "$ROOT/scripts/guard/attest/src/"*.h "$SIG_DST/"
+      cp "$ROOT/scripts/guard/attest/src/attest_entry.c" "$SIG_DST/"
+      cp "$WORK/attest_expected.h" "$SIG_DST/attest_expected.h"
+      ATTEST_PREBUILT_DIR="$_attest_prebuilt_dir"
+      echo "[attest] 使用预编译静态库（mbedtls/aidl/固定 attest）: $_attest_prebuilt_dir"
+    else
+      ATTEST_PREBUILT_DIR=""
+      echo "[attest] 现场编译全部源码（未用预编译库：混淆/VMP 或预编译库缺失/指纹过期）"
+      cp "$ROOT/scripts/guard/attest/src/"*.c "$ROOT/scripts/guard/attest/src/"*.cpp \
+         "$ROOT/scripts/guard/attest/src/"*.h "$SIG_DST/"
+      cp "$WORK/attest_expected.h" "$SIG_DST/attest_expected.h"
+      # aidl_gen / mbedtls 是编译硬依赖：缺失直接 fail-fast，不再静默跳过
+      if [[ ! -d "$ROOT/scripts/guard/attest/aidl_gen/include" \
+         || ! -d "$ROOT/scripts/guard/attest/aidl_gen/src" ]]; then
+        echo "❌ Key Attestation 缺少 aidl_gen（include/src）—— 拒绝静默跳过" >&2
+        exit 1
+      fi
+      if [[ ! -d "$ROOT/scripts/guard/attest/third_party/mbedtls/library" \
+         || ! -d "$ROOT/scripts/guard/attest/third_party/mbedtls/include" ]]; then
+        echo "❌ Key Attestation 缺少 third_party/mbedtls —— 拒绝静默跳过" >&2
+        exit 1
+      fi
+      mkdir -p "$WORK/project/jni/attest_aidl"
+      # 生成头在 include/{aidl,android}/...，加 -I attest_aidl 后 <aidl/...> 可解析
+      cp -r "$ROOT/scripts/guard/attest/aidl_gen/include/." "$WORK/project/jni/attest_aidl/"
+      # 生成 .cpp 拍平放进 attest_aidl/（Android.mk wildcard 只收一级）
+      if ! compgen -G "$ROOT/scripts/guard/attest/aidl_gen/src/*.cpp" >/dev/null; then
+        echo "❌ Key Attestation aidl_gen/src 下没有 .cpp" >&2
+        exit 1
+      fi
+      cp "$ROOT/scripts/guard/attest/aidl_gen/src/"*.cpp "$WORK/project/jni/attest_aidl/"
+      rm -rf "$WORK/project/jni/mbedtls"
+      cp -r "$ROOT/scripts/guard/attest/third_party/mbedtls" "$WORK/project/jni/mbedtls"
     fi
-    if [[ ! -d "$ROOT/scripts/guard/attest/third_party/mbedtls/library" \
-       || ! -d "$ROOT/scripts/guard/attest/third_party/mbedtls/include" ]]; then
-      echo "❌ Key Attestation 缺少 third_party/mbedtls —— 拒绝静默跳过" >&2
-      exit 1
-    fi
-    mkdir -p "$WORK/project/jni/attest_aidl"
-    # 生成头在 include/{aidl,android}/...，加 -I attest_aidl 后 <aidl/...> 可解析
-    cp -r "$ROOT/scripts/guard/attest/aidl_gen/include/." "$WORK/project/jni/attest_aidl/"
-    # 生成 .cpp 拍平放进 attest_aidl/（Android.mk wildcard 只收一级）
-    if ! compgen -G "$ROOT/scripts/guard/attest/aidl_gen/src/*.cpp" >/dev/null; then
-      echo "❌ Key Attestation aidl_gen/src 下没有 .cpp" >&2
-      exit 1
-    fi
-    cp "$ROOT/scripts/guard/attest/aidl_gen/src/"*.cpp "$WORK/project/jni/attest_aidl/"
-    rm -rf "$WORK/project/jni/mbedtls"
-    cp -r "$ROOT/scripts/guard/attest/third_party/mbedtls" "$WORK/project/jni/mbedtls"
   fi
 fi
 

@@ -82,8 +82,13 @@ EOF
 
 PATH="$NDK:$PATH" ndk-build -j"$(nproc)" -C "$PROJ" >/dev/null
 mkdir -p "$OUT_DIR/armeabi-v7a" "$OUT_DIR/arm64-v8a"
+STRIP="$(ls "$NDK"/toolchains/llvm/prebuilt/*/bin/llvm-strip 2>/dev/null | head -1)"
 for abi in armeabi-v7a arm64-v8a; do
   cp "$PROJ/obj/local/$abi/libnc_attest_pre.a" "$OUT_DIR/$abi/libnc_attest_pre.a"
+  # 只删调试段（不删符号/不影响链接），入库体积 8MB → ~1.3MB/ABI
+  if [[ -n "$STRIP" && -x "$STRIP" ]]; then
+    "$STRIP" --strip-debug "$OUT_DIR/$abi/libnc_attest_pre.a"
+  fi
 done
 python3 "$_HERE/prebuilt_hash.py" --write "$OUT_DIR" >/dev/null
 echo "✅ 预编译静态库已生成: $OUT_DIR"

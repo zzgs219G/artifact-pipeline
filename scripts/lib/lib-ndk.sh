@@ -412,6 +412,25 @@ EOF
     echo "  [mk] so 加密设施: 静态库形态 (按 ABI 选 libnox.a)"
   fi
 
+  # ── Key Attestation 预编译静态库（2027-01-01）─────────────────────
+  # 只覆盖与每包参数无关的 57/65 个编译单元（mbedtls 24 + aidl_gen 27 +
+  # 固定 attest 6），由 scripts/guard/attest/build-prebuilt.sh 提前编译；
+  # 每包变的 attest_entry.c（attest_expected.h）与 guard 源仍现场编译。
+  # 仅普通构建（未开混淆/VMP）使用；protect.sh 通过 prebuilt_hash.py 校验
+  # 源码/标志指纹后才导出 ATTEST_PREBUILT_DIR，过期/混淆构建自动回落源码。
+  if [[ -n "${ATTEST_PREBUILT_DIR:-}" ]]; then
+    cat >> "$jni/Android.mk" <<EOF
+
+# Key Attestation 预编译静态库（按 ABI 选 libnc_attest_pre.a）
+ATTEST_PRE_LIB := $ATTEST_PREBUILT_DIR/\$(TARGET_ARCH_ABI)/libnc_attest_pre.a
+ifeq (\$(wildcard \$(ATTEST_PRE_LIB)),)
+  \$(error 缺少预编译静态库 \$(ATTEST_PRE_LIB) —— 请跑 scripts/guard/attest/build-prebuilt.sh)
+endif
+LOCAL_LDFLAGS += -Wl,--whole-archive \$(ATTEST_PRE_LIB) -Wl,--no-whole-archive
+EOF
+    echo "  [mk] Key Attestation 预编译静态库: 按 ABI 选 libnc_attest_pre.a"
+  fi
+
   # ⚠️ include $(BUILD_SHARED_LIBRARY) 必须放在【所有 LOCAL_* 赋值之后】。
   # 2026-10-19 CI 实证：此前 include 写在中间，后面追加的
   # LOCAL_CFLAGS/LOCAL_CPPFLAGS 全部无效 —— 因为 ndk-build 在 include

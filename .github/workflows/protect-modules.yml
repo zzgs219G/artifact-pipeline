@@ -924,6 +924,7 @@ jobs:
           python3 scripts/guard/attest/tests/test-attest-entry-host.py
           python3 scripts/guard/attest/tests/test-attest-retry-host.py
           python3 scripts/guard/attest/tests/test-aidl-manual-patches.py
+          python3 scripts/guard/attest/tests/test-attest-prebuilt.py
 
       # 2027-01-01 M2（U11）：探针 #5 Key Attestation 严格验链/challenge/包名/
       # Software 判失败；#15 验 expectedFp 与 v1 JAR 真验签。宿主行为测试 +
