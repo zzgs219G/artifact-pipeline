@@ -170,7 +170,8 @@ cp "$GUARD_SRC"/nc_guard_boot.c "$GUARD_SRC"/nc_guard_probe.c \
    "$GUARD_SRC"/nc_guard_paths.c "$GUARD_SRC"/nc_guard_paths.h \
    "$GUARD_SRC"/nc_guard_internal.h \
    "$GUARD_SRC"/nc_guard_xor.c "$GUARD_SRC"/nc_guard_crypto.c \
-   "$GUARD_SRC"/nc_guard_report.c "$WORK/"
+   "$GUARD_SRC"/nc_guard_report.c "$GUARD_SRC"/nc_guard_decoy.c \
+   "$GUARD_SRC"/nc_guard_strdec.c "$WORK/"
 # ⚠️ 2026-11-08：补 nc_guard_internal.h + nc_guard_xor.c + nc_guard_crypto.c。
 #    nox 在 2026-11-06 拆文件时本清单没同步，导致 T1 编译报
 #    "'nc_guard_internal.h' file not found"（ncg_boot_key / ncguard_stub_recover
@@ -179,7 +180,7 @@ cp "$GUARD_SRC"/nc_guard_boot.c "$GUARD_SRC"/nc_guard_probe.c \
 # 2026-11-22：第六次复发 —— nox 在 2026-11-13 新增 nc_guard_report.c
 #    （提供 ncg_trace / ncg_report_*），本文件的【拷贝清单】与两处【编译清单】
 #    都没同步 → dlopen 报 "cannot locate symbol ncg_trace" → T4 恒 -999。
-#    判据以 nox 的 LIB_SRCS 为准（make-zip-lib.sh:91，当前 8 个 .c）。
+#    判据以 nox 的 LIB_SRCS 为准（make-zip-lib.sh，当前 10 个 .c：含 decoy/strdec）。
 cp "$SRC"/nc_link.c "$SRC"/env_check.c "$SRC"/env_probes.c \
    "$SRC"/env_internal.h "$SRC"/sig_check.c "$WORK/"
 # ⚠️ 2026-11-25：日志抽取到 nc_log 模块后，sig_check.c 与 env_check.c 都
@@ -214,13 +215,13 @@ LDFLAGS="-Wl,--gc-sections -Wl,--build-id=none -Wl,--version-script=hide.map"
 python3 "$ROOT/scripts/guard/log/make-sig-log.py" \
      sig_check.c env_check.c env_probes.c nc_log.c sig_log_data.h >siglog.log 2>&1 || true
 # ⚠️ 清单必须与 nox 的 LIB_SRCS 一致（2026-11-22）：
-#   nc_guard_boot probe key paths jni xor crypto **report**
-#   漏了 report 会导致 ncg_trace / ncg_report_* 未定义 → dlopen 报
-#   "cannot locate symbol ncg_trace" → T4 恒返回 -999（真机上是 SIGILL 级问题）。
-#   历史上这里是 7 个文件，nox 在 2026-11-13 加 nc_guard_report.c 后没同步。
+#   nc_guard_boot probe key paths jni xor crypto report **decoy strdec**
+#   漏了 report/strdec 会导致 ncg_trace / ncguard_str_prepare 未定义 →
+#   dlopen 报 "cannot locate symbol ..." → T4 恒返回 -999。
+#   历史上这里是 7/8 个文件，nox 后续加 report/decoy/strdec 后多次没同步。
 if clang $CFLAGS -I. nc_guard_boot.c nc_guard_probe.c nc_guard_jni.c \
         nc_guard_key.c nc_guard_paths.c nc_guard_xor.c nc_guard_crypto.c \
-        nc_guard_report.c \
+        nc_guard_report.c nc_guard_decoy.c nc_guard_strdec.c \
         nc_link.c env_check.c env_probes.c sig_check.c nc_log.c \
         $LDFLAGS -o libnc.so 2>build.log; then
     ok "T1 编译通过（$(stat -c%s libnc.so) B）"
@@ -1001,8 +1002,9 @@ if [ -f libnc.so ] && [ -n "${APK:-}" ] && [ -f "$APK" ]; then
     CF="-fPIC -shared -fvisibility=hidden -fno-ident -Oz \
         -ffunction-sections -fdata-sections -DNC_GUARD_SECTIONED"
     if clang $CF -I. nc_guard_boot.c nc_guard_probe.c nc_guard_jni.c \
-            nc_guard_key.c nc_guard_report.c \
-            nc_link.c env_check.c env_probes.c sig_check.c \
+            nc_guard_key.c nc_guard_paths.c nc_guard_xor.c nc_guard_crypto.c \
+            nc_guard_report.c nc_guard_decoy.c nc_guard_strdec.c \
+            nc_link.c env_check.c env_probes.c sig_check.c nc_log.c \
             -Wl,--gc-sections -Wl,--build-id=none -Wl,--strip-all \
             -o libnc_stripped.so 2>strip.log; then
         # ① strip 后 .symtab/.strtab 应归零
