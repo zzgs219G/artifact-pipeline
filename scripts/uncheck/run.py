@@ -540,12 +540,13 @@ def run(in_apk, out_apk, keep_work=None, api=30):
         cfg = {
             'cert': cert_b64,
             'originalApp': original_app_java or '',
-            # hook 分层（2026-11-27）：1=核心 2=+at/readlink
-            # 3=与2同(兼容旧值) 4=+openat2 5=+statx 6=+opendir(默认=全量)。
-            # 4/5/6 是为定位"哪个新接口导致 WebView 网络异常"而拆的细分档。
-            # 为什么可降档：18 个 hook 全挂会波及与校验无关的代码 ——
-            # 实测 JMComic(Capacitor WebView) 两层模式下图片/网络加载失败，
-            # 仅 Java 层正常；降到核心档可兼顾覆盖与兼容。
+            # hook 分层：1=核心 2=+at/readlink 3=与2同(兼容旧值)
+            # 4=+openat2 5=+statx 6=+opendir/exec(默认=全量)。
+            # 2026-11-27 曾记录 JMComic 两层模式图片/网络失败，但当时
+            # extractNativeLibs=false 导致 native 实际从未加载，且旧版无条件
+            # 双 ABI 投放会翻转主 ABI；修复后 2027-01-01 用 JMComic 2.1.17
+            # 真机复测默认 level 6 的 WebView 首页/图片/网络均正常。保留分档
+            # 供异常时 --hook-level 降档排障。
             'hookLevel': int(os.environ.get('USIGN_HOOK_LEVEL', '6')),
         }
         if os.environ.get('USIGN_NO_SIGFIX') == '1':

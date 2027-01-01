@@ -73,10 +73,12 @@ public final class SigFix {
     /** 原版证书的 Signature[] 缓存（伪造用） */
     private static android.content.pm.Signature[] sFakeSig;
 
-    /** hook 分层（2026-11-27）：1=核心 2=+at/readlink 3=同2 4=+openat2 5=+statx 6=+opendir(缺省)。
-     *  为什么可降档：18 个 hook 全挂会波及与校验无关的代码 —— 实测
-     *  JMComic(Capacitor WebView) 在两层模式下图片/网络加载失败，
-     *  仅 Java 层正常。详见 nativeHookApkPath 调用点的注释。 */
+    /** hook 分层（2026-11-27；2027-01-01 复测更正）：1=核心 2=+at/readlink
+     *  3=同2 4=+openat2 5=+statx 6=+opendir/exec(缺省)。
+     *  历史记录「JMComic 两层模式图片/网络失败」当时 extractNativeLibs 未修、
+     *  native 实际从未加载，且旧版无条件投双 ABI 会翻转主 ABI；修复后
+     *  JMComic 2.1.17 默认 level 6 真机 WebView 首页/图片/网络均正常。
+     *  仍保留分档：遇到异常可用 --hook-level 降档排障。 */
     private static int sHookLevel = 6;
 
     private SigFix() {
@@ -616,10 +618,9 @@ public final class SigFix {
             System.load(so.getAbsolutePath());
             Log.i(TAG, "native 库已加载: " + so.getAbsolutePath());
 
-            /* hook 分层（2026-11-27）：level 从 sigfix.json 的 hookLevel 读，
-             * 缺省 6（全量）。1=核心 2=+at/readlink 4/5/6 逐个加新接口。
-             * 为什么要能降档：18 个 hook 全挂会波及与校验无关的代码 ——
-             * 实测 JMComic(Capacitor) 两层模式下图片/网络加载失败。 */
+            /* hook 分层：level 从 sigfix.json 的 hookLevel 读，缺省 6（全量）。
+             * 1=核心 2=+at/readlink 4/5/6 逐个加新接口。2027-01-01 复测
+             * JMComic 2.1.17 默认 6 正常；保留分档供异常时降档排障。 */
             boolean ok = nativeHookApkPath(apkPath, rep.getAbsolutePath(), sHookLevel);
             if (ok) {
                 sNativeDone = true;

@@ -175,6 +175,7 @@ LAUNCHER.onCreate              ← 最晚，兜底
 注入时放进 `assets/nc_sigfix/origin.apk`，运行时释放到 `codeCacheDir`）。
 
 覆盖路径类 libc 函数，按 `hookLevel` 分档注册（默认档 6 = 全量）。
+2027-01-01 真机复测 JMComic 2.1.17 默认档 WebView 图片/网络正常（旧失败记录因 native 未加载 + ABI 翻转，已修）。
 真机实测**真实生效 14 个**：
 
 ```

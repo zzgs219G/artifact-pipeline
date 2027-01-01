@@ -14,6 +14,10 @@
 >   - #4 隔离进程 `ParcelFileDescriptor` + `readlink(/proc/self/fd/N)` 检查 fd 是否真指向 `sourceDir`（抓 memfd/origin）；
 >   - #19 增加反射调用 `getPackageArchiveInfo` 路径（抓只改直接 invoke-virtual 的方案）；
 >   - #22 检查 `IPackageManager$Stub$Proxy` 内部 IBinder 字段是否被替换（抓 SRPatch FakeIBinder/mRemote 包装）。
+> - 2027-01-01 M2 加强（用户同意）：
+>   - #5 `ProcessChecks.run5` 调 `AttestVerify.verify`：严格解析 KeyDescription，要求 TEE/StrongBox（Software 判失败）、随机 challenge 一致、包名一致、原证书 SHA-256 在 signatureDigests 中、证书链逐级验签并锚定内嵌 Google 根；
+>   - #15 `SignChecks.run15` 调 `ProbeJarVerify.verify`：`JarFile(verify=true)` 真验 v1 JAR 签名并逐条目核对期望证书指纹，同时要求 v1/v2/v3 证书均匹配 expectedFp；
+>   - 宿主测试 `tests/test-probe-strength.py`（含 `--self-mutation`），已接入 CI。
 
 ## 23 项检查
 
@@ -39,6 +43,8 @@ scripts/guard/probe/
 ├── src/com/nc/probe/
 │   ├── ProbeResult.java          单项结果模型（title/status/value/detail/ms）
 │   ├── ProbeUtil.java            哈希/证书/APK(v1+v2/v3 Signing Block)/maps 工具
+│   ├── AttestVerify.java         #5 Key Attestation 纯 Java 校验核心（DER/链/challenge/包名/摘要）
+│   ├── ProbeJarVerify.java       #15 v1 JAR 真验签（纯 java.util.jar）
 │   ├── SignChecks.java           #1 #3 #7 #13 #15 #19 #20
 │   ├── EnvChecks.java            #6 #8 #9 #10 #11 #12 #16 #21 #22 #23
 │   ├── ProcessChecks.java        #2 #4 #5 #14 #17 #18
@@ -46,6 +52,7 @@ scripts/guard/probe/
 │   └── ProbeEngine.java          调度 1..23 项 + 统计
 ├── build-probe.sh                javac → d8 → out/probe.dex
 ├── tests/test-probe-build.sh     宿主断言：23 标题 / 23 个 runX / 类齐全
+├── tests/test-probe-strength.py  #5/#15 宿主行为测试 + 自变异
 └── README.md
 ```
 
@@ -77,7 +84,5 @@ bash scripts/guard/probe/build-probe-apk.sh      # → out/probe-harness.apk（�
 ## 验收
 
 - 宿主：编译 + dex 结构断言（`tests/test-probe-build.sh`）。
-- 真机：**待做** —— 同一台设备、同一组被测 APK（原包 / 去签包）上，
-  与原版 `签名探针_2.0.apk` 的 23 项 `status/value/detail` 逐项对拍；
-  不一致先查本模块实现。
+- 真机（2027-01-01 Android 17 红米）：原签名探针 **23/0**（#5 TEE/TEE 4 级链验证通过、#15 v1 验签 5 条目通过）；去签+key B 探针 **21/2**（#5 摘要不匹配、#14 直连，符合预期）。
 - 未接入 `protect.sh` / `Guard` / `inject-javacheck.py`（尚未修改冻结代码）。

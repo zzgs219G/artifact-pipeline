@@ -317,40 +317,43 @@ public final class ProcessChecks {
                         + ATTESTATION_OID + "（密钥可能是软件实现）");
                 return r;
             }
-
-            boolean found = false;
-            String matchedHex = "未匹配";
-            byte[] haystack = ext;
-            if (expectedBytes != null && expectedBytes.length > 0) {
-                found = indexOfBytes(haystack, expectedBytes) >= 0;
-                if (!found) {
-                    // 链上其余证书的扩展也一并搜
-                    for (int i = 1; i < chain.length; i++) {
-                        if (!(chain[i] instanceof X509Certificate)) continue;
-                        try {
-                            byte[] e2 = ((X509Certificate) chain[i])
-                                    .getExtensionValue(ATTESTATION_OID);
-                            if (e2 != null && indexOfBytes(e2, expectedBytes) >= 0) {
-                                found = true;
-                                break;
-                            }
-                        } catch (Throwable ignored) {
-                        }
-                    }
-                }
-                if (found) matchedHex = ProbeUtil.hex(expectedBytes);
+            if (expectedBytes == null || expectedBytes.length != 32) {
+                r.status(ProbeUtil.NA).detail("未提供期望证书指纹（" + safe(expectedFp) + "）");
+                return r;
             }
 
-            String level = securityLevel(ext);
+            byte[][] ders = new byte[chain.length][];
+            for (int i = 0; i < chain.length; i++) {
+                if (chain[i] instanceof X509Certificate) {
+                    try {
+                        ders[i] = ((X509Certificate) chain[i]).getEncoded();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
             String pkg;
             try {
                 pkg = ctx.getPackageName();
             } catch (Throwable t) {
                 pkg = "-";
             }
-            r.status(found ? ProbeUtil.OK : ProbeUtil.MISMATCH)
+            AttestVerify.Result vr = AttestVerify.verify(
+                    ders[0], ders, challenge, pkg, expectedBytes);
+
+            String status;
+            if (vr.status == AttestVerify.ST_OK) status = ProbeUtil.OK;
+            else if (vr.status == AttestVerify.ST_NA) status = ProbeUtil.NA;
+            else if (vr.status == AttestVerify.ST_ERR) status = ProbeUtil.ERR;
+            else status = ProbeUtil.MISMATCH;
+
+            String matchedHex = vr.digestOk ? ProbeUtil.hex(expectedBytes) : "未匹配";
+            r.status(status)
                     .value("Original: " + safe(expectedFp) + "\nActual: " + matchedHex)
-                    .detail("安全等级：" + level + " · " + chain.length + " 级证书链\n包名：" + pkg);
+                    .detail("安全等级：" + vr.levelText + " · " + chain.length + " 级证书链\n"
+                            + "包名：" + pkg + "（" + (vr.packageOk ? "一致 ✓" : "不一致/未校验 ✗") + "）\n"
+                            + "challenge：" + (vr.challengeOk ? "一致 ✓" : "不一致/未校验 ✗") + "\n"
+                            + "证书链：" + (vr.chainOk ? "验证通过 ✓" : "未通过/未校验 ✗") + "\n"
+                            + "结果：" + vr.reason);
             return r;
         } catch (Throwable t) {
             Throwable c = unwrap(t);
@@ -366,45 +369,6 @@ public final class ProcessChecks {
                 ks.deleteEntry(ATTEST_ALIAS);
             } catch (Throwable ignored) {
             }
-        }
-    }
-
-    private static String securityLevel(byte[] ext) {
-        try {
-            byte[] der = ext;
-            // 剥外层 OCTET STRING（getExtensionValue 返回的是 OCTET STRING 包 OCTET STRING）
-            for (int i = 0; i < 3 && der != null && der.length >= 2 && der[0] == 0x04; i++) {
-                int[] lv = readDerLength(der, 1);
-                if (lv == null) break;
-                int len = lv[0];
-                int off = lv[1];
-                if (len < 0 || off + len > der.length) break;
-                byte[] inner = new byte[len];
-                System.arraycopy(der, off, inner, 0, len);
-                der = inner;
-            }
-            if (der == null || der.length < 3 || der[0] != 0x30) return "未知";
-            int pos = 1;
-            int[] lv = readDerLength(der, pos);
-            if (lv == null) return "未知";
-            pos = lv[1];
-            // KeyDescription ::= SEQUENCE { attestationVersion INTEGER,
-            //   attestationSecurityLevel ENUMERATED, ... }
-            if (pos >= der.length || der[pos] != 0x02) return "未知";
-            int[] intLv = readDerLength(der, pos + 1);
-            if (intLv == null) return "未知";
-            pos = intLv[1] + intLv[0];
-            if (pos + 2 >= der.length || der[pos] != 0x0a) return "未知";
-            int sl = der[pos] + 1;
-            int[] enumLv = readDerLength(der, sl);
-            if (enumLv == null || enumLv[1] >= der.length) return "未知";
-            int val = der[enumLv[1]] & 0xff;
-            if (val == 0) return "Software（可伪造）";
-            if (val == 1) return "TEE";
-            if (val == 2) return "StrongBox";
-            return "未知(" + val + ")";
-        } catch (Throwable t) {
-            return "未知";
         }
     }
 

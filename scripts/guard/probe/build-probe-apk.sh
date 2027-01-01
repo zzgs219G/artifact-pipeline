@@ -54,7 +54,18 @@ with zipfile.ZipFile(base) as zin, zipfile.ZipFile(out, 'w', allowZip64=True) as
 PY
 "$ZIPALIGN" -f -p 4 "$WORK/unsigned.apk" "$WORK/aligned.apk" >/dev/null
 "$APKSIGNER" sign --ks "$KEYSTORE" --ks-pass pass:android --key-pass pass:android \
-  --ks-key-alias probe --out "$OUT_APK" "$WORK/aligned.apk" >/dev/null
+  --ks-key-alias probe --v1-signing-enabled true --v2-signing-enabled true \
+  --v3-signing-enabled true --out "$OUT_APK" "$WORK/aligned.apk" >/dev/null
+# 自检：v1/v2/v3 必须都真验过（--min-sdk-version 23 才会验 v1；
+# manifest minSdk=26 时 apksigner verify 默认跳过 v1，容易误以为 v1 不存在）
+VERIFY_OUT="$("$APKSIGNER" verify --verbose --min-sdk-version 23 "$OUT_APK" 2>&1 || true)"
+for scheme in "v1 scheme" "v2 scheme" "v3 scheme"; do
+  if ! printf '%s\n' "$VERIFY_OUT" | grep -q "Verified using $scheme.*: true"; then
+    echo "❌ 探针包签名方案缺失: $scheme" >&2
+    printf '%s\n' "$VERIFY_OUT" >&2
+    exit 1
+  fi
+done
 echo "✅ $OUT_APK"
 echo "   cert=$CERT_FP"
 echo "   key=$KEY_FP"

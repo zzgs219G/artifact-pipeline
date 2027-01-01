@@ -35,12 +35,11 @@ usage() {
                     3 = 2（兼容旧值）
                     4 = 3 + openat2
                     5 = 4 + statx
-                    6 = 5 + opendir（默认，覆盖最广）
+                    6 = 5 + opendir/exec（默认，覆盖最广）
   --java-only     只做 Java 层（不投放 libusign.so）
-                  默认是「Java + native」两层。某些 App（尤其 WebView /
-                  Capacitor / Flutter 类）被 native 层 libc 重定向影响后
-                  会出现网络或图片加载失败 —— 那类 App 多半只用
-                  PackageManager 校验，Java 层就够了。
+                  默认是「Java + native」两层。若个别 App 出现网络/图片
+                  加载异常，可先试 --hook-level 1 或 --java-only 排障
+                  （JMComic 2.1.17 已复测默认 6 正常）。
 
   （原 --full-origin 全量副本参数已于 2026-11-24 移除：该分支从未被
     实现，恒走数据复用打包 zip-reuse.py）

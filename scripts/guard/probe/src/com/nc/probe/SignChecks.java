@@ -52,6 +52,16 @@ public final class SignChecks {
         return false;
     }
 
+    private static boolean containsFp(List<String> actual, String expectedFp) {
+        String ex = ProbeUtil.norm(expectedFp);
+        if (ex == null || ex.isEmpty()) return false;
+        if (actual == null) return false;
+        for (String a : actual) {
+            if (ex.equals(ProbeUtil.norm(a))) return true;
+        }
+        return false;
+    }
+
     // ───────────────────── 1. PackageManager ─────────────────────
 
     public static ProbeResult run1(Context ctx, String expectedFp, String expectedKeyFp) {
@@ -307,9 +317,13 @@ public final class SignChecks {
         try {
             String path = ctx.getApplicationInfo().sourceDir;
             ProbeUtil.ApkCerts c = ProbeUtil.parseApk(path);
-            boolean hasV1 = c.v1 != null;
+            String ex = ProbeUtil.norm(expectedFp);
+            ProbeJarVerify.Result jar = ProbeJarVerify.verify(path, ex);
+
+            boolean v1Present = c.v1 != null;
             boolean hasV2 = c.v2 != null;
             boolean hasV3 = c.v3 != null;
+            boolean hasV1 = v1Present && jar.ok;
 
             int signerCount = -1;
             String pmErr = null;
@@ -322,14 +336,31 @@ public final class SignChecks {
                 pmErr = t.getClass().getSimpleName() + ": " + t.getMessage();
             }
 
-            r.value("v1=" + (hasV1 ? "有" : "无")
+            r.value("v1=" + (v1Present ? "有" : "无")
+                    + (v1Present && !jar.ok ? "(验签失败)" : "")
                     + "  v2=" + (hasV2 ? "有" : "无")
                     + "  v3=" + (hasV3 ? "有" : "无")
                     + "  签名者=" + signerCount);
 
-            boolean ok = hasV1 && hasV2 && hasV3 && signerCount == 1;
+            boolean hasExpected = ex != null && !ex.isEmpty();
+            List<String> certs = new ArrayList<>();
+            if (c.v1 != null) certs.add(c.v1);
+            if (c.v2 != null) certs.add(c.v2);
+            if (c.v3 != null) certs.add(c.v3);
+            boolean fpOk = hasExpected && !certs.isEmpty() && matchesExpected(certs, ex);
+            boolean jarFpOk = jar.ok && (jar.certFps.isEmpty() || !hasExpected
+                    || containsFp(jar.certFps, ex));
+            boolean ok = hasExpected && hasV1 && hasV2 && hasV3
+                    && signerCount == 1 && fpOk && jarFpOk;
+            if (!hasExpected) {
+                r.status(ProbeUtil.NA).detail("未提供期望指纹");
+                return r;
+            }
+
             StringBuilder detail = new StringBuilder();
             detail.append("方案齐全：").append(hasV1 && hasV2 && hasV3 ? "是 ✓" : "否 ✗");
+            detail.append("\nv1 JAR 验签：").append(jar.reason);
+            detail.append("\n证书指纹比对：").append(fpOk ? "一致 ✓" : "不一致 ✗");
             detail.append("\n签名者唯一：").append(signerCount == 1 ? "是 ✓" : "否 ✗");
             if (pmErr != null) detail.append("\nPackageManager 读取失败：").append(pmErr);
             if (!c.errors.isEmpty()) detail.append("\n解析告警：").append(c.errors);
