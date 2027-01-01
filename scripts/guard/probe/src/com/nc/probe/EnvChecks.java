@@ -1185,8 +1185,13 @@ public final class EnvChecks {
                     if ("mNativePtr".equals(n)) hasNativePtr = true;
                 }
                 c4 = "声明字段 " + fs.length + " 个：" + join(names, ",");
-                c4Bad = !(hasStringCreator && hasNativePtr);
-                c4 += c4Bad ? "（缺关键字段 ✗）" : "（关键字段齐 ✓）";
+                // 官方文档确认 Class.getDeclaredFields() 会过滤非 SDK 成员；AOSP Parcel
+                // 字段数跨版本 97~129，本机只暴露 public-api 的 STRING_CREATOR 与
+                // unsupported 的 mNativePtr。只要求公开字段 STRING_CREATOR 存在，
+                // mNativePtr 仅展示，避免不同 Android/OEM 上误报。
+                c4Bad = !hasStringCreator;
+                c4 += hasStringCreator ? "（STRING_CREATOR ✓" : "（缺 STRING_CREATOR ✗";
+                c4 += hasNativePtr ? " · mNativePtr ✓）" : " · mNativePtr 未暴露）";
             } catch (Throwable t) {
                 c4 = "反射失败：" + desc(t);
                 c4Err = true;

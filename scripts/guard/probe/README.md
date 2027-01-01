@@ -30,6 +30,11 @@
 >   - #4/#17 隔离服务超时 4s → 8s；#5 唯一 alias 防并发冲突；
 >   - `build-probe-apk.sh` 支持从 `ANDROID_HOME`/`ANDROID_SDK_ROOT`/`PATH` 查找工具（含 apksigner）；
 >   - 源码稳定性回归 `tests/test-probe-stability.py`（含 `--self-mutation`）已接入 CI；`test-probe-strength.py --self-mutation` 也已进 CI。
+> - 跨版本事实（2027-01-02 联网核对 AOSP / 官方文档）：
+>   - `IPackageManager.aidl` 中 `getPackageInfo` 始终是第 3 个方法（事务码 3，Android 8/10/12/13/14/15/16/17 一致）；flags 在 Android 12 及以前是 `int`，Android 13（API 33）起改为 `long`，与 `transactGetPackageInfo` 的 `SDK_INT >= 33` 分支一致。
+>   - 官方文档确认 `Class.getDeclaredFields()/getDeclaredMethods()` 会过滤非 SDK 成员；AOSP `Parcel.java` 字段数在 Android 8.1/10/14/15 分别为 97/102/119/129，本机只暴露 `STRING_CREATOR`（public-api）与 `mNativePtr`（unsupported）。因此 #23 只要求公开字段 `STRING_CREATOR` 存在。
+>   - `LoadedApk.mAppComponentFactory` 与 `getAppFactory()` 在 hiddenapi-flags 中是 `lo-prio,max-target-o`（targetSdk > 26 被拦），所以 targetSdk 34 的测试壳取不到运行时 ACF，#11 返回 `NA` 是如实结果；要真验运行时 ACF 需要 hidden API bypass 或换公开信号。
+>   - `ActivityThread.sPackageManager`、`ApplicationPackageManager.mPM`、`LoadedApk.mApplication` 为 `unsupported`；本机 Android 17 可读，但不是公开契约，跨版本/OEM 仍需真机矩阵。
 
 ## 23 项检查
 

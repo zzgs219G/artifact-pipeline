@@ -61,7 +61,8 @@ def build_checks(texts):
         ("#12 隐藏 API 失败归 NA", "隐藏 API 不可用：" in env),
         ("#23 不硬编码 Parcel 字段数",
          "boolean c4Bad = false;" in env and "boolean hasStringCreator = false;" in env
-         and "hasNativePtr = true;" in env and "fs.length != 2" not in env),
+         and "c4Bad = !hasStringCreator;" in env
+         and "mNativePtr 未暴露" in env and "fs.length != 2" not in env),
         ("#23 不产生清空豁免副作用",
          'vm.getDeclaredMethod("getHiddenApiExemptions")' in env
          and "setHiddenApiExemptions(new String[0])" not in env),
