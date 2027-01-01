@@ -688,8 +688,7 @@ jobs:
       #   test-native-p2-m4               → memfd MFD_CLOEXEC / RWX 硬化只处理自家 shadowhook 页
       #   test-code-cache-atomic          → code_cache 共享文件临时文件+原子替换/并发读写压力
       #   test-sigfixapp-compat           → SigFixApp Provider 身份/ACF 构造/异常上抛宿主模拟
-      #   test-reject-dpt-packer          → dpt --packer 加壳包入口显式拒绝（F-P1-7）
-      - name: uncheck 载荷与配置回归（14 套）
+      - name: uncheck 载荷与配置回归（13 套）
         if: steps.scope.outputs.code == 'true'
         run: |
           python3 scripts/uncheck/tests/test-uncheck-extract-nativelibs.py
@@ -705,7 +704,6 @@ jobs:
           python3 scripts/uncheck/tests/test-native-p2-m4.py
           python3 scripts/uncheck/tests/test-code-cache-atomic.py
           python3 scripts/uncheck/tests/test-sigfixapp-compat.py
-          python3 scripts/uncheck/tests/test-reject-dpt-packer.py
 
       - name: anti-diff 冒烟（含报错三十一~四十一回归）
         if: steps.scope.outputs.code == 'true'

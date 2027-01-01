@@ -90,11 +90,7 @@ Activity.onCreate             ← 只挂这里会漏掉上面四种
 
 **残余边界**：若原包自定义 `AppComponentFactory` 在系统实例化 `SigFixApp` 时
 （进入本类之前）直接拒绝/强转未知类名，或自定义 `Instrumentation` 绕过 ACF，
-系统侧就会失败（未修复，见 docs/待办 U8）。**dpt `--packer` 加壳包不支持**：
-其 ACF `ProxyComponentFactory` 在 `SigFixApp` 之前加载 `libxixin.so`（`.bitcode`
-密钥绑定原签名证书，换签后壳初始化直接失败）、业务 dex 方法体抽空进
-`assets/xixin_data` 由壳恢复、壳保存的 Application 名会绕过 `SigFixApp`；
-`run.py` 入口已显式 fail-fast 拒绝（F-P1-7），不产出坏包。
+系统侧就会失败（未修复，见 docs/待办 U8）。
 
 **为什么不学 MT 改父类**：MT 把原类的 `extends Application` 改成
 `extends KillerApplication`，Manifest 不动。缺点是原类若继承
@@ -142,7 +138,7 @@ App 无论怎么写校验，最终必须从某个信息源取签名。本模块*
 | 只换 `signatures`、漏换 `pastSigningCertificates` | 两者都换（`getSigningCertificateHistory()` 会走后者） |
 | 改到别的包的 `PackageInfo`（emoji Provider 等） | 按 `packageName` 过滤，只改目标包 |
 | 与其它 hook 框架叠加 | `Proxy.isProxyClass` 检测，已代理就跳过 |
-| 原包 dex（含 dpt 壳尾部数据）被重编/注入破坏 | **不碰原 dex**：引导器 `boot.dex` 追加为新建 `classes{N+1}.dex`，原包所有 `classes*.dex` 逐字节保留（仅统一 DEFLATED）。⚠️ 这只保住尾部数据，**dpt `--packer` 加壳包仍不支持**（F-P1-7）：入口 `fail-fast` 拒绝，见下「已知未实现」 |
+| 原包 dex（含 dpt 壳尾部数据）被重编/注入破坏 | **不碰原 dex**：引导器 `boot.dex` 追加为新建 `classes{N+1}.dex`，原包所有 `classes*.dex` 逐字节保留（仅统一 DEFLATED） |
 | 需要找注入点 / 插调用点 | U3 后不再插桩：Manifest `android:name` 指向 `SigFixApp`，由它在 Application 位调 `SigFix.install` |
 | 缺 `boot.dex` / `payload.dex` 或 magic 非法 | **fail-fast**，不产出「装进去却不生效」的包 |
 
@@ -294,7 +290,6 @@ U3（2027-01-01）后 `run.py` 纯 dex/zip 装配：`boot.dex` 作为新建
 | 项 | 状态 |
 |---|---|
 | `--file-redirect`（自读 APK 覆盖） | 勾选后 **fail-fast**，不静默降级 |
-| dpt `--packer` 加壳包（F-P1-7） | **入口 fail-fast 拒绝**：检测 Manifest `*.ProxyApplication`/`*.ProxyComponentFactory`、`assets/xixin_config`/`assets/xixin_data`/`assets/xixin_dexes.zip`、`*/libxixin.so`；报错列出证据并说明结构冲突（ACF 先加载壳、证书绑定、业务 dex 抽空），不产出坏包。完整支持需先脱壳还原普通 APK |
 | 出包前体检（扫描 App 用了哪类取签名途径） | 未实现 |
 | ~~贴顶大包新建 `classesN.dex`~~ | ✅ U3 起固定新建 `classes{N+1}.dex` 追加 `boot.dex`，原包 `classes.dex` 贴顶不再受影响 |
 

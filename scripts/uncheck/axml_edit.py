@@ -365,32 +365,6 @@ def get_app_name(path):
     return None
 
 
-def get_app_component_factory(path):
-    """读 <application android:appComponentFactory>，返回类名字符串或 None。"""
-    data = open(path, "rb").read()
-    if struct.unpack_from("<H", data, 0)[0] != RES_XML_TYPE:
-        raise AxmlError("不是二进制 AXML（头不是 0x0003）")
-    pool = None
-    for (ctype, off, hsize, size) in iter_chunks(data):
-        if ctype == RES_STRING_POOL_TYPE:
-            pool = StringPool(data, off)
-            break
-    if pool is None:
-        raise AxmlError("找不到字符串池")
-    found = find_application_element(data, pool)
-    if not found:
-        raise AxmlError("找不到 <application> 元素")
-    (elem_off, hsize, _size, attr_start, attr_count, attr_size) = found
-    for (ns, name, raw, vtype, vdata) in read_attrs(
-            data, elem_off, hsize, attr_start, attr_count, attr_size):
-        if pool.strings[name] == "appComponentFactory":
-            if raw != NO_INDEX and raw < len(pool.strings):
-                return pool.strings[raw]
-            if vtype == ATTR_TYPE_STRING and vdata < len(pool.strings):
-                return pool.strings[vdata]
-    return None
-
-
 def set_app_name(path, new_class):
     """给 <application> 设置 android:name。就地重写整个文件。"""
     data = bytearray(open(path, "rb").read())
