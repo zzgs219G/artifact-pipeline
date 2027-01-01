@@ -37,10 +37,14 @@ echo "▶ android.jar: $ANDROID_JAR"
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
-mkdir -p "$WORK/classes" "$WORK/dex" "$OUT_DIR"
+mkdir -p "$WORK/stub-classes" "$WORK/classes" "$WORK/dex" "$OUT_DIR"
+
+echo "==> stub javac (compileOnly sun.misc.Unsafe / dalvik.system.VMRuntime)"
+javac -nowarn -d "$WORK/stub-classes" \
+    $(find "$_HERE/stubs" -name '*.java' | sort)
 
 echo "==> javac"
-javac -nowarn -cp "$ANDROID_JAR" -d "$WORK/classes" \
+javac -nowarn -cp "$ANDROID_JAR:$WORK/stub-classes" -d "$WORK/classes" \
     $(find "$_HERE/src" -name '*.java' | sort)
 echo "✔ javac 通过"
 

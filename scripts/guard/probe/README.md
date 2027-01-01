@@ -6,7 +6,7 @@
 > **给 AI / 新接手者（先看这里）**：
 > - 本目录是**通用 23 项探针模块**（不是 `scripts/guard/src` 的加固 C 探针）；
 > - 每项「探针在干嘛 × 去签名校验怎么绕 × 还剩什么缺口」见
->   `docs/技术专题/23项探针与去签名校验对照.md`（真机基线：原包 **23/0**（测试壳 targetSdk 26，运行时 ACF 可读）；若 targetSdk 34 则 `#11` 为 NA；同证书去校验包见文档）；
+>   `docs/技术专题/23项探针与去签名校验对照.md`（真机基线：原包 **23/0**（targetSdk 34，`#11` 用 HiddenApiBypass 读到运行时工厂）；同证书去校验包 21/2：`#14/#22`；重签证书再叠加 `#5`）；
 > - 真机测试壳（UI + 23 项列表 + 弹窗详情 + 复制报告）：`tests/harness/`，
 >   构建：`bash scripts/guard/probe/build-probe-apk.sh`（或看 `Download/probe-harness_ui_v3.apk`）；
 > - 最近加强的检测（2026-12-31）：
@@ -21,7 +21,7 @@
 > - 2027-01-02 分发稳定性优化（两轮）：
 >   - #22 A/B 主通道全跳过返回 `NA`（C 路正常不能绕过）；字段反射失败用 `asBinder()` 兜底；`BinderProxy` 校验 ClassLoader；
 >   - #10 已检测到核心异常先报 `MISMATCH`，仅 LoadedApk 反射不可用才 `NA`；放行 `androidx.`/`io.flutter.` 等已知库基类；
->   - #11 运行时 `LoadedApk.mAppComponentFactory` 取不到时返回 `NA`，不再只看清单就报 OK；黑名单改为具体工具特征；
+>   - #11 运行时 `LoadedApk.mAppComponentFactory` 取不到时返回 `NA`，不再只看清单就报 OK；黑名单改为具体工具特征；引入 LSPosed AndroidHiddenApiBypass（Apache-2.0，纯 Java）在 targetSdk 34 下读取运行时工厂；并加多信号交叉（ApplicationInfo/PackageManager ACF 一致性、LSPatch/NPatch Stub 类、sourceDir 缓存路径、assets/npatch、metadata、maps libnpatch/liblspatch）；
 >   - #12 只放行本包安装目录下的 base/split；隐藏 API 失败归 `NA`；
 >   - #23 不再硬编码 Parcel 字段数（只查 `STRING_CREATOR`/`mNativePtr` 关键字段）；`setHiddenApiExemptions` 先读后恢复，不清空宿主豁免；
 >   - #3 流式 SHA-256 对比（不整包读内存），对比不可用返回 `NA`；子进程 stderr 排空；
@@ -33,10 +33,10 @@
 > - 跨版本事实（2027-01-02 联网核对 AOSP / 官方文档）：
 >   - `IPackageManager.aidl` 中 `getPackageInfo` 始终是第 3 个方法（事务码 3，Android 8/10/12/13/14/15/16/17 一致）；flags 在 Android 12 及以前是 `int`，Android 13（API 33）起改为 `long`，与 `transactGetPackageInfo` 的 `SDK_INT >= 33` 分支一致。
 >   - 官方文档确认 `Class.getDeclaredFields()/getDeclaredMethods()` 会过滤非 SDK 成员；AOSP `Parcel.java` 字段数在 Android 8.1/10/14/15 分别为 97/102/119/129，本机只暴露 `STRING_CREATOR`（public-api）与 `mNativePtr`（unsupported）。因此 #23 只要求公开字段 `STRING_CREATOR` 存在。
->   - `LoadedApk.mAppComponentFactory` 与 `getAppFactory()` 在 hiddenapi-flags 中是 `lo-prio,max-target-o`（targetSdk > 26 被拦），所以 targetSdk 34 的测试壳取不到运行时 ACF，#11 返回 `NA` 是如实结果；要真验运行时 ACF 需要 hidden API bypass 或换公开信号。
+>   - `LoadedApk.mAppComponentFactory` 与 `getAppFactory()` 在 hiddenapi-flags 中是 `lo-prio,max-target-o`（targetSdk > 26 被拦）；现在由 vendored HiddenApiBypass 读取，读取失败时仍返回 `NA`。集成到 targetSdk 34 的目标 App 时同样可复用该 bypass。
 >   - `ActivityThread.sPackageManager`、`ApplicationPackageManager.mPM`、`LoadedApk.mApplication` 为 `unsupported`；本机 Android 17 可读，但不是公开契约，跨版本/OEM 仍需真机矩阵。
 >   - 2027-01-02 非 debuggable 测试壳（`android:debuggable=false`）真机复测：与原 debuggable 壳一致，**22 通过 / 0 异常 / 1 未知（#11）**；本机 hidden API 过滤不因 debuggable 改变。
->   - 2027-01-02 测试壳 `targetSdkVersion` 改为 26（`PROBE_TARGET_SDK` 可覆盖）：`max-target-o` 的 `LoadedApk.mAppComponentFactory`/`getAppFactory` 可读，`#11` 从 `NA` 变为真实通过（运行时工厂=`android.app.AppComponentFactory`），原包真机 **23 通过 / 0 异常 / 0 未知 / 0 错误**。这是测试壳的本地绕过；集成到 targetSdk 34 的目标 App 时 `#11` 仍会 NA，需要 hidden API bypass 或换公开信号。
+>   - 2027-01-02 测试壳 `targetSdkVersion` 默认 34（`PROBE_TARGET_SDK` 可覆盖）。`#11` 通过 vendored LSPosed AndroidHiddenApiBypass 读取被 `max-target-o` 拦截的 `LoadedApk.mAppComponentFactory`：真机 Android 17 / targetSdk 34 实测 `HAB fields=32 read=android.app.AppComponentFactory`，原包 **23/0**；若 bypass 初始化失败会自动回退 `NA`，不假绿。注意：Google Play 审核不允许 hidden API 使用，本探针是测试壳/本地检测模块，不上架。
 
 ## 23 项检查
 
@@ -69,10 +69,14 @@ scripts/guard/probe/
 │   ├── ProcessChecks.java        #2 #4 #5 #14 #17 #18
 │   ├── ProbeIsolatedService.java isolatedProcess 服务（#4/#17 用）
 │   └── ProbeEngine.java          调度 1..23 项 + 统计
+├── src/org/lsposed/hiddenapibypass/  vendored LSPosed HiddenApiBypass（Apache-2.0，#11 用）
+├── stubs/                        compileOnly stub（dalvik.system.VMRuntime，不进 dex）
 ├── build-probe.sh                javac → d8 → out/probe.dex
+├── build-probe-apk.sh            测试壳 APK 构建 + 签名
 ├── tests/test-probe-build.sh     宿主断言：23 标题 / 23 个 runX / 类齐全
 ├── tests/test-probe-strength.py  #5/#15 宿主行为测试 + 自变异
 ├── tests/test-probe-stability.py 分发稳定性源码接线断言 + 自变异
+├── THIRD_PARTY_NOTICES.md        第三方代码来源/许可证/改动
 └── README.md
 ```
 

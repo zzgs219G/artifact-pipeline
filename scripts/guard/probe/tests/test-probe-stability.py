@@ -39,6 +39,7 @@ def build_checks(texts):
     attest = texts["AttestVerify.java"]
     jar = texts["ProbeJarVerify.java"]
     build = texts["build-probe-apk.sh"]
+    build_dex = texts["build-probe.sh"]
     return [
         ("#22 asBinder 兜底", "asBinder() 返回" in env and "isNativeBinder" in env),
         ("#22 A/B 主通道全跳过 NA",
@@ -53,6 +54,14 @@ def build_checks(texts):
         ("#11 运行时 ACF 取不到返回 NA",
          "mAppComponentFactory" in env and "运行时 AppComponentFactory 未验证（NA）" in env
          and "else if (runtimeName == null)" in env),
+        ("#11 HiddenApiBypass 读运行时 ACF",
+         "org.lsposed.hiddenapibypass.HiddenApiBypass" in env
+         and "getInstanceFields(loadedApk.getClass())" in env),
+        ("#11 多信号 ACF/重打包检测",
+         "private static final String[] ACF_STUB_CLASSES =" in env
+         and "LSPAppComponentFactoryStub" in env
+         and "npatch/config.json" in env and "metadata 含重打包键" in env
+         and "libnpatch" in env and "sourceDir 指向缓存/重打包路径" in env),
         ("#12 只放行本包安装目录 base/split",
          "boolean inOwnApkDir = !apkDir.isEmpty()" in env
          and "|| inOwnApkDir" in env
@@ -98,6 +107,10 @@ def build_checks(texts):
          and "PROBE_AAPT2" in build and "command -v aapt2" in build
          and 'AAPT2="${PROBE_AAPT2:-$HOME' not in build
          and 'build-tools/*/apksigner' in build),
+        ("stub 编译期隔离（不进 dex）",
+         'javac -nowarn -d "$WORK/stub-classes"' in build
+         and 'javac -nowarn -d "$WORK/stub-classes"' in build_dex
+         and 'find "$_HERE/stubs"' in build and 'find "$_HERE/stubs"' in build_dex),
     ]
 
 
@@ -111,6 +124,8 @@ def load_texts():
         "ProbeJarVerify.java": read("ProbeJarVerify.java"),
         "build-probe-apk.sh": open(os.path.join(PROBE, "build-probe-apk.sh"),
                                    encoding="utf-8").read(),
+        "build-probe.sh": open(os.path.join(PROBE, "build-probe.sh"),
+                               encoding="utf-8").read(),
     }
 
 
@@ -125,6 +140,8 @@ def main():
             ("#10 先报核心 MISMATCH 再 NA", "EnvChecks.java", "if (!coreOk)"),
             ("#10 已知库基类白名单", "EnvChecks.java", "isKnownLibraryAppClass"),
             ("#11 运行时 ACF 取不到返回 NA", "EnvChecks.java", "else if (runtimeName == null)"),
+            ("#11 HiddenApiBypass 读运行时 ACF", "EnvChecks.java", "getInstanceFields(loadedApk.getClass())"),
+            ("#11 多信号 ACF/重打包检测", "EnvChecks.java", "private static final String[] ACF_STUB_CLASSES ="),
             ("#12 只放行本包安装目录 base/split", "EnvChecks.java", "inOwnApkDir"),
             ("#12 隐藏 API 失败归 NA", "EnvChecks.java", "隐藏 API 不可用："),
             ("#23 不硬编码 Parcel 字段数", "EnvChecks.java", "boolean hasStringCreator = false;"),
@@ -143,6 +160,7 @@ def main():
             ("#2 空期望值返回 NA", "ProcessChecks.java", "未提供期望指纹，无法判定是否一致"),
             ("#4/#17 隔离服务超时 8s", "ProcessChecks.java", "conn.await(8000L)"),
             ("构建脚本不写死工具路径", "build-probe-apk.sh", "PROBE_AAPT2"),
+            ("stub 编译期隔离（不进 dex）", "build-probe-apk.sh", 'javac -nowarn -d "$WORK/stub-classes"'),
         ]
         bad = 0
         for name, fname, needle in muts:

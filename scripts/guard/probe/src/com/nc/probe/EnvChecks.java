@@ -36,6 +36,12 @@ public final class EnvChecks {
             "signaturekiller", "killerapplication", "fancybypass"
     };
 
+    private static final String[] ACF_STUB_CLASSES = {
+            "org.lsposed.lspatch.loader.LSPAppComponentFactoryStub",
+            "org.lsposed.lspatch.appstub.LSPAppComponentFactoryStub",
+            "org.lsposed.npatch.loader.NpatchAppComponentFactoryStub"
+    };
+
     // 允许作为 Application 基类的常见框架/库命名空间，避免 #10 把正常库基类误判成
     // 去签工具的桩 Application。不在表里的外部包类仍然按原逻辑报异常。
     private static final String[] LIB_APP_PREFIXES = {
@@ -546,6 +552,7 @@ public final class EnvChecks {
                 Object loadedApk = infoF.get(ba);
                 if (loadedApk == null) throw new IllegalStateException("LoadedApk=null");
                 Object factory = null;
+                String habNote = "";
                 for (Class<?> k = loadedApk.getClass(); k != null && k != Object.class && factory == null;
                      k = k.getSuperclass()) {
                     for (String fn : new String[]{"mAppComponentFactory", "mAppFactory"}) {
@@ -561,6 +568,30 @@ public final class EnvChecks {
                     }
                 }
                 if (factory == null) {
+                    // hidden API 把 mAppComponentFactory 标成 max-target-o（targetSdk>26 被拦）。
+                    // 用 LSPosed AndroidHiddenApiBypass（Apache-2.0，纯 Java）拿真实 Field，
+                    // 这样 targetSdk 34 也能读到运行时工厂。
+                    try {
+                        java.util.List<Field> all = org.lsposed.hiddenapibypass.HiddenApiBypass
+                                .getInstanceFields(loadedApk.getClass());
+                        habNote = "HAB fields=" + all.size();
+                        for (Field f : all) {
+                            if ("mAppComponentFactory".equals(f.getName())) {
+                                try { f.setAccessible(true); } catch (Throwable ignored) {}
+                                try {
+                                    factory = f.get(loadedApk);
+                                    habNote += " read=" + (factory == null ? "null" : factory.getClass().getName());
+                                } catch (Throwable t) {
+                                    habNote += " getErr=" + desc(t);
+                                }
+                                break;
+                            }
+                        }
+                    } catch (Throwable t) {
+                        habNote = "HAB err=" + desc(t);
+                    }
+                }
+                if (factory == null) {
                     try {
                         Method getF = loadedApk.getClass().getMethod("getAppFactory");
                         factory = getF.invoke(loadedApk);
@@ -569,7 +600,8 @@ public final class EnvChecks {
                 }
                 if (factory != null) runtimeName = factory.getClass().getName();
                 runtimeNote = runtimeName == null ? "运行时工厂未取到（字段/getter 不可用或为空）"
-                        : "运行时工厂=" + runtimeName;
+                        + (habNote.isEmpty() ? "" : " · " + habNote)
+                        : "运行时工厂=" + runtimeName + (habNote.isEmpty() ? "" : " · " + habNote);
             } catch (Throwable t) {
                 runtimeNote = "运行时工厂反射不可用：" + desc(t);
             }
@@ -595,13 +627,95 @@ public final class EnvChecks {
                     mismatch = !declared.trim().equals(runtimeName);
                 }
             }
+            // 多信号交叉（参考 Catched/CheckBeer 的本地检测思路）：即使运行时字段被
+            // hidden API 拦住，也能抓 NPatch/LSPatch 等改 AppComponentFactory 的重打包。
+            List<String> signals = new ArrayList<>();
+            try {
+                ApplicationInfo pmAi = ctx.getPackageManager()
+                        .getApplicationInfo(ctx.getPackageName(), 0);
+                String pmAcf = pmAi == null ? null : pmAi.appComponentFactory;
+                String selfAcf = ctx.getApplicationInfo().appComponentFactory;
+                String a = selfAcf == null ? "" : selfAcf.trim();
+                String b = pmAcf == null ? "" : pmAcf.trim();
+                if (!a.equals(b)) {
+                    signals.add("ApplicationInfo 与 PackageManager 的 appComponentFactory 不一致："
+                            + a + " vs " + b);
+                }
+            } catch (Throwable ignored) {
+            }
+            try {
+                ClassLoader cl = ctx.getClassLoader();
+                if (cl != null) {
+                    for (String stub : ACF_STUB_CLASSES) {
+                        try {
+                            cl.loadClass(stub);
+                            signals.add("加载到已知 ACF Stub 类：" + stub);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            try {
+                String src = ctx.getApplicationInfo().sourceDir;
+                if (src != null && (src.contains("/cache/") || src.contains("/npatch/")
+                        || src.contains("/lspatch/"))) {
+                    signals.add("sourceDir 指向缓存/重打包路径：" + src);
+                }
+            } catch (Throwable ignored) {
+            }
+            try {
+                for (String p : new String[]{"npatch", "lspatch", "npatch/config.json",
+                        "lspatch/config.json"}) {
+                    boolean found = false;
+                    try {
+                        java.io.InputStream in = ctx.getAssets().open(p);
+                        in.close();
+                        found = true;
+                    } catch (Throwable ignored) {
+                    }
+                    if (!found) {
+                        try {
+                            String[] ls = ctx.getAssets().list(p);
+                            if (ls != null && ls.length > 0) found = true;
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    if (found) signals.add("assets 中存在重打包痕迹：" + p);
+                }
+            } catch (Throwable ignored) {
+            }
+            try {
+                android.os.Bundle meta = ctx.getApplicationInfo().metaData;
+                if (meta != null) {
+                    for (String k : meta.keySet()) {
+                        String lk = k == null ? "" : k.toLowerCase(Locale.US);
+                        if (lk.contains("npatch") || lk.contains("lspatch")) {
+                            signals.add("metadata 含重打包键：" + k);
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            try {
+                for (String line : ProbeUtil.readLines("/proc/self/maps")) {
+                    String ll = line.toLowerCase(Locale.US);
+                    if (ll.contains("libnpatch") || ll.contains("liblspatch")
+                            || ll.contains("libspd")) {
+                        signals.add("maps 存在重打包注入库：" + line.trim());
+                        break;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
             r.value("清单：" + shown + "\n运行时：" + runtime);
-            if (hit != null || mismatch) {
+            if (hit != null || mismatch || !signals.isEmpty()) {
                 r.status(ProbeUtil.MISMATCH);
                 StringBuilder d = new StringBuilder();
                 if (hit != null) d.append("命中黑名单桩类特征：").append(hit).append('\n');
                 if (mismatch) d.append("清单与运行时 AppComponentFactory 不一致：")
                         .append(shown).append(" vs ").append(runtime).append('\n');
+                for (String s : signals) d.append("信号：").append(s).append('\n');
                 d.append(reflectNote).append('\n').append(runtimeNote);
                 r.detail(d.toString().trim());
             } else if (runtimeName == null) {

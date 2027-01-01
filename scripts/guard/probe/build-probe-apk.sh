@@ -118,17 +118,19 @@ keytool -exportcert -alias "$KEY_ALIAS" -keystore "$KEYSTORE" -storepass "$STORE
 CERT_FP="$(sha256sum "$WORK/cert.der" | awk '{print toupper($1)}')"
 KEY_FP="$(openssl x509 -inform DER -in "$WORK/cert.der" -pubkey -noout \
   | openssl pkey -pubin -outform DER | sha256sum | awk '{print toupper($1)}')"
-mkdir -p "$WORK/assets" "$WORK/res" "$WORK/classes" "$WORK/dex"
+mkdir -p "$WORK/assets" "$WORK/res" "$WORK/classes" "$WORK/dex" "$WORK/stub-classes"
 printf 'cert=%s\nkey=%s\n' "$CERT_FP" "$KEY_FP" > "$WORK/assets/expected.txt"
 cp -r "$_HERE/tests/harness/res/." "$WORK/res/"
-javac -nowarn -cp "$ANDROID_JAR" -d "$WORK/classes" \
+javac -nowarn -d "$WORK/stub-classes" \
+  $(find "$_HERE/stubs" -name '*.java' | sort)
+javac -nowarn -cp "$ANDROID_JAR:$WORK/stub-classes" -d "$WORK/classes" \
   $(find "$_HERE/src" "$_HERE/tests/harness/src" -name '*.java' | sort)
 java -cp "$D8_JAR" com.android.tools.r8.D8 --release --min-api 26 \
   --lib "$ANDROID_JAR" --output "$WORK/dex" $(find "$WORK/classes" -name '*.class' | sort)
 "$AAPT2" compile --dir "$WORK/res" -o "$WORK/res.zip"
 "$AAPT2" link -o "$WORK/base.apk" -I "$ANDROID_JAR" \
   --manifest "$_HERE/tests/harness/AndroidManifest.xml" \
-  -A "$WORK/assets" --min-sdk-version 26 --target-sdk-version "${PROBE_TARGET_SDK:-26}" \
+  -A "$WORK/assets" --min-sdk-version 26 --target-sdk-version "${PROBE_TARGET_SDK:-34}" \
   --version-code 2 --version-name 1.1 "$WORK/res.zip"
 python3 - "$WORK/base.apk" "$WORK/dex/classes.dex" "$WORK/unsigned.apk" <<'PY'
 import sys, zipfile
