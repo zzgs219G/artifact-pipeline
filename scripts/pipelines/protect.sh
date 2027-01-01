@@ -2314,6 +2314,13 @@ if [[ $WANT_SIGCHECK -eq 1 ]]; then
       cp "$ROOT/scripts/guard/attest/src/"*.h "$SIG_DST/"
       cp "$ROOT/scripts/guard/attest/src/attest_entry.c" "$SIG_DST/"
       cp "$WORK/attest_expected.h" "$SIG_DST/attest_expected.h"
+      # 预编译静态库里的 attest_keystore2/aidl_gen 是 C++ 对象，需要 libc++_static。
+      # ndk-build 只在工程里存在 .cpp 源时才加 C++ STL 链接参数 —— 预编译后
+      # 现场只剩 attest_entry.c，故放一个空 C++ 锚点让 ndk-build 识别 C++ 模块。
+      cat > "$SIG_DST/nc_cxx_anchor.cpp" <<'EOF'
+// 仅作 ndk-build 识别 C++ 模块的锚点（预编译静态库需要链接 libc++_static）
+extern "C" void nc_cxx_anchor(void) {}
+EOF
       ATTEST_PREBUILT_DIR="$_attest_prebuilt_dir"
       echo "[attest] 使用预编译静态库（mbedtls/aidl/固定 attest）: $_attest_prebuilt_dir"
     else

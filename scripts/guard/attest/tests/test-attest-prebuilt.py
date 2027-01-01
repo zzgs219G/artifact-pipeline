@@ -103,6 +103,8 @@ def main():
         "prebuilt_hash.py" in p and "ATTEST_PREBUILT_DIR" in p)
     chk("protect.sh 混淆/VMP 时回落全源码",
         "WANT_OBFUSCATE -eq 0 && $WANT_VMP -eq 0" in p)
+    chk("protect.sh 预编译分支加 C++ 锚点（链接 libc++_static）",
+        "nc_cxx_anchor.cpp" in p)
     chk("lib-ndk.sh 链接 libnc_attest_pre.a（whole-archive）",
         "libnc_attest_pre.a" in l and "ATTEST_PRE_LIB" in l and "--whole-archive" in l)
 
