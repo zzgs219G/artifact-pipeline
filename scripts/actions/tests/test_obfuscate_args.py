@@ -102,8 +102,8 @@ def main():
     check("vmp 是 parent（有子项）", ob.get('type') == 'parent', ob.get('type'))
     check("arg 是 --so（2026-12-03 由 --vmp 改名：父模块叫 so 层保护）",
           ob.get('arg') == '--so', ob.get('arg'))
-    check("默认开启（so 层保护是核心防护）", ob.get('default') is True,
-          str(ob.get('default')))
+    check("默认关闭（2027-01-02 用户要求 so 层保护默认不勾选）",
+          ob.get('default') is False, str(ob.get('default')))
     kids = {c['key']: c for c in ob.get('children', [])}
     # 2026-11-18：indirect_call / indirect_branch 已删除（用户口径
     # 「VMP + 下面三个」）。它们与 VMP 实测冲突（成功数 9→5），

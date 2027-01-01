@@ -45,7 +45,7 @@
       "label": "so层保护",
       "desc": "VMP 虚拟化 + 附加混淆。VMP 挡动态 dump，混淆补调用关系。",
       "type": "parent",
-      "default": true,
+      "default": false,
       "arg": "--so",
       "group_label": "防护层（VMP 默认开，可关）",
       "children": [
