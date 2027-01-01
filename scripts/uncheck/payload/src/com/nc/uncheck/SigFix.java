@@ -197,11 +197,8 @@ public final class SigFix {
         } catch (Throwable ignored) {
         }
         if (needWrite) {
-            // 先删旧文件：上一次运行可能已把它设成只读（400），
-            // 直接 FileOutputStream 覆盖会 EACCES（实测踩过）。
-            if (dexOut.exists() && !dexOut.delete()) {
-                Log.w(TAG, "旧 payload dex 删不掉: " + dexOut.getAbsolutePath());
-            }
+            // 写入走「同目录唯一临时文件 + 只读 + 原子 rename」：不再先删旧文件，
+            // 多进程并发冷启动时别的进程只会看到旧完整文件或新完整文件。
             extractAsset(ctx, PAYLOAD_ASSET, dexOut);
             Log.i(TAG, "payload dex 已投放: " + dexOut.getAbsolutePath()
                     + " (" + dexOut.length() + " B)");
@@ -565,7 +562,8 @@ public final class SigFix {
                 return false;
             }
 
-            // ② 释放 origin.apk 到私有目录（已存在且大小一致则复用）
+            // ② 释放 origin.apk 到私有目录（已存在且大小一致则复用；写入走
+            //    同目录唯一临时文件 + 原子 rename，多进程并发不会读到半截文件）
             rep = new java.io.File(ctx.getCodeCacheDir(), ORIGIN_FILE);
             long expect = assetSize(ctx, ORIGIN_ASSET);
             long baseLen = new java.io.File(apkPath).length();
@@ -575,14 +573,30 @@ public final class SigFix {
             if (reusable) {
                 Log.i(TAG, "origin.apk 已存在，复用: " + rep.length() + " B");
             } else {
-                if (rep.exists() && !rep.delete()) {
-                    Log.w(TAG, "旧 origin.apk 删不掉，尝试覆盖");
+                java.io.File tmp = null;
+                try {
+                    tmp = extractAssetToTemp(ctx, ORIGIN_ASSET, rep.getParentFile());
+                    java.util.zip.CRC32 crc = new java.util.zip.CRC32();
+                    java.util.HashMap<String, byte[]> repl =
+                            originManifestReplacements(ctx, crc);
+                    if (repl != null) {
+                        rebuildOriginWithManifest(ctx, tmp, apkPath, repl);
+                    }
+                    alignOriginMetadata(apkPath, tmp);
+                    atomicReplace(tmp, rep);
+                    tmp = null;
+                    if (repl != null) {
+                        writeMarkerAtomic(
+                                new java.io.File(rep.getParentFile(), ORIGIN_MANIFEST_MARK),
+                                crc.getValue());
+                    }
+                    Log.i(TAG, "origin.apk 已原子释放: " + rep.length() + " B");
+                } finally {
+                    if (tmp != null && tmp.exists()) tmp.delete();
                 }
-                extractAssetPlain(ctx, ORIGIN_ASSET, rep);
-                Log.i(TAG, "origin.apk 已释放: " + rep.length() + " B");
             }
-            ensureOriginOriginalManifest(ctx, rep);
-            alignOriginMetadata(apkPath, rep);
+            ensureOriginOriginalManifest(ctx, rep, apkPath);
+            alignOriginMetadataAtomic(apkPath, rep);
 
             // ③ 加载 native 库并装 hook
             //
@@ -664,26 +678,28 @@ public final class SigFix {
      * assets/nc_sigfix/origin_manifest.bin），把 origin.apk 里的 Manifest 换回原版，
      * 并保留原 APK Signing Block。这样 origin 的 v1 MANIFEST.MF 摘要全部自洽，
      * 探针 #3/#7 直接读 APK 时不再报 AndroidManifest.xml 被改动。
-     * 只做一次（marker 记录 manifest CRC）。
+     *
+     * 多进程安全（M6）：读资产构造替换表（纯内存），需要重建时总是写唯一临时
+     * 文件 + 原子 rename 覆盖目标，marker 也原子写；不再用固定 .old 中转。
      */
-    private static void ensureOriginOriginalManifest(Context ctx, java.io.File rep) {
+    private static java.util.HashMap<String, byte[]> originManifestReplacements(
+            Context ctx, java.util.zip.CRC32 crcOut) {
         java.io.InputStream in = null;
         try {
             try {
                 in = ctx.getAssets().open(ORIGIN_MANIFEST_ASSET);
             } catch (Throwable missing) {
-                return; // 旧管线没有这个资产，保持原行为
+                return null; // 旧管线没有这个资产，保持原行为
             }
             java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
             byte[] buf = new byte[8192];
             int n;
             while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
             byte[] manifest = bos.toByteArray();
-            if (manifest.length == 0) return;
+            if (manifest.length == 0) return null;
             java.util.HashMap<String, byte[]> repl = new java.util.HashMap<>();
             repl.put("AndroidManifest.xml", manifest);
-            java.util.zip.CRC32 markerCrc = new java.util.zip.CRC32();
-            markerCrc.update(manifest);
+            if (crcOut != null) crcOut.update(manifest);
             // 被 DexArchivePatch 改写的原始 dex（jian_box 注入 origin_dex_<name>.bin）
             try {
                 String[] assets = ctx.getAssets().list("nc_sigfix");
@@ -694,14 +710,13 @@ public final class SigFix {
                         String dexName = an.substring("origin_dex_".length(),
                                 an.length() - ".bin".length());
                         if (dexName.isEmpty()) continue;
-                        java.io.InputStream din = ctx.getAssets().open(
-                                "nc_sigfix/" + an);
+                        java.io.InputStream din = ctx.getAssets().open("nc_sigfix/" + an);
                         try {
                             java.io.ByteArrayOutputStream dbos = new java.io.ByteArrayOutputStream();
                             while ((n = din.read(buf)) > 0) dbos.write(buf, 0, n);
                             byte[] db = dbos.toByteArray();
                             repl.put(dexName, db);
-                            markerCrc.update(db);
+                            if (crcOut != null) crcOut.update(db);
                         } finally {
                             try { din.close(); } catch (Throwable ignored) {}
                         }
@@ -709,49 +724,59 @@ public final class SigFix {
                 }
             } catch (Throwable ignored) {
             }
-            long crc = markerCrc.getValue();
+            return repl;
+        } catch (Throwable t) {
+            Log.w(TAG, "读取 origin Manifest 替换资产失败", t);
+            return null;
+        } finally {
+            if (in != null) {
+                try { in.close(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    /** 从 target 重建带原 Manifest/dex 的新 ZIP（保留 Signing Block、对齐），
+     *  用唯一临时文件 + 原子 rename 覆盖 target。 */
+    private static void rebuildOriginWithManifest(Context ctx, java.io.File target,
+            String apkPath, java.util.HashMap<String, byte[]> repl) throws Throwable {
+        byte[] sigBlock = extractApkSigningBlock(target);
+        java.io.File tmp = java.io.File.createTempFile(".sigfix-m0-", ".apk",
+                target.getParentFile());
+        try {
+            rebuildZipWithManifest(target, tmp, repl);
+            if (sigBlock != null && sigBlock.length > 0) {
+                injectApkSigningBlock(tmp, sigBlock);
+            }
+            alignOriginMetadata(apkPath, tmp);
+            atomicReplace(tmp, target);
+            tmp = null;
+        } finally {
+            if (tmp != null && tmp.exists()) tmp.delete();
+        }
+    }
+
+    private static void writeMarkerAtomic(java.io.File mark, long crc) throws Throwable {
+        SigFixAtomic.writeBytesAtomic(mark,
+                Long.toString(crc).getBytes("UTF-8"), ".sigfix-mk-");
+    }
+
+    private static void ensureOriginOriginalManifest(Context ctx, java.io.File rep,
+            String apkPath) {
+        try {
+            java.util.zip.CRC32 crc = new java.util.zip.CRC32();
+            java.util.HashMap<String, byte[]> repl =
+                    originManifestReplacements(ctx, crc);
+            if (repl == null) return;
+            long crcVal = crc.getValue();
             java.io.File mark = new java.io.File(rep.getParentFile(), ORIGIN_MANIFEST_MARK);
-            if (mark.isFile() && Long.toString(crc).equals(readSmallText(mark))) {
+            if (mark.isFile() && Long.toString(crcVal).equals(readSmallText(mark))) {
                 return;
             }
-            byte[] sigBlock = extractApkSigningBlock(rep);
-            java.io.File tmp = java.io.File.createTempFile("nc_origin_m0_", ".apk",
-                    rep.getParentFile());
-            try {
-                rebuildZipWithManifest(rep, tmp, repl);
-                if (sigBlock != null && sigBlock.length > 0) {
-                    injectApkSigningBlock(tmp, sigBlock);
-                }
-                java.io.File bak = new java.io.File(rep.getParentFile(),
-                        "sigfix-origin.old");
-                if (bak.exists()) bak.delete();
-                if (!rep.renameTo(bak)) {
-                    throw new java.io.IOException("rename origin -> old failed");
-                }
-                if (!tmp.renameTo(rep)) {
-                    bak.renameTo(rep);
-                    throw new java.io.IOException("rename new origin failed");
-                }
-                bak.delete();
-            } finally {
-                if (tmp.exists()) tmp.delete();
-            }
-            java.io.FileOutputStream mf = new java.io.FileOutputStream(mark);
-            try {
-                mf.write(Long.toString(crc).getBytes("UTF-8"));
-            } finally {
-                mf.close();
-            }
+            rebuildOriginWithManifest(ctx, rep, apkPath, repl);
+            writeMarkerAtomic(mark, crcVal);
             Log.i(TAG, "origin 已恢复原始 Manifest（保留 Signing Block）");
         } catch (Throwable t) {
             Log.w(TAG, "恢复 origin 原始 Manifest 失败（不影响功能）", t);
-        } finally {
-            if (in != null) {
-                try {
-                    in.close();
-                } catch (Throwable ignored) {
-                }
-            }
         }
     }
 
@@ -941,24 +966,29 @@ public final class SigFix {
         newOff[1] = (byte) ((newCd >> 8) & 0xff);
         newOff[2] = (byte) ((newCd >> 16) & 0xff);
         newOff[3] = (byte) ((newCd >> 24) & 0xff);
-        java.io.File tmp = new java.io.File(zip.getParentFile(), zip.getName() + ".sb");
-        java.io.FileInputStream in = new java.io.FileInputStream(zip);
-        java.io.FileOutputStream out = new java.io.FileOutputStream(tmp);
+        java.io.File tmp = java.io.File.createTempFile(".sigfix-sb-", ".tmp",
+                zip.getParentFile());
         try {
-            copyN(in, out, cdOffset);
-            out.write(block);
-            long rest = (len - 22) - cdOffset;
-            copyN(in, out, rest);
-            out.write(eocd, 0, 16);
-            out.write(newOff);
-            out.write(eocd, 20, 2);
+            java.io.FileInputStream in = new java.io.FileInputStream(zip);
+            java.io.FileOutputStream out = new java.io.FileOutputStream(tmp);
+            try {
+                copyN(in, out, cdOffset);
+                out.write(block);
+                long rest = (len - 22) - cdOffset;
+                copyN(in, out, rest);
+                out.write(eocd, 0, 16);
+                out.write(newOff);
+                out.write(eocd, 20, 2);
+                out.flush();
+                try { out.getFD().sync(); } catch (Throwable ignored) {}
+            } finally {
+                try { out.close(); } catch (Throwable ignored) {}
+                try { in.close(); } catch (Throwable ignored) {}
+            }
+            atomicReplace(tmp, zip);
+            tmp = null;
         } finally {
-            try { out.close(); } catch (Throwable ignored) {}
-            try { in.close(); } catch (Throwable ignored) {}
-        }
-        if (!zip.delete() || !tmp.renameTo(zip)) {
-            tmp.delete();
-            throw new java.io.IOException("replace zip with signing block failed");
+            if (tmp != null && tmp.exists()) tmp.delete();
         }
     }
 
@@ -1057,30 +1087,46 @@ public final class SigFix {
         }
     }
 
-    /**
-     * 投放普通资产（不 setReadOnly）。
-     *
-     * 与 extractAsset 的区别：那个是给 dex 用的（必须设只读，否则系统拒绝加载），
-     * 这是给 origin.apk 用的 —— 它只是个被读取的数据文件，不需要只读，
-     * 也不需要走 dex 的那套校验。
-     */
-    private static void extractAssetPlain(Context ctx, String name, java.io.File out)
-            throws Throwable {
+    /** 原子对齐：需要补 EOCD comment 时复制到唯一临时文件改完再 rename；
+     *  不需要补时只更新 mtime（不改内容）。 */
+    private static void alignOriginMetadataAtomic(String apkPath, java.io.File rep) {
+        try {
+            java.io.File src = new java.io.File(apkPath);
+            long targetLen = src.length();
+            long targetMtime = src.lastModified();
+            long curLen = rep.length();
+            boolean needPad = targetLen > curLen && targetLen - curLen <= 60000;
+            if (!needPad) {
+                if (targetMtime > 0) rep.setLastModified(targetMtime);
+                return;
+            }
+            java.io.File tmp = SigFixAtomic.copyToTemp(rep, rep.getParentFile());
+            try {
+                alignOriginMetadata(apkPath, tmp);
+                atomicReplace(tmp, rep);
+                tmp = null;
+            } finally {
+                if (tmp != null && tmp.exists()) tmp.delete();
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "对齐 origin 元数据（原子）失败（不影响功能）", t);
+        }
+    }
+
+    /** 同目录临时文件 + 原子 rename 覆盖目标（实现与宿主测试在 SigFixAtomic）。 */
+    private static void atomicReplace(java.io.File tmp, java.io.File dst)
+            throws java.io.IOException {
+        SigFixAtomic.atomicReplace(tmp, dst);
+    }
+
+    /** 把资产完整写入目标同目录的唯一临时文件（不覆盖最终文件）。 */
+    private static java.io.File extractAssetToTemp(Context ctx, String name,
+            java.io.File dir) throws Throwable {
         java.io.InputStream in = ctx.getAssets().open(name);
         try {
-            java.io.FileOutputStream os = new java.io.FileOutputStream(out);
-            try {
-                byte[] buf = new byte[65536];
-                int n;
-                while ((n = in.read(buf)) > 0) {
-                    os.write(buf, 0, n);
-                }
-                os.flush();
-            } finally {
-                os.close();
-            }
+            return SigFixAtomic.extractToTemp(in, dir);
         } finally {
-            in.close();
+            try { in.close(); } catch (Throwable ignored) {}
         }
     }
 
@@ -1097,41 +1143,31 @@ public final class SigFix {
     }
 
     private static void extractAsset(Context ctx, String name, java.io.File out) throws Throwable {
-        java.io.InputStream in = ctx.getAssets().open(name);
+        java.io.File tmp = extractAssetToTemp(ctx, name, out.getParentFile());
         try {
-            java.io.FileOutputStream os = new java.io.FileOutputStream(out);
-            try {
-                byte[] buf = new byte[8192];
-                int n;
-                while ((n = in.read(buf)) > 0) {
-                    os.write(buf, 0, n);
+            // ⚠️ 必须改成只读，否则加载会被系统拒绝。
+            //
+            // 实测（Android 17 / HyperOS）：
+            //   SecurityException: Writable dex file '.../sigfix-payload.dex' is not allowed.
+            //   at dalvik.system.DexFile.openDexFileNative
+            //
+            // Android 14+ 禁止加载"可写"的 dex 文件，用来堵"把代码写到磁盘再加载"
+            // 这类注入手法。setReadOnly() 之后就能正常加载了 —— 文件依然在我们
+            // 自己的私有目录里，只是去掉写权限位。
+            tmp.setReadOnly();
+            if (tmp.canWrite()) {
+                Log.w(TAG, "setReadOnly() 未生效，尝试 chmod");
+                try {
+                    java.lang.Runtime.getRuntime().exec(
+                            new String[]{"chmod", "400", tmp.getAbsolutePath()}).waitFor();
+                } catch (Throwable ignored) {
                 }
-                os.flush();
-            } finally {
-                os.close();
             }
+            atomicReplace(tmp, out);
+            tmp = null;
+            Log.i(TAG, "payload dex 已原子投放并设为只读: canWrite=" + out.canWrite());
         } finally {
-            in.close();
+            if (tmp != null && tmp.exists()) tmp.delete();
         }
-
-        // ⚠️ 必须改成只读，否则加载会被系统拒绝。
-        //
-        // 实测（Android 17 / HyperOS）：
-        //   SecurityException: Writable dex file '.../sigfix-payload.dex' is not allowed.
-        //   at dalvik.system.DexFile.openDexFileNative
-        //
-        // Android 14+ 禁止加载"可写"的 dex 文件，用来堵"把代码写到磁盘再加载"
-        // 这类注入手法。setReadOnly() 之后就能正常加载了 —— 文件依然在我们
-        // 自己的私有目录里，只是去掉写权限位。
-        out.setReadOnly();
-        if (out.canWrite()) {
-            Log.w(TAG, "setReadOnly() 未生效，尝试 chmod");
-            try {
-                java.lang.Runtime.getRuntime().exec(
-                        new String[]{"chmod", "400", out.getAbsolutePath()}).waitFor();
-            } catch (Throwable ignored) {
-            }
-        }
-        Log.i(TAG, "payload dex 已设为只读: canWrite=" + out.canWrite());
     }
 }

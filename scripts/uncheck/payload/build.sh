@@ -118,7 +118,7 @@ BOOT_CLASSES=()
 while IFS= read -r f; do
   base=$(basename "$f")
   case "$base" in
-    SigFix.class|SigFix\$*|SigFixApp.class|SigFixApp\$*) BOOT_CLASSES+=("$f") ;;
+    SigFix.class|SigFix\$*|SigFixApp.class|SigFixApp\$*|SigFixAtomic.class|SigFixAtomic\$*) BOOT_CLASSES+=("$f") ;;
   esac
 done < <(find "$WORK/classes/com/nc/uncheck" -name '*.class' | sort)
 [ "${#BOOT_CLASSES[@]}" -gt 0 ] || { echo "❌ 引导器组为空" >&2; exit 1; }
@@ -154,7 +154,7 @@ IMPL_CLASSES=()
 while IFS= read -r f; do
   base=$(basename "$f")
   case "$base" in
-    SigFix.class|SigFix\$*|SigFixApp.class|SigFixApp\$*) continue ;;   # 引导器组，不进 payload
+    SigFix.class|SigFix\$*|SigFixApp.class|SigFixApp\$*|SigFixAtomic.class|SigFixAtomic\$*) continue ;;   # 引导器组，不进 payload
   esac
   IMPL_CLASSES+=("$f")
 done < <(find "$WORK/classes/com/nc/uncheck" -name '*.class' | sort)

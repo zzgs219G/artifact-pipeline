@@ -686,7 +686,8 @@ jobs:
       #   test-low-risk-fixes             → inject 跳过 annotation / axml vtype 偏移 / build.sh javac 失败不吞
       #   test-binderrelay-m1             → hasSigningCertificate/列表 ParceledListSlice/getPackageArchiveInfo flags
       #   test-native-p2-m4               → memfd MFD_CLOEXEC / RWX 硬化只处理自家 shadowhook 页
-      - name: uncheck 载荷与配置回归（11 套）
+      #   test-code-cache-atomic          → code_cache 共享文件临时文件+原子替换/并发读写压力
+      - name: uncheck 载荷与配置回归（12 套）
         if: steps.scope.outputs.code == 'true'
         run: |
           python3 scripts/uncheck/tests/test-uncheck-extract-nativelibs.py
@@ -700,6 +701,7 @@ jobs:
           python3 scripts/uncheck/tests/test-low-risk-fixes.py
           python3 scripts/uncheck/tests/test-binderrelay-m1.py
           python3 scripts/uncheck/tests/test-native-p2-m4.py
+          python3 scripts/uncheck/tests/test-code-cache-atomic.py
 
       - name: anti-diff 冒烟（含报错三十一~四十一回归）
         if: steps.scope.outputs.code == 'true'
