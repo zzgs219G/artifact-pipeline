@@ -333,7 +333,9 @@ def read_attrs(data, elem_off, hsize, attr_start, attr_count, attr_size):
     for i in range(attr_count):
         p = base + i * attr_size
         ns, name, raw = struct.unpack_from("<III", data, p)
-        vtype = data[p + 12]
+        # Res_value 从 p+12 开始：size u16 @p+12、res0 u8 @p+14、
+        # dataType u8 @p+15、data u32 @p+16（原代码误读 p+12 的 size 低字节=8）。
+        vtype = data[p + 15]
         vdata = struct.unpack_from("<I", data, p + 16)[0]
         out.append((ns, name, raw, vtype, vdata))
     return out

@@ -41,7 +41,15 @@ def chk(name, cond, detail=""):
     print(f"  {'✅' if cond else '❌'} {name}" + (f"  {detail}" if detail and not cond else ""))
 
 
-c = C_SRC.read_text(encoding="utf-8")
+def strip_c_comments(s):
+    """去掉 C 注释，防「被注释掉的 hook 调用」骗过正则（审查 P0-5 实测）。"""
+    s = re.sub(r"/\*.*?\*/", "", s, flags=re.S)
+    s = re.sub(r"//[^\n]*", "", s)
+    return s
+
+
+raw_c = C_SRC.read_text(encoding="utf-8")
+c = strip_c_comments(raw_c)
 j = JAVA.read_text(encoding="utf-8")
 r = RUNPY.read_text(encoding="utf-8")
 
@@ -64,9 +72,13 @@ chk("定义了三个档位常量",
 chk("有 s_hook_level 变量", "s_hook_level" in c)
 chk("核心档有 early return（不注册边缘 hook）",
     re.search(r'if\s*\(lv\s*<\s*NC_HOOK_LEVEL_FULL\)', c) is not None)
-chk("openat2/statx/opendir 各自独立成档（4/5/6）",
-    all(re.search(rf'if\s*\(lv\s*>=\s*{n}\)[\s\S]{{0,200}}{fn}', c) is not None
-        for n, fn in ((4, 'openat2'), (5, 'statx'), (6, 'opendir'))))
+chk("档 4 分支存在（openat2 因 bionic 无封装暂不注册，保留实现）",
+    re.search(r'if\s*\(lv\s*>=\s*4\)\s*\{', c) is not None
+    and "proxy_openat2" in c)
+chk("档 5 实际注册 statx（去注释后仍有调用）",
+    re.search(r'if\s*\(lv\s*>=\s*5\)\s*\{[^}]*hook_one\("statx"', c) is not None)
+chk("档 6 实际注册 opendir（去注释后仍有调用）",
+    re.search(r'if\s*\(lv\s*>=\s*6\)\s*\{[^}]*hook_one\("opendir"', c) is not None)
 # 核心档的 7 个函数必须在 if 之前注册（无条件）
 core_block = c.split("if (lv < NC_HOOK_LEVEL_FULL)")[0]
 # 别名（open64/fopen64/openat64）走 hook_one_opt，本体走 hook_one —— 两者都算"注册"

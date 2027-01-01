@@ -106,7 +106,47 @@ for f in ("payload.dex", "boot.dex", "SigFix.smali", "SigFixApp.smali"):
     p = PAYLOAD / f
     chk(f"{f} 存在", p.is_file())
 
-print("\n[③ 产物与源码的 mtime（仅提示）]")
+print("\n[③ 产物 DEX 行为断言（非仅源码正则）]")
+sys.path.insert(0, str(ROOT / "tools/Dex2C"))
+from androguard.core.bytecodes.dvm import DalvikVMFormat
+
+def dex_classes(path):
+    dvm = DalvikVMFormat(open(path, "rb").read())
+    out = {}
+    for c in dvm.get_classes():
+        out[c.get_name()] = c
+    return out
+
+def norm_desc(s):
+    return re.sub(r"\s+", "", s)
+
+boot_cls = dex_classes(PAYLOAD / "boot.dex")
+payload_cls = dex_classes(PAYLOAD / "payload.dex")
+chk("boot.dex 含 SigFix 与 SigFixApp",
+    "Lcom/nc/uncheck/SigFix;" in boot_cls and "Lcom/nc/uncheck/SigFixApp;" in boot_cls)
+chk("payload.dex 含 SigFixImpl 且不含引导器 SigFix",
+    "Lcom/nc/uncheck/SigFixImpl;" in payload_cls and "Lcom/nc/uncheck/SigFix;" not in payload_cls)
+chk("boot.dex 不混入 SigFixImpl",
+    "Lcom/nc/uncheck/SigFixImpl;" not in boot_cls)
+
+def method_descs(cls_map, cls_name):
+    c = cls_map.get(cls_name)
+    if not c:
+        return {}
+    return {m.get_name(): norm_desc(m.get_descriptor()) for m in c.get_methods()}
+
+boot_sig = method_descs(boot_cls, "Lcom/nc/uncheck/SigFix;")
+payload_sig = method_descs(payload_cls, "Lcom/nc/uncheck/SigFixImpl;")
+chk("boot.dex SigFix.install(Context)V 存在",
+    boot_sig.get("install") == "(Landroid/content/Context;)V", str(boot_sig.get("install")))
+chk("boot.dex SigFix.nativeHookApkPath(String,String,int)Z 存在",
+    boot_sig.get("nativeHookApkPath") == "(Ljava/lang/String;Ljava/lang/String;I)Z",
+    str(boot_sig.get("nativeHookApkPath")))
+chk("payload.dex SigFixImpl.install(Context,String,String)Z 存在（返回 boolean）",
+    payload_sig.get("install") == "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)Z",
+    str(payload_sig.get("install")))
+
+print("\n[④ 产物与源码的 mtime（仅提示）]")
 if JAVA.is_file() and SMALI.is_file():
     jm, sm_m = JAVA.stat().st_mtime, SMALI.stat().st_mtime
     if sm_m < jm:

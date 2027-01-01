@@ -219,12 +219,29 @@ def _method_info(lines, start_idx):
 
 
 def _first_instruction_idx(lines, start_idx):
-    """跳过 .method 头之后的所有指令性行（.registers/.locals/.param/.line/#注释）。"""
+    """跳过 .method 头之后的所有指令性行（.registers/.locals/.param/.line/#注释）。
+
+    ⚠️ 必须跳过 .annotation 块：块内 `value = "..."` / `name = "..."` 不以 '.'
+    开头，旧实现会把它们当成第一条指令，把 invoke-static 插进注解块内部导致
+    汇编失败（2026-12-31 审查）。"""
     i = start_idx + 1
+    ann = 0
     while i < len(lines):
         s = lines[i].strip()
         if s.startswith('.end method'):
             return None
+        if s.startswith('.annotation'):
+            ann += 1
+            i += 1
+            continue
+        if s.startswith('.end annotation'):
+            if ann > 0:
+                ann -= 1
+            i += 1
+            continue
+        if ann > 0:
+            i += 1
+            continue
         if s and not s.startswith('.') and not s.startswith('#'):
             return i
         i += 1

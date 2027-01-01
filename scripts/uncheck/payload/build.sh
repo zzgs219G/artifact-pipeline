@@ -90,11 +90,18 @@ done
 # 证书改为运行时从 assets/nc_sigfix/sigfix.json 读取，dex 里不再烘焙任何
 # 目标相关数据 —— dex 因此是**静态资产**，可入 git、可下载、可缓存。
 
-javac -source 8 -target 8 -encoding UTF-8 \
+# ⚠️ 不能把 javac 输出直接管道 grep 后 `|| true`：javac 失败会被管道吞掉，
+# 后面只检查 SigFix/SigFixImpl 两个 class，其它类编译失败可能产出半套载荷。
+JAVAC_LOG="$WORK/javac.log"
+if ! javac -source 8 -target 8 -encoding UTF-8 \
       -bootclasspath "$ANDROID_JAR" -cp "$ANDROID_JAR" \
       -d "$WORK/classes" \
-      "$WORK"/src/com/nc/uncheck/*.java 2>&1 \
-  | grep -vE "^注|^Note|bootstrap class path|obsolete|Xlint" || true
+      "$WORK"/src/com/nc/uncheck/*.java >"$JAVAC_LOG" 2>&1; then
+  echo "❌ javac 编译失败:" >&2
+  grep -vE "^注|^Note|bootstrap class path|obsolete|Xlint" "$JAVAC_LOG" >&2 || cat "$JAVAC_LOG" >&2
+  exit 1
+fi
+grep -vE "^注|^Note|bootstrap class path|obsolete|Xlint" "$JAVAC_LOG" || true
 
 for c in SigFix SigFixImpl; do
   [ -f "$WORK/classes/com/nc/uncheck/$c.class" ] \
@@ -133,6 +140,8 @@ java -jar "$APKTOOL" d -f -r --no-res -o "$WORK/boot_smali" "$WORK/boot.apk" >/d
 [ -d "$WORK/boot_smali/smali" ] || { echo "❌ 引导器 baksmali 失败" >&2; exit 1; }
 
 mkdir -p "$OUT_DIR"
+# 清掉旧 SigFix*.smali：类被删/改名后旧文件会残留并被注入器误收
+rm -f "$OUT_DIR"/SigFix*.smali
 for f in "$WORK/boot_smali/smali/com/nc/uncheck/"*.smali; do
   cp "$f" "$OUT_DIR/$(basename "$f")"
 done
